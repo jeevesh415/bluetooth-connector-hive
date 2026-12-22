@@ -120,6 +120,19 @@ public final class ControllerAccessGate {
         }
     }
 
+    /**
+     * Derive a deterministic 32-byte HMAC session key from the owner's Controller Access Code.
+     * Matches {@code hive_core::access::derive_controller_session_key} byte-for-byte.
+     */
+    public static byte[] deriveControllerSessionKey(String rawCode) {
+        String code = rawCode == null ? "" : rawCode.trim();
+        try {
+            return hashCode("hive-ctrl-v1".getBytes(StandardCharsets.UTF_8), code);
+        } catch (Exception e) {
+            return new byte[32];
+        }
+    }
+
     private static byte[] hashCode(byte[] salt, String code) throws Exception {
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
         digest.update(salt);

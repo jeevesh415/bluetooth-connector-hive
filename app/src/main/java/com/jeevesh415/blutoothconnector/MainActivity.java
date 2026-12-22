@@ -21,6 +21,8 @@ import android.widget.TextView;
 
 import com.jeevesh415.blutoothconnector.control.RemoteControlAuthorization;
 import com.jeevesh415.blutoothconnector.hive.ControllerAccessGate;
+import com.jeevesh415.blutoothconnector.hive.DeviceIdentity;
+import com.jeevesh415.blutoothconnector.hive.HiveBeaconListener;
 import com.jeevesh415.blutoothconnector.protocol.Frame;
 import com.jeevesh415.blutoothconnector.protocol.Protocol;
 import com.jeevesh415.blutoothconnector.protocol.ReliableCommandClient;
@@ -52,13 +54,18 @@ public final class MainActivity extends Activity {
     private final ArrayList<BluetoothDevice> devices = new ArrayList<>();
     private final Map<String, ReliableCommandClient> commandClients =
             new ConcurrentHashMap<>();
+    private final ArrayList<HiveBeaconListener.DiscoveredNode> discoveredDesktops =
+            new ArrayList<>();
 
     private TextView status;
     private TextView readinessSummary;
     private TextView roleBadge;
+    private TextView hiveIdView;
     private Button accessCodeButton;
     private Button grantPermissionsButton;
     private LinearLayout hiveDevicesContainer;
+    private HiveBeaconListener beaconListener;
+    private boolean autoConnectAttempted;
     private ConnectionService service;
     private MultiDeviceManager peers;
     private boolean bound;
@@ -145,6 +152,7 @@ public final class MainActivity extends Activity {
                     : "Connection service is starting.");
             refreshHiveDevices();
             refreshReadiness();
+            autoConnectPairedIfController();
         }
 
         @Override public void onServiceDisconnected(ComponentName name) {
@@ -375,6 +383,14 @@ public final class MainActivity extends Activity {
         roleBadge.setTypeface(null, android.graphics.Typeface.BOLD);
         roleBadge.setLetterSpacing(0.06f);
         roleCard.addView(roleBadge);
+
+        hiveIdView = new TextView(this);
+        hiveIdView.setText("DEVICE ID  •  " + DeviceIdentity.getHiveId(this));
+        hiveIdView.setTextSize(13);
+        hiveIdView.setTypeface(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD);
+        hiveIdView.setTextColor(accent);
+        hiveIdView.setPadding(0, dp(4), 0, 0);
+        roleCard.addView(hiveIdView);
 
         accessCodeButton = compactButton("🔑  Access Code  •  Unlock Phone A control");
         accessCodeButton.setOnClickListener(v -> showAccessCodeDialog());
@@ -1643,16 +1659,68 @@ public final class MainActivity extends Activity {
         final int textSecondary = android.graphics.Color.parseColor("#9DB0C8");
         final int ok = android.graphics.Color.parseColor("#4ADE80");
 
-        if (peers == null || peers.sessions().isEmpty()) {
+        boolean hasBt = peers != null && !peers.sessions().isEmpty();
+        boolean hasDesktop;
+        ArrayList<HiveBeaconListener.DiscoveredNode> desktopSnapshot;
+        synchronized (discoveredDesktops) {
+            desktopSnapshot = new ArrayList<>(discoveredDesktops);
+            hasDesktop = !desktopSnapshot.isEmpty();
+        }
+
+        if (!hasBt && !hasDesktop) {
             TextView empty = new TextView(this);
-            empty.setText("No connected devices yet. Tap SCAN and CONNECT to join nearby paired devices to your Hive.");
+            empty.setText("No connected devices yet. Paired phones auto-connect when Controller mode is unlocked; nearby hive-agent PCs appear automatically.");
             empty.setTextSize(13);
             empty.setTextColor(textSecondary);
             hiveDevicesContainer.addView(empty);
             return;
         }
 
-        for (DeviceSession session : peers.sessions()) {
+        if (hasBt) {
+            for (DeviceSession session : peers.sessions()) {
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.VERTICAL);
+                row.setPadding(dp(16), dp(12), dp(16), dp(12));
+                android.graphics.drawable.GradientDrawable bg =
+                        new android.graphics.drawable.GradientDrawable();
+                bg.setColor(rowBg);
+                bg.setCornerRadius(16f);
+                row.setBackground(bg);
+
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+                lp.bottomMargin = dp(8);
+                row.setLayoutParams(lp);
+
+                TextView nameView = new TextView(this);
+                nameView.setText("●  " + safeName(session.device) + "  (Android)");
+                nameView.setTextSize(15);
+                nameView.setTypeface(null, android.graphics.Typeface.BOLD);
+                nameView.setTextColor(ok);
+                row.addView(nameView);
+
+                TextView metaView = new TextView(this);
+                metaView.setText(session.address()
+                        + "  •  RTT " + format(session.metrics.ewmaMs()) + " ms"
+                        + "  •  p95 " + session.metrics.p95Ms() + " ms");
+                metaView.setTextSize(12);
+                metaView.setTextColor(textSecondary);
+                metaView.setPadding(0, dp(3), 0, 0);
+                row.addView(metaView);
+
+                TextView hintView = new TextView(this);
+                hintView.setText("Tap to open unified device control →");
+                hintView.setTextSize(12);
+                hintView.setTextColor(textPrimary);
+                hintView.setPadding(0, dp(4), 0, 0);
+                row.addView(hintView);
+
+                row.setOnClickListener(v -> startActivity(new Intent(this, DeviceSessionActivity.class)));
+                hiveDevicesContainer.addView(row);
+            }
+        }
+
+        final int accent = android.graphics.Color.parseColor("#55D6FF");
+        for (HiveBeaconListener.DiscoveredNode node : desktopSnapshot) {
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.VERTICAL);
             row.setPadding(dp(16), dp(12), dp(16), dp(12));
@@ -1667,30 +1735,59 @@ public final class MainActivity extends Activity {
             row.setLayoutParams(lp);
 
             TextView nameView = new TextView(this);
-            nameView.setText("●  " + safeName(session.device));
-            nameView.setTextSize(15);
+            nameView.setText("◈  " + node.name + "  (" + node.kindLabel() + " • Auto-discovered)");
+            nameView.setTextSize(14);
             nameView.setTypeface(null, android.graphics.Typeface.BOLD);
-            nameView.setTextColor(ok);
+            nameView.setTextColor(accent);
             row.addView(nameView);
 
             TextView metaView = new TextView(this);
-            metaView.setText(session.address()
-                    + "  •  RTT " + format(session.metrics.ewmaMs()) + " ms"
-                    + "  •  p95 " + session.metrics.p95Ms() + " ms");
+            metaView.setText(node.host + ":" + node.tcpPort
+                    + "  •  ID " + DeviceIdentity.formatDeviceId(node.name + "@" + node.host));
             metaView.setTextSize(12);
             metaView.setTextColor(textSecondary);
             metaView.setPadding(0, dp(3), 0, 0);
             row.addView(metaView);
 
-            TextView hintView = new TextView(this);
-            hintView.setText("Tap to open unified device control →");
-            hintView.setTextSize(12);
-            hintView.setTextColor(textPrimary);
-            hintView.setPadding(0, dp(4), 0, 0);
-            row.addView(hintView);
-
-            row.setOnClickListener(v -> startActivity(new Intent(this, DeviceSessionActivity.class)));
             hiveDevicesContainer.addView(row);
+        }
+    }
+
+    @Override protected void onStart() {
+        super.onStart();
+        if (beaconListener == null) {
+            beaconListener = new HiveBeaconListener(nodes -> runOnUiThread(() -> {
+                synchronized (discoveredDesktops) {
+                    discoveredDesktops.clear();
+                    discoveredDesktops.addAll(nodes);
+                }
+                refreshHiveDevices();
+            }));
+            beaconListener.start();
+        }
+    }
+
+    @Override protected void onStop() {
+        if (beaconListener != null) {
+            beaconListener.close();
+            beaconListener = null;
+        }
+        super.onStop();
+    }
+
+    private void autoConnectPairedIfController() {
+        if (autoConnectAttempted || peers == null) return;
+        if (!hasBluetoothPermission()) return;
+        if (!ControllerAccessGate.isControllerUnlocked(this)) return;
+        autoConnectAttempted = true;
+        try {
+            inspectBluetooth();
+            if (!devices.isEmpty()) {
+                peers.connectAll(devices);
+                updateStatus("Auto-connecting " + devices.size() + " paired Hive device(s)…");
+            }
+        } catch (Exception error) {
+            updateStatus("Auto-connect skipped: " + safeError(error));
         }
     }
 

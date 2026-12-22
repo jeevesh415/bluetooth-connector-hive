@@ -33,6 +33,12 @@ pub fn hash_access_code(salt: &[u8], code: &str) -> [u8; 32] {
     sha256(&buf)
 }
 
+/// Derive a deterministic 32-byte HMAC session key from the owner's Controller Access Code
+/// so remote Hive nodes can cryptographically verify Phone A holds the code.
+pub fn derive_controller_session_key(code: &str) -> [u8; 32] {
+    hash_access_code(b"hive-ctrl-v1", code.trim())
+}
+
 #[derive(Debug, Clone)]
 pub struct ControllerGate {
     salt: Vec<u8>,

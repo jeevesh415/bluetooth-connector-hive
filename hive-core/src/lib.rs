@@ -7,6 +7,7 @@
 pub mod access;
 pub mod crypto;
 pub mod discovery;
+pub mod identity;
 pub mod math;
 pub mod protocol;
 pub mod scheduler;
