@@ -1,8 +1,12 @@
-//! Compact binary framing, IEEE 802.3 CRC32 integrity check, and sliding-window replay guard.
+//! Compact binary framing, IEEE 802.3 CRC32 integrity check, optional HMAC-SHA256 authentication,
+//! and sliding-window replay guard.
+
+use crate::crypto::{ct_eq, hmac_sha256};
 
 pub const MAGIC: [u8; 2] = *b"HV";
 pub const VERSION: u8 = 1;
 pub const HEADER_LEN: usize = 20;
+pub const AUTH_TAG_LEN: usize = 32;
 pub const MAX_PAYLOAD_LEN: usize = 4 * 1024 * 1024; // 4 MiB safety cap per frame.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +53,7 @@ pub enum CodecError {
     UnknownKind(u8),
     PayloadTooLarge(usize),
     ChecksumMismatch,
+    AuthenticationFailed,
 }
 
 impl Frame {
@@ -66,6 +71,14 @@ impl Frame {
         out.extend_from_slice(&crc.to_be_bytes());
         out.extend_from_slice(&self.payload);
         Ok(out)
+    }
+
+    /// Encode a frame and append a 32-byte RFC 2104 HMAC-SHA256 authentication tag.
+    pub fn encode_signed(&self, key: &[u8]) -> Result<Vec<u8>, CodecError> {
+        let mut encoded = self.encode()?;
+        let tag = hmac_sha256(key, &encoded);
+        encoded.extend_from_slice(&tag);
+        Ok(encoded)
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
@@ -98,6 +111,21 @@ impl Frame {
             seq,
             payload: payload.to_vec(),
         })
+    }
+
+    /// Verify the trailing 32-byte HMAC-SHA256 tag in constant time before decoding.
+    pub fn decode_verified(buf: &[u8], key: &[u8]) -> Result<Self, CodecError> {
+        if buf.len() < HEADER_LEN + AUTH_TAG_LEN {
+            return Err(CodecError::Truncated);
+        }
+        let body_len = buf.len() - AUTH_TAG_LEN;
+        let body = &buf[..body_len];
+        let provided_tag = &buf[body_len..];
+        let expected_tag = hmac_sha256(key, body);
+        if !ct_eq(provided_tag, &expected_tag) {
+            return Err(CodecError::AuthenticationFailed);
+        }
+        Self::decode(body)
     }
 }
 
