@@ -1,0 +1,9 @@
+[package]
+name = "hive-agent"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight native desktop node agent for the Bluetooth Connector Hive."
+license = "MIT"
+
+[dependencies]
+hive-core = { path = "../hive-core" }

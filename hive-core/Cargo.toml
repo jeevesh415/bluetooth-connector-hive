@@ -1,0 +1,10 @@
+[package]
+name = "hive-core"
+version = "0.1.0"
+edition = "2021"
+description = "Cross-platform, memory-safe Hive core engine for adaptive multipath data transfer, precise control filtering, and authenticated binary framing."
+license = "MIT"
+
+[lib]
+name = "hive_core"
+crate-type = ["lib", "cdylib", "staticlib"]
