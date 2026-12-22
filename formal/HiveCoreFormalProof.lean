@@ -151,9 +151,7 @@ theorem replay_never_decreases_max (r : ReplayState) (seq : Nat) :
         by_cases hStale : r.maxSeq - seq ≥ replayWindowWidth
         · simp [hStale]
         · simp [hStale]
-          by_cases hDup : r.window &&& 1 <<< (r.maxSeq - seq) ≠ 0
-          · simp [hDup]
-          · simp [hDup]
+          split <;> exact Nat.le_refl _
 
 /-! ## 3. Resumable Chunk Transfer Geometry (`transfer.rs`) -/
 
