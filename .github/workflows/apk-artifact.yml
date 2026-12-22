@@ -119,6 +119,44 @@ jobs:
             echo "configured=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Publish public debug APK to latest release when unsigned
+        if: steps.signing.outputs.configured == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          CURRENT_MAIN_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq '.sha')"
+          if [[ "$CURRENT_MAIN_SHA" != "$GITHUB_SHA" ]]; then
+            echo "::notice::Skipping stale debug release run; main advanced to $CURRENT_MAIN_SHA"
+            exit 0
+          fi
+          if gh release view latest >/dev/null 2>&1; then
+            ASSET_NAMES="$(gh release view latest --json assets --jq '.assets[].name')"
+            if printf '%s\n' "$ASSET_NAMES" | grep -Fxq "blutooth-connector.apk"; then
+              echo "::notice::Preserving existing signed release APK on latest; skipping debug overwrite."
+              exit 0
+            fi
+            gh release upload latest \
+              blutooth-connector-debug.apk \
+              blutooth-connector-debug.apk.sha256 \
+              blutooth-connector-build-info.txt \
+              --clobber
+          else
+            gh release create latest \
+              blutooth-connector-debug.apk \
+              blutooth-connector-debug.apk.sha256 \
+              blutooth-connector-build-info.txt \
+              --target "${GITHUB_SHA}" \
+              --title "Latest Android APK (Bluetooth Connector Hive)" \
+              --notes "Direct 1-tap Android APK download (Android 10+) built automatically from main. Currently debug-signed until the four ANDROID_KEYSTORE_* secrets are configured for update-safe release signing."
+          fi
+          gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/latest" -f sha="${GITHUB_SHA}" -F force=true || true
+          RELEASE_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/latest" --jq '.id')"
+          gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            -f target_commitish="${GITHUB_SHA}" \
+            -f name="Latest Android APK (Bluetooth Connector Hive)" \
+            -f body="Direct 1-tap Android APK download (Android 10+) built automatically from main (${GITHUB_SHA:0:7}). Currently debug-signed until the four ANDROID_KEYSTORE_* secrets are configured for update-safe release signing."
+
       - name: Decode release signing key
         if: steps.signing.outputs.configured == 'true'
         env:

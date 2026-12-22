@@ -1,5 +1,14 @@
 # bluetooth-connector-hive
 
+<p align="left">
+  <a href="https://github.com/jeevesh415/bluetooth-connector-hive/releases/latest/download/blutooth-connector-debug.apk"><strong>⬇️ DOWNLOAD ANDROID APK (1-Tap Direct Download)</strong></a>
+</p>
+
+> **Direct APK link (Android 10+):** https://github.com/jeevesh415/bluetooth-connector-hive/releases/latest/download/blutooth-connector-debug.apk
+> **Releases page (SHA-256 & build info):** https://github.com/jeevesh415/bluetooth-connector-hive/releases/latest
+>
+> *Install:* Tap the link above → open `blutooth-connector-debug.apk` → allow **Install unknown apps** if asked → tap **Install**. *(Currently debug-signed until the 4 `ANDROID_KEYSTORE_*` signing secrets are added for update-safe signed releases.)*
+
 **Unified monorepo for the Bluetooth Connector Hive — Android controller/receiver app, memory-safe Rust `hive-core` engine, and lightweight desktop `hive-agent`.**
 
 ## Vision
