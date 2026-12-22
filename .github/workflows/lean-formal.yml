@@ -39,3 +39,6 @@ jobs:
           tail -n +2 formal/BlutoothConnectorRefinement.lean > /tmp/refinement_body.lean
           cat formal/BlutoothConnectorFormalProof.lean /tmp/refinement_body.lean > /tmp/blutooth_all_formal.lean
           lean /tmp/blutooth_all_formal.lean
+
+      - name: Type-check Hive Core formal proof
+        run: lean formal/HiveCoreFormalProof.lean
