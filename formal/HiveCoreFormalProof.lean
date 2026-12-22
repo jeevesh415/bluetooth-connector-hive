@@ -213,14 +213,10 @@ def clampWindow (raw minW maxW : Nat) : Nat :=
 theorem clamp_window_in_range (raw minW maxW : Nat)
     (hMin : minW ≥ 1) (hOrder : minW ≤ maxW) :
     minW ≤ clampWindow raw minW maxW ∧ clampWindow raw minW maxW ≤ maxW := by
-  unfold clampWindow
   have hLo : Nat.max 1 minW = minW := Nat.max_eq_right hMin
-  rw [hLo]
   have hHi : Nat.max minW maxW = maxW := Nat.max_eq_right hOrder
-  rw [hHi]
-  constructor
-  · exact Nat.le_min.mpr ⟨hOrder, Nat.le_max_left minW raw⟩
-  · exact Nat.min_le_left maxW (Nat.max minW raw)
+  simp only [clampWindow, hLo, hHi]
+  exact ⟨Nat.le_min.mpr ⟨hOrder, Nat.le_max_left minW raw⟩, Nat.min_le_left maxW _⟩
 
 /-! ## 5. Persistent 12-Digit Hive Device Identity (`identity.rs` / `DeviceIdentity.java`) -/
 
