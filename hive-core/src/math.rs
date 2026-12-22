@@ -383,4 +383,153 @@ mod tests {
         // Very slow Bluetooth link stays at min window.
         assert_eq!(optimal_inflight_window(200_000.0, 50.0, 1_048_576, 1, 32), 1);
     }
+
+    #[test]
+    fn kalman_motion_tracks_velocity_and_predicts_ahead() {
+        let mut kf = KalmanMotion1D::default();
+        // Constant velocity: 0.5 units/sec sampled every 20ms.
+        for i in 0..25 {
+            let t = i as f64 * 0.02;
+            kf.update(0.1 + 0.5 * t, t);
+        }
+        let now_x = kf.position();
+        let pred_50ms = kf.predict(0.05);
+        assert!(pred_50ms > now_x + 0.015 && pred_50ms < now_x + 0.035,
+            "unexpected prediction: now={now_x}, pred={pred_50ms}");
+    }
+
+    #[test]
+    fn fec_parity_scales_with_loss_rate_and_bounds_cleanly() {
+        assert_eq!(recommended_fec_parity(10, 0.0), 0);
+        let low = recommended_fec_parity(20, 0.02);
+        let high = recommended_fec_parity(20, 0.20);
+        assert!(low >= 1 && low < high, "expected parity to increase with loss: low={low}, high={high}");
+        assert!(high <= 20, "parity should stay bounded by data shards");
+    }
+}
+
+/// 2-state constant-velocity Kalman filter `(position, velocity)` for low-latency
+/// remote pointer/motion prediction across wireless links.
+///
+/// The prediction horizon is clamped to `[0.0, 0.12]` seconds so packet spikes never
+/// cause wild cursor overshoot on the controlled device.
+#[derive(Debug, Clone, Copy)]
+pub struct KalmanMotion1D {
+    pos: f64,
+    vel: f64,
+    p00: f64,
+    p01: f64,
+    p10: f64,
+    p11: f64,
+    accel_var: f64,
+    meas_var: f64,
+    last_t_sec: Option<f64>,
+}
+
+impl Default for KalmanMotion1D {
+    fn default() -> Self {
+        Self::new(4.0, 0.0005)
+    }
+}
+
+impl KalmanMotion1D {
+    pub fn new(accel_var: f64, meas_var: f64) -> Self {
+        Self {
+            pos: 0.0,
+            vel: 0.0,
+            p00: 1.0,
+            p01: 0.0,
+            p10: 0.0,
+            p11: 1.0,
+            accel_var: accel_var.max(1e-6),
+            meas_var: meas_var.max(1e-6),
+            last_t_sec: None,
+        }
+    }
+
+    /// Assimilate position measurement `z` at monotonic timestamp `t_sec`.
+    pub fn update(&mut self, z: f64, t_sec: f64) -> (f64, f64) {
+        if !z.is_finite() || !t_sec.is_finite() {
+            return (self.pos, self.vel);
+        }
+        let prev_t = match self.last_t_sec {
+            Some(pt) if t_sec > pt => pt,
+            _ => {
+                self.pos = z;
+                self.vel = 0.0;
+                self.p00 = self.meas_var;
+                self.p01 = 0.0;
+                self.p10 = 0.0;
+                self.p11 = 1.0;
+                self.last_t_sec = Some(t_sec);
+                return (self.pos, self.vel);
+            }
+        };
+
+        let dt = (t_sec - prev_t).clamp(1e-4, 0.5);
+        let dt2 = dt * dt;
+        let dt3 = dt2 * dt;
+        let dt4 = dt3 * dt;
+
+        // Predict step: F = [[1, dt], [0, 1]]
+        let pred_pos = self.pos + self.vel * dt;
+        let pred_vel = self.vel;
+
+        let q00 = 0.25 * dt4 * self.accel_var;
+        let q01 = 0.5 * dt3 * self.accel_var;
+        let q11 = dt2 * self.accel_var;
+
+        let p00 = self.p00 + dt * (self.p10 + self.p01) + dt2 * self.p11 + q00;
+        let p01 = self.p01 + dt * self.p11 + q01;
+        let p10 = self.p10 + dt * self.p11 + q01;
+        let p11 = self.p11 + q11;
+
+        // Update step: H = [1, 0]
+        let s = p00 + self.meas_var;
+        let k0 = p00 / s;
+        let k1 = p10 / s;
+        let innov = z - pred_pos;
+
+        self.pos = pred_pos + k0 * innov;
+        self.vel = pred_vel + k1 * innov;
+        self.p00 = (1.0 - k0) * p00;
+        self.p01 = (1.0 - k0) * p01;
+        self.p10 = p10 - k1 * p00;
+        self.p11 = p11 - k1 * p01;
+        self.last_t_sec = Some(t_sec);
+
+        (self.pos, self.vel)
+    }
+
+    pub fn position(&self) -> f64 {
+        self.pos
+    }
+
+    pub fn velocity(&self) -> f64 {
+        self.vel
+    }
+
+    /// Predict position `lookahead_sec` ahead (clamped to `[0.0, 0.12]` s for safety).
+    pub fn predict(&self, lookahead_sec: f64) -> f64 {
+        let dt = lookahead_sec.clamp(0.0, 0.12);
+        self.pos + self.vel * dt
+    }
+}
+
+/// Adaptive FEC parity shard recommendation for bursty wireless links.
+///
+/// Given `data_shards` (`k`) and observed packet loss rate `loss_rate` in `[0.0, 0.5]`,
+/// computes the parity count `m` targeting ~99% block recovery via a normal tail bound
+/// `ceil(E[losses] + 2.33 * std(losses))`, clamped to `[0, data_shards]`.
+pub fn recommended_fec_parity(data_shards: usize, loss_rate: f64) -> usize {
+    if data_shards == 0 || !loss_rate.is_finite() || loss_rate <= 0.0 {
+        return 0;
+    }
+    let p = loss_rate.clamp(0.0, 0.5);
+    let k = data_shards as f64;
+    let mu = k * p;
+    let sigma = (k * p * (1.0 - p)).sqrt();
+    // Solve m such that expected losses in (k + m) shards fit with z = 2.33 (~99%).
+    let raw = (mu + 2.33 * sigma).ceil() as usize;
+    raw.max(1).min(data_shards)
 }

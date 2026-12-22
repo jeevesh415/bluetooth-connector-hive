@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "hive-core",
     "hive-agent",
+    "hive-mcp",
 ]
 
 [profile.release]

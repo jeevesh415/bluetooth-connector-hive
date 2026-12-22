@@ -115,44 +115,48 @@ public final class DeviceSessionActivity extends Activity {
         peersCard.addView(peerList);
         root.addView(peersCard);
 
-        addSection(root, "LIVE CONTROL");
-        addButton(root, "◉  View screen + remote control", panel2, textPrimary,
+        addSection(root, "1. SCREEN, CAMERA & MOTION CONTROL");
+        addButton(root, "◉  View Phone B screen & control touch motion", panel2, textPrimary,
                 v -> openViewer());
-        addButton(root, "■  Stop remote stream", panel2, textPrimary,
-                v -> stopStream());
-        addButton(root, "●  Start screen + microphone stream", accent, bg,
+        addButton(root, "●  Share this screen + mic", accent, bg,
                 v -> startScreenStream());
+        addButton(root, "■  Stop live stream", panel2, textPrimary,
+                v -> stopStream());
+        addButton(root, "◎  Live camera stream (engine ready • wiring next)", panel2, textPrimary,
+                v -> showCameraInfo());
 
-        addSection(root, "DEVICE");
-        addButton(root, "▣  Refresh device information + state", panel2, textPrimary,
+        addSection(root, "2. DEVICE & APPS");
+        addButton(root, "▣  Check battery, screen & device state", panel2, textPrimary,
                 v -> queryDevice());
         addButton(root, "▶  Launch an app on this device", panel2, textPrimary,
                 v -> launchApp());
 
-        addSection(root, "FILES + NETWORK");
-        addButton(root, "⇧  Send file to selected device", panel2, textPrimary,
+        addSection(root, "3. FAST FILES & DIRECT LINKS");
+        addButton(root, "⇧  Send file (auto-resumes if interrupted)", panel2, textPrimary,
                 v -> chooseFile());
-        addButton(root, "⌁  Start Wi-Fi Direct discovery", panel2, textPrimary,
+        addButton(root, "⌁  Start Wi-Fi Direct fast link", panel2, textPrimary,
                 v -> startWifiDirect());
-        addButton(root, "◌  Start Wi-Fi Aware transport", panel2, textPrimary,
+        addButton(root, "◌  Start Wi-Fi Aware fast link", panel2, textPrimary,
                 v -> startWifiAware());
 
-        addSection(root, "AUTHORIZATION");
-        addButton(root, "✓  Authorize remote control", panel2, textPrimary,
+        addSection(root, "4. AI AGENT BRIDGE (MCP / TOKEN AUTH)");
+        addButton(root, "✦  Connect any AI agent (hive-mcp guide)", panel2, textPrimary,
+                v -> showMcpInfo());
+
+        addSection(root, "5. SECURITY & PERMISSIONS");
+        addButton(root, "✓  Allow remote touch control for this peer", panel2, textPrimary,
                 v -> authorize(true));
-        addButton(root, "×  Revoke remote control", panel2, textPrimary,
+        addButton(root, "×  Revoke remote touch control", panel2, textPrimary,
                 v -> authorize(false));
-        addButton(root, "⇧  Authorize file transfer", panel2, textPrimary,
+        addButton(root, "⇧  Allow fast file transfer for this peer", panel2, textPrimary,
                 v -> authorizeBulk(true));
         addButton(root, "×  Revoke file transfer", panel2, textPrimary,
                 v -> authorizeBulk(false));
-        addButton(root, "↻  Forget peer identity pin and reconnect", red, textPrimary,
+        addButton(root, "↻  Forget peer identity pin & reconnect", red, textPrimary,
                 v -> forgetPeerIdentityPin());
-        addButton(root, "⚙  Open Accessibility settings", panel2, textPrimary,
+        addButton(root, "⚙  Open Accessibility settings (for touch)", panel2, textPrimary,
                 v -> openAccessibility());
-
-        addSection(root, "DEVICE ADMIN");
-        addButton(root, "▣  Device-admin enrollment", panel2, textPrimary,
+        addButton(root, "▣  Device-admin enrollment (optional)", panel2, textPrimary,
                 v -> openDeviceAdmin());
 
         addGap(root, 12);
@@ -635,6 +639,31 @@ public final class DeviceSessionActivity extends Activity {
             while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
         }
         return target;
+    }
+
+    private void showCameraInfo() {
+        boolean granted = checkSelfPermission(Manifest.permission.CAMERA)
+                == PackageManager.PERMISSION_GRANTED;
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Live Camera Streaming")
+                .setMessage(granted
+                        ? "CAMERA permission is granted and WebRTC Camera2 capture (startCamera / switchCamera) is wired into LowLatencyRtcEngine.\n\nNext step: connect the signaling trigger so Phone A can open Phone B's rear or front camera directly from this button."
+                        : "Grant CAMERA permission so this device can share its live camera feed once the remote camera trigger is connected.")
+                .setPositiveButton(granted ? "OK" : "Request Camera Permission", (d, w) -> {
+                    if (!granted) {
+                        requestPermissions(new String[]{Manifest.permission.CAMERA}, 405);
+                    }
+                })
+                .setNegativeButton("Close", null)
+                .show();
+    }
+
+    private void showMcpInfo() {
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Connect Any AI Agent (MCP)")
+                .setMessage("This repository ships the zero-dependency Rust MCP server `hive-mcp` (JSON-RPC 2.0, protocol 2025-03-26).\n\nRun on your computer:\n  cargo run --release -p hive-mcp\n\nSet HIVE_MCP_BEARER_TOKEN for bearer-token auth and HIVE_SESSION_KEY for HMAC-SHA256 node frames.\n\nTools exposed:\n• hive_status\n• hive_list_capabilities\n• hive_optimal_transfer_plan\n• hive_predict_pointer\n• hive_ping_agent\n• hive_send_control")
+                .setPositiveButton("Got it", null)
+                .show();
     }
 
     @Override protected void onResume() {

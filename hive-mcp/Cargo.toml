@@ -1,0 +1,9 @@
+[package]
+name = "hive-mcp"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Model Context Protocol (MCP) server connecting AI agents to the Bluetooth Connector Hive."
+license = "MIT"
+
+[dependencies]
+hive-core = { path = "../hive-core" }

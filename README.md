@@ -25,7 +25,8 @@ One controller (**Phone A**) seamlessly coordinates multiple devices — Android
 | :--- | :--- |
 | **`app/`** | Android application (`minSdk 29`, `targetSdk 36`, Java 17) — Hive Readiness & Permissions Wizard, Live Connected Hive Devices dashboard, Bluetooth RFCOMM/L2CAP control, Wi-Fi Direct/Aware, WebRTC screen/mic, Accessibility automation, encrypted multipath bulk transfer. |
 | **`hive-core/`** | Zero-dependency, memory-safe Rust library (`lib`, `cdylib`, `staticlib`) ready for Android JNI and desktop binaries. |
-| **`hive-agent/`** | Lightweight native desktop TCP node agent speaking the exact `hive-core` framed protocol. |
+| **`hive-agent/`** | Lightweight native desktop TCP node agent speaking the exact `hive-core` framed protocol (with optional HMAC-SHA256 auth and UDP auto-discovery beacon). |
+| **`hive-mcp/`** | Zero-dependency **Model Context Protocol (MCP 2025-03-26)** JSON-RPC 2.0 server connecting any AI agent (Antigravity, Claude, Gemini CLI, Codex) to the Hive with bearer-token auth. |
 | **`docs/`** | Architecture, protocol, multi-device, validation matrix, and engineering audit docs. |
 | **`formal/`** | Lean 4 formal protocol proof and concrete refinement modules. |
 | **`web/`** | Lightweight static Hive overview page (`app/src/main/assets/web/index.html` is the in-app WebView dashboard). |
@@ -34,16 +35,19 @@ One controller (**Phone A**) seamlessly coordinates multiple devices — Android
 
 - **RFC 6298 RTT Estimator (`RttEstimator`)** — Jacobson/Karels `SRTT`, `RTTVAR`, and exponential-backoff `RTO`.
 - **1€ Adaptive Filter (`OneEuroFilter` / `OneEuroFilter2D`)** — jitter-free steady touch with instant swipe response (Casiez et al., CHI 2012).
+- **Kalman Motion Predictor (`KalmanMotion1D`)** — 2-state constant-velocity `(position, velocity)` filter predicting pointer position up to 120 ms ahead to compensate wireless latency without overshoot.
 - **Aspect-Fit Homography (`ViewportMapper`)** — exact touch coordinate mapping across letterboxed/pillarboxed video frames.
 - **Hann-Windowed DFT Instability Estimator** — implemented in both Rust (`hive-core`) and Android (`SpectralPathScheduler`), suppressing spectral leakage on short sample windows.
 - **Little's Law / BDP Window Sizer** — computes optimal in-flight chunk count per link without bufferbloat.
+- **Adaptive FEC Parity Estimator (`recommended_fec_parity`)** — normal tail-bound parity shard sizing targeting ~99% block recovery on bursty wireless links.
 - **UCB1 + Softmax Multipath Scheduler (`HiveScheduler`)** — automatically prefers fast stable links (Wi-Fi Direct / Hotspot / Aware) and demotes failing links back to Bluetooth.
-- **Wire Protocol (`hive-core/src/protocol.rs`)** — 20-byte binary frame (`HV` magic, version 1, kind, seq, length, IEEE 802.3 CRC32) + 64-wide sliding-window replay guard.
+- **Controller Access Gate (`access.rs` / `ControllerAccessGate.java`)** — salted SHA-256 role gating (`Node` vs `Controller` / Phone A) with constant-time compare and 5-attempt lockout.
+- **Wire Protocol (`hive-core/src/protocol.rs`)** — 20-byte binary frame (`HV` magic, version 1, kind, seq, length, IEEE 802.3 CRC32) + optional HMAC-SHA256 tag + 64-wide sliding-window replay guard.
 - **Resumable Transfers (`hive-core/src/transfer.rs`)** — overflow-safe `ChunkTracker` with compact 64-bit word bitset.
 
 ## Build & Test
 
-### Rust Workspace (`hive-core` + `hive-agent`)
+### Rust Workspace (`hive-core` + `hive-agent` + `hive-mcp`)
 
 ```bash
 # Run unit and loopback integration tests
@@ -53,8 +57,32 @@ cargo test --workspace --all-targets
 cargo build --release --workspace
 
 # Run desktop node agent (default: 127.0.0.1:47821)
-cargo run --release -p hive-agent
+cargo run --release -p hive-agent -- --beacon --name my-pc
+
+# Run MCP server for AI agents (stdio JSON-RPC 2.0)
+HIVE_MCP_BEARER_TOKEN="replace-with-random-token" cargo run --release -p hive-mcp
 ```
+
+### Connect Any AI Agent (MCP Config Example)
+
+```json
+{
+  "mcpServers": {
+    "bluetooth-connector-hive": {
+      "command": "/path/to/bluetooth-connector-hive/target/release/hive-mcp",
+      "env": {
+        "HIVE_MCP_BEARER_TOKEN": "replace-with-random-token",
+        "HIVE_SESSION_KEY": "optional-hmac-session-key"
+      }
+    }
+  }
+}
+```
+
+### Current Capability Status (Honest)
+
+- **Ready now:** Bluetooth RFCOMM/L2CAP control, Wi-Fi Direct / Aware fast links, WebRTC screen share + mic + Accessibility remote touch control, device state & app launch, encrypted resumable file transfer, **🔑 Access Code** role gate, `hive-agent` desktop node (auth + UDP beacon), and `hive-mcp` AI agent bridge (bearer-token auth).
+- **Engine ready / next to wire:** WebRTC `Camera2` capture (`startCamera` / `switchCamera`) and `CAMERA` permission are implemented in `LowLatencyRtcEngine`; remote signaling trigger from Phone A → Phone B camera is next. Full OAuth 2.0 PKCE remote gateway is planned on top of the current bearer-token check.
 
 ### Android App (`app/`)
 

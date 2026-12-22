@@ -12,3 +12,10 @@ dependencies = [
 [[package]]
 name = "hive-core"
 version = "0.1.0"
+
+[[package]]
+name = "hive-mcp"
+version = "0.1.0"
+dependencies = [
+ "hive-core",
+]

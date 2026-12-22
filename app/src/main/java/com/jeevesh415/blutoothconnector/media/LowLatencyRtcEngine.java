@@ -63,6 +63,7 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
     private VideoTrack videoTrack;
     private SurfaceTextureHelper surfaceTextureHelper;
     private org.webrtc.VideoCapturer screenCapturer;
+    private CameraVideoCapturer cameraCapturer;
     private DataChannel controlChannel;
     private final ArrayDeque<String> pendingControl = new ArrayDeque<>();
     private static final int MAX_PENDING_CONTROL = 32;
@@ -261,6 +262,53 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
 
         videoTrack = factory.createVideoTrack("screen", videoSource);
         peer.addTrack(videoTrack);
+    }
+
+    /**
+     * Start WebRTC camera capture (rear or front) after runtime CAMERA permission is granted.
+     * Mutually exclusive with screen capture on the single outgoing video track.
+     */
+    public synchronized void startCamera(boolean preferBack, int width, int height, int fps) {
+        if (cameraCapturer != null || screenCapturer != null) return;
+        Camera2Enumerator enumerator = new Camera2Enumerator(context);
+        String chosen = null;
+        for (String name : enumerator.getDeviceNames()) {
+            if (preferBack && enumerator.isBackFacing(name)) {
+                chosen = name;
+                break;
+            }
+            if (!preferBack && enumerator.isFrontFacing(name)) {
+                chosen = name;
+                break;
+            }
+        }
+        if (chosen == null && enumerator.getDeviceNames().length > 0) {
+            chosen = enumerator.getDeviceNames()[0];
+        }
+        if (chosen == null) {
+            throw new IllegalStateException("No compatible Camera2 device found");
+        }
+        CameraVideoCapturer capturer = enumerator.createCapturer(chosen, null);
+        if (capturer == null) {
+            throw new IllegalStateException("Could not create camera capturer");
+        }
+
+        videoSource = factory.createVideoSource(false);
+        surfaceTextureHelper = SurfaceTextureHelper.create(
+                "BCL-camera-capture",
+                eglBase.getEglBaseContext());
+        capturer.initialize(surfaceTextureHelper, context, videoSource.getCapturerObserver());
+        capturer.startCapture(width, height, fps);
+        cameraCapturer = capturer;
+
+        videoTrack = factory.createVideoTrack("camera", videoSource);
+        peer.addTrack(videoTrack);
+    }
+
+    public synchronized void switchCamera() {
+        if (cameraCapturer != null) {
+            cameraCapturer.switchCamera(null);
+        }
     }
 
     public synchronized void createControlChannel() {
@@ -468,6 +516,13 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
         if (!closed.compareAndSet(false, true)) return;
         try {
             if (screenCapturer != null) screenCapturer.stopCapture();
+        } catch (Exception ignored) {}
+        try {
+            if (cameraCapturer != null) {
+                cameraCapturer.stopCapture();
+                cameraCapturer.dispose();
+                cameraCapturer = null;
+            }
         } catch (Exception ignored) {}
         pendingControl.clear();
         pendingLocalIce.clear();
