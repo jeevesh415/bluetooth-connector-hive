@@ -1,5 +1,23 @@
+# Rust
 /target/
 **/target/
+
+# Gradle / Android
+.gradle/
+**/build/
+local.properties
+
+# IDE / OS
+.idea/
+*.iml
 .DS_Store
 *.swp
 *.swo
+
+# Android signing credentials — never commit private keys or passwords
+*.jks
+*.keystore
+*.p12
+*.pfx
+keystore.properties
+signing.properties
