@@ -73,10 +73,11 @@ theorem unlock_succeeds_only_on_matching_hash (s : GateState) (cand now expected
     (hTime : ¬ (now < s.lockedUntilSec)) (hHash : s.codeHash = some expected)
     (hOk : (unlockStep s cand now).2 = true) :
     cand = expected ∧ (unlockStep s cand now).1.role = Role.controller := by
-  simp [unlockStep, hTime, hHash] at hOk ⊢
   by_cases hEq : cand = expected
-  · simp [hEq]
-  · simp [hEq] at hOk
+  · simp [unlockStep, hTime, hHash, hEq]
+  · by_cases hLock : s.failedAttempts + 1 ≥ maxFailedAttempts
+    · simp [unlockStep, hTime, hHash, hEq, hLock] at hOk
+    · simp [unlockStep, hTime, hHash, hEq, hLock] at hOk
 
 theorem max_failures_trigger_lockout (s : GateState) (cand now expected : Nat)
     (hTime : ¬ (now < s.lockedUntilSec))
@@ -178,8 +179,7 @@ theorem chunk_count_covers_file (fileSize chunkSize : Nat)
     Nat.succ_mul _ _
   omega
 
-theorem chunk_count_minimal (fileSize chunkSize : Nat)
-    (hf : fileSize > 0) (hc : chunkSize > 0) :
+theorem chunk_count_minimal (fileSize chunkSize : Nat) (hf : fileSize > 0) :
     (chunkCount fileSize chunkSize - 1) * chunkSize < fileSize := by
   have hnz : fileSize ≠ 0 := Nat.ne_of_gt hf
   simp [chunkCount, hnz]
@@ -210,28 +210,17 @@ def clampWindow (raw minW maxW : Nat) : Nat :=
   let hi := Nat.max lo maxW
   Nat.min hi (Nat.max lo raw)
 
-theorem clamp_window_lower_bound (raw minW maxW : Nat) :
-    clampWindow raw minW maxW ≥ Nat.max 1 minW := by
-  unfold clampWindow
-  simp
-  omega
-
-theorem clamp_window_upper_bound (raw minW maxW : Nat) :
-    clampWindow raw minW maxW ≤ Nat.max (Nat.max 1 minW) maxW := by
-  unfold clampWindow
-  simp
-  omega
-
 theorem clamp_window_in_range (raw minW maxW : Nat)
     (hMin : minW ≥ 1) (hOrder : minW ≤ maxW) :
     minW ≤ clampWindow raw minW maxW ∧ clampWindow raw minW maxW ≤ maxW := by
-  have hLo : Nat.max 1 minW = minW := by omega
-  have hHi : Nat.max (Nat.max 1 minW) maxW = maxW := by omega
+  unfold clampWindow
+  have hLo : Nat.max 1 minW = minW := Nat.max_eq_right hMin
+  rw [hLo]
+  have hHi : Nat.max minW maxW = maxW := Nat.max_eq_right hOrder
+  rw [hHi]
   constructor
-  · have := clamp_window_lower_bound raw minW maxW
-    omega
-  · have := clamp_window_upper_bound raw minW maxW
-    omega
+  · exact Nat.le_min.mpr ⟨hOrder, Nat.le_max_left minW raw⟩
+  · exact Nat.min_le_left maxW (Nat.max minW raw)
 
 /-! ## 5. Persistent 12-Digit Hive Device Identity (`identity.rs` / `DeviceIdentity.java`) -/
 
@@ -248,10 +237,10 @@ theorem hive_id_fits_12_digits (raw : Nat) :
 
 theorem hive_id_parts_fit_4_digits (raw : Nat) :
     hiveIdPart1 raw < 10000 ∧ hiveIdPart2 raw < 10000 ∧ hiveIdPart3 raw < 10000 := by
-  have h12 := hive_id_fits_12_digits raw
+  have h12 : hiveIdValue raw < 1000000000000 := hive_id_fits_12_digits raw
   unfold hiveIdPart1 hiveIdPart2 hiveIdPart3
   refine ⟨?_, ?_, ?_⟩
-  · omega
+  · exact Nat.div_lt_of_lt_mul (by omega : hiveIdValue raw < 100000000 * 10000)
   · exact Nat.mod_lt _ (by decide : 0 < 10000)
   · exact Nat.mod_lt _ (by decide : 0 < 10000)
 
@@ -265,7 +254,8 @@ theorem fec_parity_bounded (dataShards rawParity : Nat) :
   unfold fecParityClamp
   by_cases h0 : dataShards = 0
   · simp [h0]
-  · simp [h0]; omega
+  · simp [h0]
+    exact Nat.min_le_left dataShards (Nat.max 1 rawParity)
 
 /-! ## 7. Complete Hive Subsystem Coverage Inventory -/
 
