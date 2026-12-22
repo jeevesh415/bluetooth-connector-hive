@@ -20,6 +20,7 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import com.jeevesh415.blutoothconnector.control.RemoteControlAuthorization;
+import com.jeevesh415.blutoothconnector.hive.ControllerAccessGate;
 import com.jeevesh415.blutoothconnector.protocol.Frame;
 import com.jeevesh415.blutoothconnector.protocol.Protocol;
 import com.jeevesh415.blutoothconnector.protocol.ReliableCommandClient;
@@ -54,6 +55,8 @@ public final class MainActivity extends Activity {
 
     private TextView status;
     private TextView readinessSummary;
+    private TextView roleBadge;
+    private Button accessCodeButton;
     private Button grantPermissionsButton;
     private LinearLayout hiveDevicesContainer;
     private ConnectionService service;
@@ -366,6 +369,23 @@ public final class MainActivity extends Activity {
         subtitle.setPadding(0, 0, 0, dp(20));
         root.addView(subtitle);
 
+        LinearLayout roleCard = card(panel2);
+        roleBadge = new TextView(this);
+        roleBadge.setTextSize(12);
+        roleBadge.setTypeface(null, android.graphics.Typeface.BOLD);
+        roleBadge.setLetterSpacing(0.06f);
+        roleCard.addView(roleBadge);
+
+        accessCodeButton = compactButton("🔑  Access Code  •  Unlock Phone A control");
+        accessCodeButton.setOnClickListener(v -> showAccessCodeDialog());
+        LinearLayout.LayoutParams accessLp = new LinearLayout.LayoutParams(-1, dp(48));
+        accessLp.topMargin = dp(8);
+        accessCodeButton.setLayoutParams(accessLp);
+        roleCard.addView(accessCodeButton);
+        root.addView(roleCard);
+
+        addGap(root, 10);
+
         LinearLayout readinessCard = card(panel);
         TextView readinessLabel = new TextView(this);
         readinessLabel.setText("SETUP & PERMISSIONS");
@@ -435,11 +455,15 @@ public final class MainActivity extends Activity {
         root.addView(scan);
 
         Button connectAll = actionButton("CONNECT  •  Connect paired devices", accent, bg);
-        connectAll.setOnClickListener(v -> connectAll());
+        connectAll.setOnClickListener(v -> {
+            if (!requireControllerAccess()) return;
+            connectAll();
+        });
         root.addView(connectAll);
 
         Button session = actionButton("OPEN SESSION  →  Unified device control", panel2, textPrimary);
         session.setOnClickListener(v -> {
+            if (!requireControllerAccess()) return;
             if (peers == null || peers.sessions().isEmpty()) {
                 status.setText("Connect a device first.");
                 return;
@@ -450,6 +474,7 @@ public final class MainActivity extends Activity {
 
         addGap(root, 16);
 
+        refreshRoleUi();
         refreshReadiness();
         refreshHiveDevices();
 
@@ -1452,8 +1477,89 @@ public final class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        refreshRoleUi();
         refreshReadiness();
         refreshHiveDevices();
+    }
+
+    private void refreshRoleUi() {
+        if (roleBadge == null || accessCodeButton == null) return;
+        boolean unlocked = ControllerAccessGate.isControllerUnlocked(this);
+        boolean configured = ControllerAccessGate.isConfigured(this);
+        if (unlocked) {
+            roleBadge.setText("★  CONTROLLER MODE  •  PHONE A ACCESS ACTIVE");
+            roleBadge.setTextColor(android.graphics.Color.parseColor("#4ADE80"));
+            accessCodeButton.setText("🔑  Access Code  •  Lock or change code");
+        } else {
+            roleBadge.setText(configured
+                    ? "🔒  NODE MODE  •  ENTER ACCESS CODE FOR FULL CONTROL"
+                    : "🔒  NODE MODE  •  SET CONTROLLER ACCESS CODE");
+            roleBadge.setTextColor(android.graphics.Color.parseColor("#FBBF24"));
+            accessCodeButton.setText(configured
+                    ? "🔑  Access Code  •  Unlock Phone A control"
+                    : "🔑  Access Code  •  Create controller code");
+        }
+    }
+
+    private boolean requireControllerAccess() {
+        if (ControllerAccessGate.isControllerUnlocked(this)) {
+            return true;
+        }
+        updateStatus("Controller Access Code required for Phone A actions.");
+        showAccessCodeDialog();
+        return false;
+    }
+
+    private void showAccessCodeDialog() {
+        boolean configured = ControllerAccessGate.isConfigured(this);
+        boolean unlocked = ControllerAccessGate.isControllerUnlocked(this);
+
+        if (unlocked) {
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("Controller Access Code")
+                    .setMessage("Phone A controller mode is currently unlocked on this device.")
+                    .setPositiveButton("Lock Now", (d, w) -> {
+                        ControllerAccessGate.lock(this);
+                        refreshRoleUi();
+                        updateStatus("Returned to Node mode. Controller access locked.");
+                    })
+                    .setNeutralButton("Change Code", (d, w) -> showCodeInputDialog(true))
+                    .setNegativeButton("Close", null)
+                    .show();
+            return;
+        }
+        showCodeInputDialog(!configured);
+    }
+
+    private void showCodeInputDialog(boolean settingNewCode) {
+        final android.widget.EditText input = new android.widget.EditText(this);
+        input.setInputType(android.text.InputType.TYPE_CLASS_NUMBER
+                | android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        input.setHint(settingNewCode
+                ? "Choose access code (min 4 digits)"
+                : "Enter controller access code");
+
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(dp(20), dp(12), dp(20), dp(4));
+        wrap.addView(input);
+
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(settingNewCode ? "Set Controller Access Code" : "Unlock Controller Mode")
+                .setMessage(settingNewCode
+                        ? "Only devices with this code can unlock Phone A full Hive control."
+                        : "Enter the Access Code to promote this device to Phone A controller mode.")
+                .setView(wrap)
+                .setPositiveButton(settingNewCode ? "Save & Unlock" : "Unlock", (d, w) -> {
+                    String entered = input.getText() == null ? "" : input.getText().toString();
+                    ControllerAccessGate.Result result = settingNewCode
+                            ? ControllerAccessGate.setCode(this, entered)
+                            : ControllerAccessGate.unlock(this, entered);
+                    refreshRoleUi();
+                    updateStatus(result.message);
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     private void requestAllSetupPermissions() {

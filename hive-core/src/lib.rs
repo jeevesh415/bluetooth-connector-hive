@@ -4,6 +4,7 @@
 //! - Android (via JNI / UniFFI bridge)
 //! - Desktop agents (Windows / macOS / Linux native binaries)
 
+pub mod access;
 pub mod crypto;
 pub mod discovery;
 pub mod math;
