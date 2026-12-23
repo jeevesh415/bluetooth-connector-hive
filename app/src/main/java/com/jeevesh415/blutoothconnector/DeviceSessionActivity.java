@@ -67,105 +67,179 @@ public final class DeviceSessionActivity extends Activity {
         bindService();
     }
 
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
     private void buildUi() {
+        final int border = Color.parseColor("#243B5C");
+        final int blueFill = Color.parseColor("#1D4ED8");
+
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(bg);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(28, 38, 28, 38);
+        root.setPadding(dp(18), dp(20), dp(18), dp(28));
 
-        TextView eyebrow = text("UNIFIED SESSION", 11, accent);
-        eyebrow.setLetterSpacing(0.12f);
-        root.addView(eyebrow);
+        // --- TOP BAR ---
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
 
-        TextView title = text("Device Control Center", 29, textPrimary);
+        Button backBtn = new Button(this);
+        backBtn.setText("‹");
+        backBtn.setTextSize(26);
+        backBtn.setTextColor(textPrimary);
+        backBtn.setPadding(0, 0, 0, 0);
+        android.graphics.drawable.GradientDrawable backBg =
+                new android.graphics.drawable.GradientDrawable();
+        backBg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+        backBg.setColor(panel2);
+        backBg.setStroke(dp(1), border);
+        backBtn.setBackground(backBg);
+        backBtn.setOnClickListener(v -> finish());
+        LinearLayout.LayoutParams backLp = new LinearLayout.LayoutParams(dp(44), dp(44));
+        backLp.rightMargin = dp(12);
+        topBar.addView(backBtn, backLp);
+
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        titleCol.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
+
+        TextView title = text("Control", 24, textPrimary);
         title.setTypeface(null, Typeface.BOLD);
-        title.setPadding(0, 7, 0, 3);
-        root.addView(title);
+        titleCol.addView(title);
 
-        TextView subtitle = text(
-                "One connected session for screen, control, device state, transfer, network and authorization.",
-                14, textSecondary);
-        root.addView(subtitle);
+        peerInfo = text("Connecting…", 12, green);
+        titleCol.addView(peerInfo);
+        topBar.addView(titleCol);
+        root.addView(topBar);
 
-        addGap(root, 18);
+        addGap(root, dp(12));
 
-        LinearLayout connectionCard = card();
-        TextView label = text("ACTIVE CONNECTION", 11, accent);
-        connectionCard.addView(label);
-
-        peerInfo = text("Connecting…", 15, textPrimary);
-        peerInfo.setPadding(0, 8, 0, 0);
-        connectionCard.addView(peerInfo);
-
-        status = text("Opening session…", 13, textSecondary);
-        status.setPadding(0, 8, 0, 0);
-        connectionCard.addView(status);
-        root.addView(connectionCard);
-
-        addGap(root, 10);
-
-        LinearLayout peersCard = card();
-        TextView peersTitle = text("CONNECTED DEVICES", 11, accent);
-        peersCard.addView(peersTitle);
         peerList = new LinearLayout(this);
         peerList.setOrientation(LinearLayout.VERTICAL);
-        peerList.setPadding(0, 8, 0, 0);
-        peersCard.addView(peerList);
-        root.addView(peersCard);
+        root.addView(peerList);
 
-        addSection(root, "1. SCREEN, CAMERA & MOTION CONTROL");
-        addButton(root, "◉  View Phone B screen & control touch motion", panel2, textPrimary,
-                v -> openViewer());
-        addButton(root, "●  Share this screen + mic", accent, bg,
-                v -> startScreenStream());
-        addButton(root, "■  Stop live stream", panel2, textPrimary,
-                v -> stopStream());
-        addButton(root, "◎  Live camera stream (engine ready • wiring next)", panel2, textPrimary,
-                v -> showCameraInfo());
+        // --- 3x3 AIRDROID ICON GRID ---
+        addSection(root, "REMOTE");
+        root.addView(tileRow(
+                iconTile("🖥️", "Screen", blueFill, accent, textPrimary, v -> openViewer()),
+                iconTile("📡", "Share", panel2, border, textPrimary, v -> startScreenStream()),
+                iconTile("⏹️", "Stop", panel2, border, red, v -> stopStream())));
+        addGap(root, dp(10));
+        root.addView(tileRow(
+                iconTile("📷", "Camera", panel2, border, textPrimary, v -> showCameraInfo()),
+                iconTile("🔋", "Status", panel2, border, textPrimary, v -> queryDevice()),
+                iconTile("🚀", "Apps", panel2, border, textPrimary, v -> launchApp())));
+        addGap(root, dp(10));
+        root.addView(tileRow(
+                iconTile("📁", "Files", panel2, border, textPrimary, v -> chooseFile()),
+                iconTile("⚡", "Wi-Fi", panel2, border, accent, v -> startWifiDirect()),
+                iconTile("🤖", "AI MCP", panel2, border, textPrimary, v -> showMcpInfo())));
 
-        addSection(root, "2. DEVICE & APPS");
-        addButton(root, "▣  Check battery, screen & device state", panel2, textPrimary,
-                v -> queryDevice());
-        addButton(root, "▶  Launch an app on this device", panel2, textPrimary,
-                v -> launchApp());
+        // --- SECURITY 2x2 ---
+        addSection(root, "PERMISSIONS");
+        root.addView(twoTileRow(
+                compactTile("✅", "Allow Touch", panel, border, green, v -> authorize(true)),
+                compactTile("🚫", "Block Touch", panel, border, textSecondary, v -> authorize(false))));
+        addGap(root, dp(8));
+        root.addView(twoTileRow(
+                compactTile("✅", "Allow Files", panel, border, green, v -> authorizeBulk(true)),
+                compactTile("🔄", "Reset Pin", panel, border, red, v -> forgetPeerIdentityPin())));
+        addGap(root, dp(8));
+        root.addView(twoTileRow(
+                compactTile("♿", "Accessibility", panel, border, textPrimary, v -> openAccessibility()),
+                compactTile("🛡️", "Admin", panel, border, textPrimary, v -> openDeviceAdmin())));
 
-        addSection(root, "3. FAST FILES & DIRECT LINKS");
-        addButton(root, "⇧  Send file (auto-resumes if interrupted)", panel2, textPrimary,
-                v -> chooseFile());
-        addButton(root, "⌁  Start Wi-Fi Direct fast link", panel2, textPrimary,
-                v -> startWifiDirect());
-        addButton(root, "◌  Start Wi-Fi Aware fast link", panel2, textPrimary,
-                v -> startWifiAware());
+        addGap(root, dp(14));
+        status = text("● Ready", 12, textSecondary);
+        status.setGravity(Gravity.CENTER);
+        root.addView(status);
 
-        addSection(root, "4. AI AGENT BRIDGE (MCP / TOKEN AUTH)");
-        addButton(root, "✦  Connect any AI agent (hive-mcp guide)", panel2, textPrimary,
-                v -> showMcpInfo());
-
-        addSection(root, "5. SECURITY & PERMISSIONS");
-        addButton(root, "✓  Allow remote touch control for this peer", panel2, textPrimary,
-                v -> authorize(true));
-        addButton(root, "×  Revoke remote touch control", panel2, textPrimary,
-                v -> authorize(false));
-        addButton(root, "⇧  Allow fast file transfer for this peer", panel2, textPrimary,
-                v -> authorizeBulk(true));
-        addButton(root, "×  Revoke file transfer", panel2, textPrimary,
-                v -> authorizeBulk(false));
-        addButton(root, "↻  Forget peer identity pin & reconnect", red, textPrimary,
-                v -> forgetPeerIdentityPin());
-        addButton(root, "⚙  Open Accessibility settings (for touch)", panel2, textPrimary,
-                v -> openAccessibility());
-        addButton(root, "▣  Device-admin enrollment (optional)", panel2, textPrimary,
-                v -> openDeviceAdmin());
-
-        addGap(root, 12);
-        Button close = addButton(root, "CLOSE SESSION DASHBOARD", Color.TRANSPARENT, textSecondary,
-                v -> finish());
-        close.setBackgroundColor(Color.TRANSPARENT);
-
-        scroll.addView(root);
+        scroll.addView(root, new ScrollView.LayoutParams(-1, -2));
         setContentView(scroll);
+    }
+
+    private LinearLayout tileRow(View a, View b, View c) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, dp(98), 1f);
+        lp1.rightMargin = dp(8);
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, dp(98), 1f);
+        lp2.rightMargin = dp(8);
+        LinearLayout.LayoutParams lp3 = new LinearLayout.LayoutParams(0, dp(98), 1f);
+        row.addView(a, lp1);
+        row.addView(b, lp2);
+        row.addView(c, lp3);
+        return row;
+    }
+
+    private LinearLayout twoTileRow(View a, View b) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, dp(58), 1f);
+        lp1.rightMargin = dp(8);
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, dp(58), 1f);
+        row.addView(a, lp1);
+        row.addView(b, lp2);
+        return row;
+    }
+
+    private LinearLayout iconTile(
+            String icon, String label, int bgColor, int strokeColor, int fgColor,
+            View.OnClickListener listener) {
+        LinearLayout tile = new LinearLayout(this);
+        tile.setOrientation(LinearLayout.VERTICAL);
+        tile.setGravity(Gravity.CENTER);
+        tile.setPadding(dp(8), dp(12), dp(8), dp(12));
+        android.graphics.drawable.GradientDrawable shape =
+                new android.graphics.drawable.GradientDrawable();
+        shape.setColor(bgColor);
+        shape.setCornerRadius(dp(20));
+        shape.setStroke(dp(1), strokeColor);
+        tile.setBackground(shape);
+        tile.setElevation(dp(4));
+        tile.setClickable(true);
+        tile.setFocusable(true);
+        tile.setOnClickListener(listener);
+
+        TextView iconView = text(icon, 28, fgColor);
+        iconView.setGravity(Gravity.CENTER);
+        tile.addView(iconView);
+
+        TextView labelView = text(label, 12, fgColor);
+        labelView.setTypeface(null, Typeface.BOLD);
+        labelView.setGravity(Gravity.CENTER);
+        labelView.setPadding(0, dp(6), 0, 0);
+        tile.addView(labelView);
+        return tile;
+    }
+
+    private LinearLayout compactTile(
+            String icon, String label, int bgColor, int strokeColor, int fgColor,
+            View.OnClickListener listener) {
+        LinearLayout tile = new LinearLayout(this);
+        tile.setOrientation(LinearLayout.HORIZONTAL);
+        tile.setGravity(Gravity.CENTER);
+        tile.setPadding(dp(10), dp(6), dp(10), dp(6));
+        android.graphics.drawable.GradientDrawable shape =
+                new android.graphics.drawable.GradientDrawable();
+        shape.setColor(bgColor);
+        shape.setCornerRadius(dp(15));
+        shape.setStroke(dp(1), strokeColor);
+        tile.setBackground(shape);
+        tile.setElevation(dp(2));
+        tile.setClickable(true);
+        tile.setFocusable(true);
+        tile.setOnClickListener(listener);
+
+        TextView labelView = text(icon + "  " + label, 12, fgColor);
+        labelView.setTypeface(null, Typeface.BOLD);
+        labelView.setGravity(Gravity.CENTER);
+        tile.addView(labelView);
+        return tile;
     }
 
     private TextView text(String value, float size, int color) {

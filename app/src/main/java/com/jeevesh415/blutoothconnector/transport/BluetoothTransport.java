@@ -46,7 +46,15 @@ public final class BluetoothTransport implements AutoCloseable {
                 try {
                     BluetoothSocket accepted = serverSocket.accept();
                     BluetoothDevice device = accepted.getRemoteDevice();
-                    sockets.put(device.getAddress(), accepted);
+                    String addr = device.getAddress();
+                    BluetoothSocket existing = sockets.get(addr);
+                    if (existing != null && existing.isConnected()) {
+                        // Already have a live socket to this peer; close duplicate cleanly
+                        // instead of tearing down an active session.
+                        try { accepted.close(); } catch (IOException ignored) {}
+                        continue;
+                    }
+                    sockets.put(addr, accepted);
                     listener.onConnected(device, accepted, true);
                 } catch (Exception e) {
                     if (running) listener.onError(null, e);
@@ -59,15 +67,25 @@ public final class BluetoothTransport implements AutoCloseable {
     public void connect(BluetoothDevice device) {
         if (device == null) return;
         connectExecutor.execute(() -> {
-            BluetoothSocket previous = sockets.get(device.getAddress());
-            if (previous != null && previous.isConnected()) return;
+            String addr = device.getAddress();
+            BluetoothSocket previous = sockets.get(addr);
+            if (previous != null && previous.isConnected()) {
+                listener.onConnected(device, previous, false);
+                return;
+            }
 
             BluetoothSocket socket = null;
             try {
                 adapter.cancelDiscovery();
                 socket = device.createRfcommSocketToServiceRecord(Protocol.RFCOMM_UUID);
                 socket.connect();
-                sockets.put(device.getAddress(), socket);
+                BluetoothSocket raceExisting = sockets.putIfAbsent(addr, socket);
+                if (raceExisting != null && raceExisting.isConnected()) {
+                    try { socket.close(); } catch (IOException ignored) {}
+                    listener.onConnected(device, raceExisting, false);
+                    return;
+                }
+                sockets.put(addr, socket);
                 listener.onConnected(device, socket, false);
             } catch (Exception e) {
                 if (socket != null) {

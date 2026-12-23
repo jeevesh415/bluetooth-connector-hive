@@ -33,7 +33,8 @@ public final class MultiDeviceManager implements AutoCloseable {
     private static final int MAX_CONCURRENT_BULK_TRANSFERS = 4;
     private static final int MAX_QUEUED_BULK_TRANSFERS = 7;
     private static final long HEARTBEAT_MS = 5000;
-    private static final long DEAD_AFTER_MS = 15000;
+    private static final long DEAD_AFTER_MS = 25000;
+    private static final int MAX_RETRY_ATTEMPTS = 5;
 
     public interface Listener {
         void onConnected(DeviceSession session);
@@ -125,6 +126,7 @@ public final class MultiDeviceManager implements AutoCloseable {
 
         String address = device.getAddress();
         knownDevices.put(address, device);
+        retryAttempts.remove(address);
         if (connecting.putIfAbsent(address, Boolean.TRUE) == null) {
             transport.connect(device);
         }
@@ -301,8 +303,18 @@ public final class MultiDeviceManager implements AutoCloseable {
             return;
         }
 
-        DeviceSession old = sessions.remove(address);
+        DeviceSession old = sessions.get(address);
         if (old != null) {
+            if (old.socket == socket) {
+                return;
+            }
+            long ageMs = System.currentTimeMillis() - old.lastRxMs;
+            if (old.socket != null && old.socket.isConnected() && ageMs < DEAD_AFTER_MS) {
+                // Keep the healthy active session alive instead of ping-ponging.
+                try { socket.close(); } catch (Exception ignored) {}
+                return;
+            }
+            sessions.remove(address, old);
             try { old.connection.close(); } catch (Exception ignored) {}
         }
 
@@ -471,7 +483,11 @@ public final class MultiDeviceManager implements AutoCloseable {
         if (closed || device == null) return;
         String address = device.getAddress();
         int attempt = retryAttempts.merge(address, 1, Integer::sum);
-        long delay = Math.min(30L, 1L << Math.min(attempt - 1, 4));
+        if (attempt > MAX_RETRY_ATTEMPTS) {
+            // Stop hammering the Bluetooth radio so manual pairing/connections stay reliable.
+            return;
+        }
+        long delay = Math.min(30L, 3L << Math.min(attempt - 1, 4));
 
         scheduler.schedule(() -> {
             if (!closed
