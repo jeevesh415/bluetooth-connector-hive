@@ -1927,10 +1927,22 @@ public final class MainActivity extends Activity {
             row.addView(info);
 
             row.setOnClickListener(v -> {
+                if (!hasBluetoothPermission()) {
+                    requestAllSetupPermissions();
+                    return;
+                }
                 try {
                     stopDiscoveryReceiver();
+                    if (Build.VERSION.SDK_INT >= 31
+                            && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                                != PackageManager.PERMISSION_GRANTED) {
+                        requestAllSetupPermissions();
+                        return;
+                    }
                     found.createBond();
                     updateStatus("Pairing with " + safeName(found) + "…");
+                } catch (SecurityException err) {
+                    updateStatus("Bluetooth permission required.");
                 } catch (Exception err) {
                     updateStatus("Pair failed: " + safeError(err));
                 }
