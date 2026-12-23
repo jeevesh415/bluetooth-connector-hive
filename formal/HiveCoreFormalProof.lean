@@ -267,14 +267,14 @@ theorem fresh_server_nonce_blocks_replay (m s1 c1 s2 c2 : Nat)
     verifySessionFrame { masterKeyId := m, serverNonce := s2, clientNonce := c2 }
                        { masterKeyId := m, serverNonce := s1, clientNonce := c1 } = false := by
   unfold verifySessionFrame
-  simp [hFresh, Ne.symm hFresh]
+  simp [Ne.symm hFresh]
 
 theorem fresh_client_nonce_blocks_replay (m s1 c1 s2 c2 : Nat)
     (hFresh : c1 ≠ c2) :
     verifySessionFrame { masterKeyId := m, serverNonce := s2, clientNonce := c2 }
                        { masterKeyId := m, serverNonce := s1, clientNonce := c1 } = false := by
   unfold verifySessionFrame
-  simp [hFresh, Ne.symm hFresh]
+  simp [Ne.symm hFresh]
 
 theorem matching_transcript_accepts (t : SessionTranscript) :
     verifySessionFrame t t = true := by
@@ -299,8 +299,10 @@ def consumeCode (slot : CodeSlot) (presentedHash computedChallenge : Nat) : Code
 theorem pkce_code_cannot_replay_after_exchange (slot : CodeSlot) (h1 c1 h2 c2 : Nat) :
     (consumeCode (consumeCode slot h1 c1).1 h2 c2).2 = false := by
   unfold consumeCode
-  cases slot.consumed <;> simp
-  · by_cases hMatch : h1 = slot.codeHash ∧ c1 = slot.challenge <;> simp [hMatch]
+  cases hCons : slot.consumed
+  · simp [hCons]
+    by_cases hMatch : h1 = slot.codeHash ∧ c1 = slot.challenge <;> simp [hMatch]
+  · simp [hCons]
 
 theorem pkce_success_requires_binding (slot : CodeSlot) (h c : Nat)
     (hOk : (consumeCode slot h c).2 = true) :
@@ -308,7 +310,9 @@ theorem pkce_success_requires_binding (slot : CodeSlot) (h c : Nat)
   unfold consumeCode at hOk
   cases hc : slot.consumed
   · simp [hc] at hOk
-    exact ⟨rfl, hOk⟩
+    by_cases hMatch : h = slot.codeHash ∧ c = slot.challenge
+    · exact ⟨rfl, hMatch⟩
+    · simp [hMatch] at hOk
   · simp [hc] at hOk
 
 /-! ## 9. Photon / EM-Spectrum Shannon-Hartley Capacity Monotonicity (`photon.rs`) -/
