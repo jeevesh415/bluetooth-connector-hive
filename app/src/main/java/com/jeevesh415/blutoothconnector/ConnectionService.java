@@ -948,10 +948,65 @@ public final class ConnectionService extends Service {
                 .build();
     }
 
+    private android.content.BroadcastReceiver bluetoothStateReceiver;
+    private volatile String lastReceiverError;
+
+    public boolean isReceiverListening() {
+        return peers != null && peers.isReceiverListening();
+    }
+
+    public String lastReceiverError() {
+        return lastReceiverError;
+    }
+
+    public synchronized void ensureReceiverListening() {
+        if (peers == null) return;
+        if (peers.isReceiverListening()) {
+            lastReceiverError = null;
+            return;
+        }
+        try {
+            peers.startReceiver();
+            lastReceiverError = null;
+        } catch (Exception error) {
+            lastReceiverError = error.getMessage() == null
+                    ? error.getClass().getSimpleName()
+                    : error.getMessage();
+        }
+    }
+
+    private synchronized void registerBluetoothStateMonitor() {
+        if (bluetoothStateReceiver != null) return;
+        bluetoothStateReceiver = new android.content.BroadcastReceiver() {
+            @Override public void onReceive(android.content.Context ctx, Intent intent) {
+                if (!BluetoothAdapter.ACTION_STATE_CHANGED.equals(intent.getAction())) return;
+                int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
+                if (state == BluetoothAdapter.STATE_ON) {
+                    ensureReceiverListening();
+                }
+            }
+        };
+        android.content.IntentFilter filter =
+                new android.content.IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED);
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(bluetoothStateReceiver, filter, RECEIVER_EXPORTED);
+        } else {
+            registerReceiver(bluetoothStateReceiver, filter);
+        }
+    }
+
+    private synchronized void unregisterBluetoothStateMonitor() {
+        if (bluetoothStateReceiver == null) return;
+        try { unregisterReceiver(bluetoothStateReceiver); } catch (Exception ignored) {}
+        bluetoothStateReceiver = null;
+    }
+
     @Override public int onStartCommand(
             Intent intent,
             int flags,
             int startId) {
+        registerBluetoothStateMonitor();
+        ensureReceiverListening();
         return START_STICKY;
     }
 
@@ -959,6 +1014,7 @@ public final class ConnectionService extends Service {
         commandExecutor.shutdownNow();
         if (rtc != null) rtc.close();
         unregisterNetworkTopologyMonitor();
+        unregisterBluetoothStateMonitor();
 
         if (wifiDirect != null) {
             wifiDirect.close();

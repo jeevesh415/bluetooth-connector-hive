@@ -34,30 +34,45 @@ public final class BluetoothTransport implements AutoCloseable {
         this.listener = listener;
     }
 
+    public boolean isListening() {
+        return running && serverSocket != null;
+    }
+
     @SuppressLint("MissingPermission")
     public synchronized void listen() throws IOException {
-        if (running) return;
+        if (running && serverSocket != null) return;
+        closeServer();
+        if (!adapter.isEnabled()) {
+            throw new IOException("Bluetooth is turned off");
+        }
         serverSocket = adapter.listenUsingRfcommWithServiceRecord(
                 "Blutooth Connector", Protocol.RFCOMM_UUID);
         running = true;
 
         connectExecutor.execute(() -> {
             while (running) {
+                BluetoothServerSocket server = serverSocket;
+                if (server == null) break;
                 try {
-                    BluetoothSocket accepted = serverSocket.accept();
+                    BluetoothSocket accepted = server.accept();
                     BluetoothDevice device = accepted.getRemoteDevice();
                     String addr = device.getAddress();
                     BluetoothSocket existing = sockets.get(addr);
                     if (existing != null && existing.isConnected()) {
-                        // Already have a live socket to this peer; close duplicate cleanly
-                        // instead of tearing down an active session.
                         try { accepted.close(); } catch (IOException ignored) {}
                         continue;
                     }
                     sockets.put(addr, accepted);
                     listener.onConnected(device, accepted, true);
                 } catch (Exception e) {
-                    if (running) listener.onError(null, e);
+                    if (running) {
+                        listener.onError(null, e);
+                        // Avoid tight spin if the server socket was invalidated (e.g. BT toggled off).
+                        if (serverSocket == null || !adapter.isEnabled()) {
+                            closeServer();
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -67,6 +82,10 @@ public final class BluetoothTransport implements AutoCloseable {
     public void connect(BluetoothDevice device) {
         if (device == null) return;
         connectExecutor.execute(() -> {
+            if (!adapter.isEnabled()) {
+                listener.onError(device, new IOException("Bluetooth is turned off"));
+                return;
+            }
             String addr = device.getAddress();
             BluetoothSocket previous = sockets.get(addr);
             if (previous != null && previous.isConnected()) {
@@ -74,25 +93,38 @@ public final class BluetoothTransport implements AutoCloseable {
                 return;
             }
 
-            BluetoothSocket socket = null;
-            try {
-                adapter.cancelDiscovery();
-                socket = device.createRfcommSocketToServiceRecord(Protocol.RFCOMM_UUID);
-                socket.connect();
-                BluetoothSocket raceExisting = sockets.putIfAbsent(addr, socket);
-                if (raceExisting != null && raceExisting.isConnected()) {
-                    try { socket.close(); } catch (IOException ignored) {}
-                    listener.onConnected(device, raceExisting, false);
+            Exception lastError = null;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                BluetoothSocket socket = null;
+                try {
+                    if (adapter.isDiscovering()) {
+                        adapter.cancelDiscovery();
+                    }
+                    if (attempt > 0) {
+                        // Give the remote SDP/RFCOMM stack a brief moment to settle.
+                        Thread.sleep(400);
+                    }
+                    socket = device.createRfcommSocketToServiceRecord(Protocol.RFCOMM_UUID);
+                    socket.connect();
+                    BluetoothSocket raceExisting = sockets.putIfAbsent(addr, socket);
+                    if (raceExisting != null && raceExisting.isConnected()) {
+                        try { socket.close(); } catch (IOException ignored) {}
+                        listener.onConnected(device, raceExisting, false);
+                        return;
+                    }
+                    sockets.put(addr, socket);
+                    listener.onConnected(device, socket, false);
                     return;
+                } catch (Exception e) {
+                    lastError = e;
+                    if (socket != null) {
+                        try { socket.close(); } catch (IOException ignored) {}
+                    }
                 }
-                sockets.put(addr, socket);
-                listener.onConnected(device, socket, false);
-            } catch (Exception e) {
-                if (socket != null) {
-                    try { socket.close(); } catch (IOException ignored) {}
-                }
-                listener.onError(device, e);
             }
+            listener.onError(device, lastError == null
+                    ? new IOException("Bluetooth connect failed")
+                    : lastError);
         });
     }
 

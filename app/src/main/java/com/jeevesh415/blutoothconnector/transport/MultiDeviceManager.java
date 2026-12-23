@@ -116,6 +116,10 @@ public final class MultiDeviceManager implements AutoCloseable {
         transport.listen();
     }
 
+    public boolean isReceiverListening() {
+        return transport.isListening();
+    }
+
     public void connect(BluetoothDevice device) {
         if (closed || device == null) return;
         if (sessions.size() >= MAX_CLASSIC_PEERS

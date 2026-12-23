@@ -149,9 +149,19 @@ public final class MainActivity extends Activity {
                     updateStatus("Wi-Fi Aware could not start: " + safeError(error));
                 }
             }
-            updateStatus(bound
-                    ? "Connection service ready."
-                    : "Connection service is starting.");
+            if (service != null) {
+                service.ensureReceiverListening();
+                String rxErr = service.lastReceiverError();
+                if (rxErr != null) {
+                    updateStatus("BT receiver error: " + rxErr);
+                } else if (service.isReceiverListening()) {
+                    updateStatus("● Ready & listening for phones");
+                } else {
+                    updateStatus(bound ? "● Ready" : "Starting service…");
+                }
+            } else {
+                updateStatus(bound ? "● Ready" : "Starting service…");
+            }
             refreshHiveDevices();
             refreshReadiness();
             autoConnectPairedIfController();
@@ -322,6 +332,13 @@ public final class MainActivity extends Activity {
     }
 
     private void ensureConnectionService() {
+        if (service != null) {
+            service.ensureReceiverListening();
+            String rxErr = service.lastReceiverError();
+            if (rxErr != null) {
+                updateStatus("BT receiver error: " + rxErr);
+            }
+        }
         Intent intent = new Intent(this, ConnectionService.class);
         try {
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent);
@@ -384,11 +401,18 @@ public final class MainActivity extends Activity {
         titleCol.addView(hiveIdView);
         topBar.addView(titleCol);
 
+        Button visibleBtn = roundIconButton("👁", panel2, border, textPrimary);
+        visibleBtn.setContentDescription("Make device visible");
+        visibleBtn.setOnClickListener(v -> makeDiscoverable());
+        LinearLayout.LayoutParams visLp = new LinearLayout.LayoutParams(dp(48), dp(48));
+        visLp.rightMargin = dp(8);
+        topBar.addView(visibleBtn, visLp);
+
         accessCodeButton = roundIconButton("🔑", panel2, border, textPrimary);
         accessCodeButton.setContentDescription("Access Code");
         accessCodeButton.setOnClickListener(v -> showAccessCodeDialog());
         LinearLayout.LayoutParams keyLp = new LinearLayout.LayoutParams(dp(48), dp(48));
-        keyLp.rightMargin = dp(10);
+        keyLp.rightMargin = dp(8);
         topBar.addView(accessCodeButton, keyLp);
 
         Button sensorBtn = roundIconButton("◈", panel2, border, accent);
@@ -1034,6 +1058,26 @@ public final class MainActivity extends Activity {
                 updateStatus(error == null
                         ? "All remote sensor streams stopped."
                         : "Could not stop sensor streams: " + safeError(error))));
+    }
+
+    private void makeDiscoverable() {
+        if (Build.VERSION.SDK_INT >= 31
+                && checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE)
+                    != PackageManager.PERMISSION_GRANTED) {
+            requestAllSetupPermissions();
+            return;
+        }
+        try {
+            Intent intent = new Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE);
+            intent.putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300);
+            startActivity(intent);
+            if (service != null) service.ensureReceiverListening();
+            updateStatus("Making device visible for 5 min…");
+        } catch (SecurityException error) {
+            updateStatus("Bluetooth advertise permission required.");
+        } catch (Exception error) {
+            updateStatus("Discoverable failed: " + safeError(error));
+        }
     }
 
     @android.annotation.SuppressLint("MissingPermission")
