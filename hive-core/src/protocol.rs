@@ -9,6 +9,7 @@ pub const HEADER_LEN: usize = 20;
 pub const AUTH_TAG_LEN: usize = 32;
 pub const MAX_UNAUTH_PAYLOAD_LEN: usize = 64 * 1024; // 64 KiB cap before authentication.
 pub const MAX_PAYLOAD_LEN: usize = 4 * 1024 * 1024; // 4 MiB cap per authenticated frame.
+pub const SESSION_NONCE_LEN: usize = 32;
 
 const CRC32_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
@@ -40,6 +41,9 @@ pub enum FrameKind {
     BulkChunk = 5,
     BulkAck = 6,
     PathOffer = 7,
+    Challenge = 8,
+    AuthProof = 9,
+    AuthOk = 10,
     Error = 255,
 }
 
@@ -53,6 +57,9 @@ impl FrameKind {
             5 => Some(Self::BulkChunk),
             6 => Some(Self::BulkAck),
             7 => Some(Self::PathOffer),
+            8 => Some(Self::Challenge),
+            9 => Some(Self::AuthProof),
+            10 => Some(Self::AuthOk),
             255 => Some(Self::Error),
             _ => None,
         }
@@ -228,6 +235,70 @@ pub fn crc32_pair(a: &[u8], b: &[u8]) -> u32 {
     !crc
 }
 
+/// Derive a unique per-connection 256-bit HMAC session key from the master key
+/// and both peers' fresh 32-byte nonces. Prevents cross-reconnect frame replay
+/// without requiring persistent server-side sequence state.
+pub fn derive_session_key(
+    master_key: &[u8],
+    server_nonce: &[u8; SESSION_NONCE_LEN],
+    client_nonce: &[u8; SESSION_NONCE_LEN],
+) -> [u8; 32] {
+    let mut transcript = [0u8; 12 + SESSION_NONCE_LEN * 2];
+    transcript[..12].copy_from_slice(b"HIVE-KDF-V2\0");
+    transcript[12..12 + SESSION_NONCE_LEN].copy_from_slice(server_nonce);
+    transcript[12 + SESSION_NONCE_LEN..].copy_from_slice(client_nonce);
+    hmac_sha256(master_key, &transcript)
+}
+
+/// Compute the client's `AuthProof` MAC proving possession of `master_key`
+/// over the fresh server challenge and client nonce.
+pub fn compute_client_auth_proof(
+    master_key: &[u8],
+    server_nonce: &[u8; SESSION_NONCE_LEN],
+    client_nonce: &[u8; SESSION_NONCE_LEN],
+) -> [u8; 32] {
+    let mut transcript = [0u8; 13 + SESSION_NONCE_LEN * 2];
+    transcript[..13].copy_from_slice(b"HIVE-AUTH-V2\0");
+    transcript[13..13 + SESSION_NONCE_LEN].copy_from_slice(server_nonce);
+    transcript[13 + SESSION_NONCE_LEN..].copy_from_slice(client_nonce);
+    hmac_sha256(master_key, &transcript)
+}
+
+/// Verify the client's `AuthProof` MAC in constant time.
+pub fn verify_client_auth_proof(
+    master_key: &[u8],
+    server_nonce: &[u8; SESSION_NONCE_LEN],
+    client_nonce: &[u8; SESSION_NONCE_LEN],
+    provided_proof: &[u8; 32],
+) -> bool {
+    let expected = compute_client_auth_proof(master_key, server_nonce, client_nonce);
+    ct_eq_32(&expected, provided_proof)
+}
+
+/// Compute the server's mutual-authentication confirmation MAC under the derived `session_key`.
+pub fn compute_server_auth_ok(
+    session_key: &[u8; 32],
+    server_nonce: &[u8; SESSION_NONCE_LEN],
+    client_nonce: &[u8; SESSION_NONCE_LEN],
+) -> [u8; 32] {
+    let mut transcript = [0u8; 11 + SESSION_NONCE_LEN * 2];
+    transcript[..11].copy_from_slice(b"HIVE-OK-V2\0");
+    transcript[11..11 + SESSION_NONCE_LEN].copy_from_slice(server_nonce);
+    transcript[11 + SESSION_NONCE_LEN..].copy_from_slice(client_nonce);
+    hmac_sha256(session_key, &transcript)
+}
+
+/// Verify the server's mutual-authentication confirmation MAC in constant time.
+pub fn verify_server_auth_ok(
+    session_key: &[u8; 32],
+    server_nonce: &[u8; SESSION_NONCE_LEN],
+    client_nonce: &[u8; SESSION_NONCE_LEN],
+    provided_ok: &[u8; 32],
+) -> bool {
+    let expected = compute_server_auth_ok(session_key, server_nonce, client_nonce);
+    ct_eq_32(&expected, provided_ok)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,5 +353,39 @@ mod tests {
         assert!(g.accept(100));
         assert!(!g.accept(20));
         assert!(g.accept(99));
+    }
+
+    #[test]
+    fn fresh_nonce_handshake_prevents_cross_session_replay() {
+        let master = b"master-hive-key";
+        let s1 = [1u8; SESSION_NONCE_LEN];
+        let c1 = [2u8; SESSION_NONCE_LEN];
+        let s2 = [3u8; SESSION_NONCE_LEN];
+        let c2 = [4u8; SESSION_NONCE_LEN];
+
+        let k1 = derive_session_key(master, &s1, &c1);
+        let k2 = derive_session_key(master, &s2, &c2);
+        assert_ne!(k1, k2);
+
+        let p1 = compute_client_auth_proof(master, &s1, &c1);
+        assert!(verify_client_auth_proof(master, &s1, &c1, &p1));
+        assert!(!verify_client_auth_proof(master, &s2, &c1, &p1));
+
+        let ok1 = compute_server_auth_ok(&k1, &s1, &c1);
+        assert!(verify_server_auth_ok(&k1, &s1, &c1, &ok1));
+        assert!(!verify_server_auth_ok(&k2, &s2, &c2, &ok1));
+
+        // A valid frame from session 1 must fail verification in session 2.
+        let frame = Frame {
+            kind: FrameKind::Control,
+            seq: 1,
+            payload: b"unlock".to_vec(),
+        };
+        let wire1 = frame.encode_signed(&k1).unwrap();
+        assert_eq!(Frame::decode_verified(&wire1, &k1).unwrap(), frame);
+        assert_eq!(
+            Frame::decode_verified(&wire1, &k2),
+            Err(CodecError::AuthenticationFailed)
+        );
     }
 }

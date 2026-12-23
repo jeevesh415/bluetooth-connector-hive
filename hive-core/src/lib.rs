@@ -1,14 +1,16 @@
-//! `hive-core`: memory-safe, zero-dependency core engine for the Blutooth Connector Hive.
+//! `hive-core`: memory-safe, zero-dependency core engine for the Bluetooth Connector Hive.
 //!
 //! Designed to compile once and run identically inside:
 //! - Desktop agents (Windows / macOS / Linux native binaries)
-//! - Future Android NDK / JNI wrappers (currently Android uses the mirrored pure-Java bridge)
+//! - Android NDK / JNI via [`jni_bridge`] (with pure-Java fallback in `HiveCoreBridge.java`)
 
 pub mod access;
 pub mod crypto;
 pub mod discovery;
 pub mod identity;
+pub mod jni_bridge;
 pub mod math;
+pub mod photon;
 pub mod protocol;
 pub mod scheduler;
 pub mod transfer;

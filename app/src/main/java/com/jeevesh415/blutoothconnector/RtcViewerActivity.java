@@ -148,6 +148,10 @@ public final class RtcViewerActivity extends Activity {
         lock.setOnClickListener(v -> sendGlobal("lock"));
         palette.addView(lock);
 
+        Button flipCam = actionButton("⟳", "Cam");
+        flipCam.setOnClickListener(v -> switchRemoteCameraAsync());
+        palette.addView(flipCam);
+
         FrameLayout.LayoutParams paletteParams =
                 new FrameLayout.LayoutParams(dp(84), -2, Gravity.END | Gravity.CENTER_VERTICAL);
         paletteParams.setMargins(0, 0, dp(14), 0);
@@ -385,6 +389,39 @@ public final class RtcViewerActivity extends Activity {
         } catch (Exception error) {
             if (status != null) status.setText("Control error");
         }
+    }
+
+    private void switchRemoteCameraAsync() {
+        final ConnectionService localService = service;
+        final MultiDeviceManager localPeers = peers;
+        final String peer = peerAddress;
+        if (localService == null || localPeers == null || peer == null) {
+            if (status != null) status.setText("No active remote stream");
+            return;
+        }
+        final DeviceSession session = localPeers.session(peer);
+        if (session == null) {
+            if (status != null) status.setText("Peer is no longer connected");
+            return;
+        }
+        Thread t = new Thread(() -> {
+            try {
+                localService.rtc().requestSwitchCamera(session);
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed() && status != null) {
+                        status.setText("Switching remote camera…");
+                    }
+                });
+            } catch (Exception error) {
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed() && status != null) {
+                        status.setText("Could not switch camera");
+                    }
+                });
+            }
+        }, "rtc-cam-flip");
+        t.setDaemon(true);
+        t.start();
     }
 
     private void stopRemoteStreamAsync() {

@@ -61,6 +61,34 @@ jobs:
           print("Launcher UI attachment check passed.")
           PY
 
+      - name: Install Android NDK
+        run: sdkmanager --channel=0 "ndk;28.2.13676358"
+
+      - name: Install Rust toolchain with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Build native Rust libhive_core.so for Android ABIs
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK="$ANDROID_HOME/ndk/28.2.13676358"
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android29-clang"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$TOOLCHAIN/armv7a-linux-androideabi29-clang"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$TOOLCHAIN/x86_64-linux-android29-clang"
+
+          cargo build --release -p hive-core --target aarch64-linux-android
+          cargo build --release -p hive-core --target armv7-linux-androideabi
+          cargo build --release -p hive-core --target x86_64-linux-android
+
+          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a app/src/main/jniLibs/x86_64
+          cp target/aarch64-linux-android/release/libhive_core.so app/src/main/jniLibs/arm64-v8a/libhive_core.so
+          cp target/armv7-linux-androideabi/release/libhive_core.so app/src/main/jniLibs/armeabi-v7a/libhive_core.so
+          cp target/x86_64-linux-android/release/libhive_core.so app/src/main/jniLibs/x86_64/libhive_core.so
+          ls -lh app/src/main/jniLibs/*/libhive_core.so
+
       - name: Build debug APK for the current commit
         env:
           ANDROID_VERSION_NAME: 0.8.0-debug+${{ github.run_number }}
@@ -190,6 +218,9 @@ jobs:
           printf '%s\n' "$BADGING" | grep -q "targetSdkVersion:'36'"
           EXPECTED_VERSION_CODE=$((1000 + GITHUB_RUN_NUMBER))
           printf '%s\n' "$BADGING" | grep -q "versionCode='${EXPECTED_VERSION_CODE}'"
+          unzip -l blutooth-connector.apk | grep -q "lib/arm64-v8a/libhive_core.so"
+          unzip -l blutooth-connector.apk | grep -q "lib/armeabi-v7a/libhive_core.so"
+          unzip -l blutooth-connector.apk | grep -q "lib/x86_64/libhive_core.so"
           sha256sum blutooth-connector.apk | tee blutooth-connector.apk.sha256
 
       - name: Verify signing certificate continuity

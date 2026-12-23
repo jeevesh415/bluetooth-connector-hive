@@ -19,10 +19,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use hive_core::crypto::random_bytes_32;
 use hive_core::discovery::{DiscoveryBeacon, NodeKind, DISCOVERY_PORT, MAX_NAME_LEN};
 use hive_core::protocol::{
-    validate_header, CodecError, Frame, FrameKind, ReplayGuard, AUTH_TAG_LEN, HEADER_LEN,
-    MAX_UNAUTH_PAYLOAD_LEN,
+    compute_server_auth_ok, derive_session_key, validate_header, verify_client_auth_proof,
+    CodecError, Frame, FrameKind, ReplayGuard, AUTH_TAG_LEN, HEADER_LEN, MAX_UNAUTH_PAYLOAD_LEN,
+    SESSION_NONCE_LEN,
 };
 
 const DEFAULT_BIND: &str = "127.0.0.1:47821";
@@ -238,6 +240,72 @@ fn try_acquire_client(active: &Arc<AtomicUsize>) -> Option<ClientSlot> {
     }
 }
 
+fn perform_server_handshake(
+    stream: &mut TcpStream,
+    master_key: &[u8],
+    peer: &str,
+) -> Option<[u8; 32]> {
+    let server_nonce = match random_bytes_32() {
+        Ok(n) => n,
+        Err(err) => {
+            eprintln!("[hive-agent] CSPRNG unavailable for {peer}: {err:?}");
+            return None;
+        }
+    };
+    let challenge = Frame {
+        kind: FrameKind::Challenge,
+        seq: 1,
+        payload: server_nonce.to_vec(),
+    };
+    if let Err(err) = write_frame(stream, &challenge, Some(master_key)) {
+        eprintln!("[hive-agent] challenge send error for {peer}: {err}");
+        return None;
+    }
+
+    let proof_frame = match read_frame(stream, Some(master_key)) {
+        Ok(Ok(f)) => f,
+        Ok(Err(err)) => {
+            eprintln!("[hive-agent] auth proof rejected for {peer}: {err:?}");
+            return None;
+        }
+        Err(err) => {
+            if err.kind() != io::ErrorKind::UnexpectedEof {
+                eprintln!("[hive-agent] auth proof read error for {peer}: {err}");
+            }
+            return None;
+        }
+    };
+    if proof_frame.kind != FrameKind::AuthProof
+        || proof_frame.seq != 1
+        || proof_frame.payload.len() != SESSION_NONCE_LEN + 32
+    {
+        eprintln!("[hive-agent] malformed auth proof frame from {peer}");
+        return None;
+    }
+
+    let client_nonce: &[u8; SESSION_NONCE_LEN] =
+        proof_frame.payload[..SESSION_NONCE_LEN].try_into().unwrap();
+    let client_proof: &[u8; 32] =
+        proof_frame.payload[SESSION_NONCE_LEN..].try_into().unwrap();
+    if !verify_client_auth_proof(master_key, &server_nonce, client_nonce, client_proof) {
+        eprintln!("[hive-agent] invalid client auth proof from {peer}");
+        return None;
+    }
+
+    let session_key = derive_session_key(master_key, &server_nonce, client_nonce);
+    let ok_mac = compute_server_auth_ok(&session_key, &server_nonce, client_nonce);
+    let ok_frame = Frame {
+        kind: FrameKind::AuthOk,
+        seq: 1,
+        payload: ok_mac.to_vec(),
+    };
+    if let Err(err) = write_frame(stream, &ok_frame, Some(&session_key)) {
+        eprintln!("[hive-agent] auth_ok send error for {peer}: {err}");
+        return None;
+    }
+    Some(session_key)
+}
+
 fn handle_client(mut stream: TcpStream, auth_key: Option<Arc<Vec<u8>>>) {
     let _ = stream.set_read_timeout(Some(CLIENT_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
@@ -245,9 +313,19 @@ fn handle_client(mut stream: TcpStream, auth_key: Option<Arc<Vec<u8>>>) {
         .peer_addr()
         .map(|a| a.to_string())
         .unwrap_or_else(|_| "unknown".to_string());
-    let key_ref = auth_key.as_deref().map(|v| v.as_slice());
+
+    // When HMAC auth is enabled, derive a unique ephemeral session key from fresh
+    // server + client 256-bit nonces so captured frames cannot replay across reconnects.
+    let ephemeral_key: Option<[u8; 32]> = match auth_key.as_deref() {
+        Some(master_key) => match perform_server_handshake(&mut stream, master_key, &peer) {
+            Some(k) => Some(k),
+            None => return,
+        },
+        None => None,
+    };
+    let key_ref = ephemeral_key.as_ref().map(|k| k.as_slice());
     let mut replay = ReplayGuard::new();
-    let mut next_seq = 0u64;
+    let mut next_seq = if ephemeral_key.is_some() { 1u64 } else { 0u64 };
 
     loop {
         match read_frame(&mut stream, key_ref) {
@@ -340,9 +418,9 @@ fn main() -> io::Result<()> {
     let active_clients = Arc::new(AtomicUsize::new(0));
 
     println!(
-        "hive-agent listening on {} (protocol v1, auth={}, beacon={}, replay=per-connection, max_clients={MAX_CLIENTS})",
+        "hive-agent listening on {} (protocol v1, auth={}, beacon={}, replay=mutual-nonce-kdf-v2, max_clients={MAX_CLIENTS})",
         local_addr,
-        if auth_key.is_some() { "hmac-sha256" } else { "off" },
+        if auth_key.is_some() { "hmac-sha256+nonce-kdf" } else { "off" },
         if cfg.enable_beacon { "on" } else { "off" }
     );
 
@@ -450,46 +528,73 @@ mod tests {
     }
 
     #[test]
-    fn loopback_hmac_signed_frames_accept_valid_and_close_on_wrong_key() {
+    fn loopback_hmac_signed_frames_and_cross_reconnect_replay_rejected() {
+        use hive_core::protocol::{compute_client_auth_proof, verify_server_auth_ok};
+
         let key = Arc::new(b"shared-hive-secret-key".to_vec());
-        let server_key = key.clone();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let k_s1 = key.clone();
+        let k_s2 = key.clone();
         let server = thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            handle_client(stream, Some(server_key));
+            let (s1, _) = listener.accept().unwrap();
+            handle_client(s1, Some(k_s1));
+            let (s2, _) = listener.accept().unwrap();
+            handle_client(s2, Some(k_s2));
         });
 
-        let mut client = TcpStream::connect(addr).unwrap();
-        write_frame(
-            &mut client,
-            &Frame {
-                kind: FrameKind::Control,
-                seq: 1,
-                payload: b"tap:0.5,0.5".to_vec(),
-            },
-            Some(&key),
-        )
-        .unwrap();
-        let reply = read_frame(&mut client, Some(&key)).unwrap().unwrap();
+        let client_handshake = |stream: &mut TcpStream| -> [u8; 32] {
+            let ch = read_frame(stream, Some(&key)).unwrap().unwrap();
+            assert_eq!(ch.kind, FrameKind::Challenge);
+            let s_nonce: [u8; SESSION_NONCE_LEN] = ch.payload.try_into().unwrap();
+            let c_nonce = random_bytes_32().unwrap();
+            let proof = compute_client_auth_proof(&key, &s_nonce, &c_nonce);
+            let mut payload = Vec::with_capacity(SESSION_NONCE_LEN + 32);
+            payload.extend_from_slice(&c_nonce);
+            payload.extend_from_slice(&proof);
+            write_frame(
+                stream,
+                &Frame {
+                    kind: FrameKind::AuthProof,
+                    seq: 1,
+                    payload,
+                },
+                Some(&key),
+            )
+            .unwrap();
+            let sess = derive_session_key(&key, &s_nonce, &c_nonce);
+            let ok = read_frame(stream, Some(&sess)).unwrap().unwrap();
+            assert_eq!(ok.kind, FrameKind::AuthOk);
+            let ok_mac: [u8; 32] = ok.payload.try_into().unwrap();
+            assert!(verify_server_auth_ok(&sess, &s_nonce, &c_nonce, &ok_mac));
+            sess
+        };
+
+        // Connection 1: valid handshake + signed control frame.
+        let mut c1 = TcpStream::connect(addr).unwrap();
+        let sess1 = client_handshake(&mut c1);
+        let captured_frame = Frame {
+            kind: FrameKind::Control,
+            seq: 1,
+            payload: b"tap:0.5,0.5".to_vec(),
+        };
+        let captured_wire = captured_frame.encode_signed(&sess1).unwrap();
+        c1.write_all(&captured_wire).unwrap();
+        c1.flush().unwrap();
+        let reply = read_frame(&mut c1, Some(&sess1)).unwrap().unwrap();
         assert_eq!(reply.kind, FrameKind::Control);
         assert_eq!(reply.payload, b"ack:tap:0.5,0.5");
+        drop(c1);
 
-        // Wrong key must cause the server to close immediately (no signed error oracle).
-        write_frame(
-            &mut client,
-            &Frame {
-                kind: FrameKind::Control,
-                seq: 2,
-                payload: b"tap:0.1,0.1".to_vec(),
-            },
-            Some(b"wrong-key"),
-        )
-        .unwrap();
-        let res = read_frame(&mut client, Some(&key));
+        // Connection 2: replay exact captured raw wire bytes from connection 1 -> must close immediately.
+        let mut c2 = TcpStream::connect(addr).unwrap();
+        let sess2 = client_handshake(&mut c2);
+        assert_ne!(sess1, sess2);
+        c2.write_all(&captured_wire).unwrap();
+        c2.flush().unwrap();
+        let res = read_frame(&mut c2, Some(&sess2));
         assert!(matches!(res, Err(ref e) if e.kind() == io::ErrorKind::UnexpectedEof));
-
-        drop(client);
+        drop(c2);
         server.join().unwrap();
     }
 

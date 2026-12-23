@@ -13,18 +13,23 @@
 //! - Set `HIVE_SESSION_KEY` to sign `hive-agent` TCP frames with HMAC-SHA256.
 
 mod json;
+mod oauth;
 
 use std::io::{self, BufRead, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use hive_core::crypto::ct_eq;
+use hive_core::crypto::{ct_eq, random_bytes_32};
 use hive_core::math::{optimal_inflight_window, recommended_fec_parity, KalmanMotion1D};
+use hive_core::photon::{compute_link_budget, select_best_band, Band};
 use hive_core::protocol::{
-    validate_header, Frame, FrameKind, AUTH_TAG_LEN, HEADER_LEN, MAX_UNAUTH_PAYLOAD_LEN,
+    compute_client_auth_proof, derive_session_key, validate_header, verify_server_auth_ok, Frame,
+    FrameKind, AUTH_TAG_LEN, HEADER_LEN, MAX_UNAUTH_PAYLOAD_LEN, SESSION_NONCE_LEN,
 };
 use json::{quote_str, Json};
+use oauth::{spawn_loopback_gateway, PkceStore};
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const DEFAULT_AGENT_ADDR: &str = "127.0.0.1:47821";
@@ -62,12 +67,15 @@ fn tool_text(text: &str, is_error: bool) -> String {
 
 fn tools_list_json() -> &'static str {
     r#"{"tools":[
-      {"name":"hive_status","description":"Show Hive engine status, protocol version, math modules, and auth mode.","inputSchema":{"type":"object","properties":{}}},
+      {"name":"hive_status","description":"Show Hive engine status, protocol version, math/physics modules, mutual nonce handshake, and auth mode.","inputSchema":{"type":"object","properties":{}}},
       {"name":"hive_list_capabilities","description":"List available Hive capabilities across Phone A/B and desktop nodes.","inputSchema":{"type":"object","properties":{}}},
+      {"name":"hive_photon_link_budget","description":"Compute EM/photon carrier energy, Friis FSPL, thermal noise floor, SNR, Shannon-Hartley capacity, and optimal band for RF (BLE/BT/Wi-Fi 2.4/5/6 GHz) or visible 550nm torch/camera links.","inputSchema":{"type":"object","properties":{"distance_m":{"type":"number"},"band":{"type":"string"},"excess_loss_db":{"type":"number"}},"required":["distance_m"]}},
       {"name":"hive_optimal_transfer_plan","description":"Compute optimal BDP in-flight chunk window and adaptive FEC parity shards for a wireless link.","inputSchema":{"type":"object","properties":{"throughput_bps":{"type":"number"},"rtt_ms":{"type":"number"},"chunk_bytes":{"type":"integer"},"data_shards":{"type":"integer"},"loss_rate":{"type":"number"}},"required":["throughput_bps","rtt_ms"]}},
       {"name":"hive_predict_pointer","description":"Predict latency-compensated pointer position using the 2-state KalmanMotion1D filter.","inputSchema":{"type":"object","properties":{"samples":{"type":"array","items":{"type":"object","properties":{"pos":{"type":"number"},"t_sec":{"type":"number"}},"required":["pos","t_sec"]}},"lookahead_sec":{"type":"number"}},"required":["samples","lookahead_sec"]}},
-      {"name":"hive_ping_agent","description":"Ping a live hive-agent node over the Hive binary protocol and measure round-trip time (loopback or HIVE_MCP_ALLOWED_HOSTS; requires auth_token when HIVE_MCP_BEARER_TOKEN is set).","inputSchema":{"type":"object","properties":{"addr":{"type":"string"},"payload":{"type":"string"},"auth_token":{"type":"string"}}}},
-      {"name":"hive_send_control","description":"Send a control command to a hive-agent node (loopback or HIVE_MCP_ALLOWED_HOSTS; requires auth_token when HIVE_MCP_BEARER_TOKEN is set).","inputSchema":{"type":"object","properties":{"addr":{"type":"string"},"command":{"type":"string"},"auth_token":{"type":"string"}},"required":["command"]}}
+      {"name":"hive_oauth_status","description":"Show RFC 7636 OAuth 2.0 PKCE loopback gateway active code/token counts.","inputSchema":{"type":"object","properties":{}}},
+      {"name":"hive_oauth_revoke","description":"Revoke a specific OAuth token or all active tokens/codes.","inputSchema":{"type":"object","properties":{"token":{"type":"string"},"all":{"type":"boolean"}}}},
+      {"name":"hive_ping_agent","description":"Ping a live hive-agent node over the Hive binary protocol with mutual fresh-nonce auth when HIVE_SESSION_KEY is set.","inputSchema":{"type":"object","properties":{"addr":{"type":"string"},"payload":{"type":"string"},"auth_token":{"type":"string"}}}},
+      {"name":"hive_send_control","description":"Send a control command to a hive-agent node with mutual fresh-nonce auth when HIVE_SESSION_KEY is set.","inputSchema":{"type":"object","properties":{"addr":{"type":"string"},"command":{"type":"string"},"auth_token":{"type":"string"}},"required":["command"]}}
     ]}"#
 }
 
@@ -94,17 +102,75 @@ fn is_allowed_agent_addr(addr: &str) -> Result<(), String> {
     ))
 }
 
-fn check_bearer(args: &Json, mcp_bearer: Option<&[u8]>) -> Result<(), String> {
+fn check_auth(
+    args: &Json,
+    mcp_bearer: Option<&[u8]>,
+    oauth_store: Option<&Arc<Mutex<PkceStore>>>,
+    required_scope: &str,
+) -> Result<(), String> {
+    let provided = args
+        .get("auth_token")
+        .and_then(Json::as_str)
+        .unwrap_or("");
+    if mcp_bearer.is_none() && oauth_store.is_none() {
+        return Ok(());
+    }
     if let Some(required_token) = mcp_bearer {
-        let provided = args
-            .get("auth_token")
-            .and_then(Json::as_str)
-            .unwrap_or("");
-        if !ct_eq(provided.as_bytes(), required_token) {
-            return Err("Unauthorized: invalid or missing auth_token.".to_string());
+        if ct_eq(provided.as_bytes(), required_token) {
+            return Ok(());
         }
     }
-    Ok(())
+    if let Some(store) = oauth_store {
+        if !provided.is_empty() {
+            if let Ok(mut guard) = store.lock() {
+                if guard.verify_access_token(provided, required_scope) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Err("Unauthorized: invalid or missing auth_token (bearer or OAuth PKCE access token).".to_string())
+}
+
+fn read_verified_frame(
+    stream: &mut TcpStream,
+    auth_key: Option<&[u8]>,
+) -> Result<Frame, String> {
+    let mut header = [0u8; HEADER_LEN];
+    stream
+        .read_exact(&mut header)
+        .map_err(|e| format!("read header error: {e}"))?;
+    let (_kind, _seq, len, _crc) = validate_header(&header, MAX_UNAUTH_PAYLOAD_LEN)
+        .map_err(|e| format!("invalid response header: {e:?}"))?;
+    let tag_len = if auth_key.is_some() { AUTH_TAG_LEN } else { 0 };
+    let mut full = Vec::with_capacity(HEADER_LEN + len + tag_len);
+    full.extend_from_slice(&header);
+    let mut tail = vec![0u8; len + tag_len];
+    stream
+        .read_exact(&mut tail)
+        .map_err(|e| format!("read body error: {e}"))?;
+    full.extend_from_slice(&tail);
+    match auth_key {
+        Some(k) => Frame::decode_verified(&full, k),
+        None => Frame::decode(&full),
+    }
+    .map_err(|e| format!("decode error: {e:?}"))
+}
+
+fn write_signed_frame(
+    stream: &mut TcpStream,
+    frame: &Frame,
+    auth_key: Option<&[u8]>,
+) -> Result<(), String> {
+    let encoded = match auth_key {
+        Some(k) => frame.encode_signed(k),
+        None => frame.encode(),
+    }
+    .map_err(|e| format!("encode error: {e:?}"))?;
+    stream
+        .write_all(&encoded)
+        .map_err(|e| format!("write error: {e}"))?;
+    stream.flush().map_err(|e| format!("flush error: {e}"))
 }
 
 fn exchange_agent_frame(
@@ -121,30 +187,52 @@ fn exchange_agent_frame(
     let _ = stream.set_read_timeout(timeout);
     let _ = stream.set_write_timeout(timeout);
 
-    let encoded = match session_key {
-        Some(k) => frame.encode_signed(k),
-        None => frame.encode(),
-    }
-    .map_err(|e| format!("encode error: {e:?}"))?;
-    stream.write_all(&encoded).map_err(|e| format!("write error: {e}"))?;
-    stream.flush().map_err(|e| format!("flush error: {e}"))?;
+    // Perform mutual fresh-nonce handshake when master key is configured.
+    let ephemeral_key: Option<[u8; 32]> = match session_key {
+        Some(master_key) => {
+            let challenge = read_verified_frame(&mut stream, Some(master_key))?;
+            if challenge.kind != FrameKind::Challenge || challenge.payload.len() != SESSION_NONCE_LEN {
+                return Err("agent failed to present valid fresh challenge nonce".to_string());
+            }
+            let server_nonce: [u8; SESSION_NONCE_LEN] = challenge
+                .payload
+                .try_into()
+                .map_err(|_| "invalid server nonce length".to_string())?;
+            let client_nonce = random_bytes_32()
+                .map_err(|_| "OS CSPRNG unavailable for client nonce".to_string())?;
+            let proof = compute_client_auth_proof(master_key, &server_nonce, &client_nonce);
+            let mut proof_payload = Vec::with_capacity(SESSION_NONCE_LEN + 32);
+            proof_payload.extend_from_slice(&client_nonce);
+            proof_payload.extend_from_slice(&proof);
+            write_signed_frame(
+                &mut stream,
+                &Frame {
+                    kind: FrameKind::AuthProof,
+                    seq: 1,
+                    payload: proof_payload,
+                },
+                Some(master_key),
+            )?;
+            let derived = derive_session_key(master_key, &server_nonce, &client_nonce);
+            let ok_frame = read_verified_frame(&mut stream, Some(&derived))?;
+            if ok_frame.kind != FrameKind::AuthOk || ok_frame.payload.len() != 32 {
+                return Err("agent mutual auth_ok frame invalid".to_string());
+            }
+            let ok_mac: [u8; 32] = ok_frame
+                .payload
+                .try_into()
+                .map_err(|_| "invalid auth_ok mac length".to_string())?;
+            if !verify_server_auth_ok(&derived, &server_nonce, &client_nonce, &ok_mac) {
+                return Err("agent mutual authentication failed".to_string());
+            }
+            Some(derived)
+        }
+        None => None,
+    };
 
-    let mut header = [0u8; HEADER_LEN];
-    stream.read_exact(&mut header).map_err(|e| format!("read header error: {e}"))?;
-    let (_kind, _seq, len, _crc) = validate_header(&header, MAX_UNAUTH_PAYLOAD_LEN)
-        .map_err(|e| format!("invalid response header: {e:?}"))?;
-    let tag_len = if session_key.is_some() { AUTH_TAG_LEN } else { 0 };
-    let mut full = Vec::with_capacity(HEADER_LEN + len + tag_len);
-    full.extend_from_slice(&header);
-    let mut tail = vec![0u8; len + tag_len];
-    stream.read_exact(&mut tail).map_err(|e| format!("read body error: {e}"))?;
-    full.extend_from_slice(&tail);
-
-    let reply = match session_key {
-        Some(k) => Frame::decode_verified(&full, k),
-        None => Frame::decode(&full),
-    }
-    .map_err(|e| format!("decode error: {e:?}"))?;
+    let active_key = ephemeral_key.as_ref().map(|k| k.as_slice());
+    write_signed_frame(&mut stream, frame, active_key)?;
+    let reply = read_verified_frame(&mut stream, active_key)?;
 
     if reply.seq == 0 {
         return Err("agent returned invalid zero sequence number".to_string());
@@ -167,22 +255,115 @@ fn call_tool(
     args: &Json,
     session_key: Option<&[u8]>,
     mcp_bearer: Option<&[u8]>,
+    oauth_store: Option<&Arc<Mutex<PkceStore>>>,
 ) -> String {
     match name {
         "hive_status" => {
-            let auth_mode = if mcp_bearer.is_some() { "bearer-token-required" } else { "local-open" };
-            let wire_auth = if session_key.is_some() { "hmac-sha256" } else { "unsigned-crc32" };
+            let auth_mode = match (mcp_bearer.is_some(), oauth_store.is_some()) {
+                (true, true) => "bearer-and-oauth-pkce",
+                (true, false) => "bearer-token-required",
+                (false, true) => "oauth-pkce-required",
+                (false, false) => "local-open",
+            };
+            let wire_auth = if session_key.is_some() {
+                "hmac-sha256-mutual-nonce-kdf-v2"
+            } else {
+                "unsigned-crc32"
+            };
             tool_text(
                 &format!(
-                    "{{\"engine\":\"hive-core\",\"version\":\"0.1.0\",\"mcp_protocol\":\"{MCP_PROTOCOL_VERSION}\",\"mcp_auth\":\"{auth_mode}\",\"wire_auth\":\"{wire_auth}\",\"oauth_note\":\"OAuth 2.0 PKCE remote gateway planned; use HIVE_MCP_BEARER_TOKEN for agent auth now.\"}}"
+                    "{{\"engine\":\"hive-core\",\"version\":\"0.1.0\",\"mcp_protocol\":\"{MCP_PROTOCOL_VERSION}\",\"mcp_auth\":\"{auth_mode}\",\"wire_auth\":\"{wire_auth}\",\"photon_physics\":\"enabled\",\"oauth_pkce\":\"rfc7636-s256-loopback\"}}"
                 ),
                 false,
             )
         }
         "hive_list_capabilities" => tool_text(
-            r#"{"android":["screen_share_webrtc","touch_motion_control_accessibility","flashlight_torch","device_state","app_launch","sensors_fusion","wifi_direct_aware_bulk","access_code_gate","camera_webrtc_ready"],"desktop_hive_agent":["hello_capabilities","heartbeat","control_dryrun","udp_auto_discovery_beacon","hmac_sha256_auth"]}"#,
+            r#"{"android":["screen_share_webrtc","camera_webrtc_remote_trigger","touch_motion_control_accessibility","flashlight_torch","device_state","app_launch","sensors_fusion","wifi_direct_aware_bulk","access_code_gate","jni_native_hive_core"],"desktop_hive_agent":["hello_capabilities","heartbeat","control_dryrun","udp_auto_discovery_beacon","mutual_nonce_kdf_v2_auth"]}"#,
             false,
         ),
+        "hive_photon_link_budget" => {
+            let distance = args.get("distance_m").and_then(Json::as_f64).unwrap_or(-1.0);
+            if !distance.is_finite() || distance <= 0.0 {
+                return tool_text("distance_m must be a finite positive number.", true);
+            }
+            let excess = args.get("excess_loss_db").and_then(Json::as_f64);
+            if let Some(el) = excess {
+                if !el.is_finite() || el < 0.0 {
+                    return tool_text("excess_loss_db must be finite and >= 0.", true);
+                }
+            }
+            let budget = match args.get("band").and_then(Json::as_str) {
+                Some(name) if !name.trim().is_empty() => match Band::from_name(name) {
+                    Some(b) => compute_link_budget(b, distance, excess),
+                    None => {
+                        return tool_text(
+                            "Unknown band. Use ble, bt-classic, wifi24, wifi5, wifi6, or optical.",
+                            true,
+                        );
+                    }
+                },
+                _ => match select_best_band(distance, &Band::ALL) {
+                    Some(best) => best,
+                    None => compute_link_budget(Band::BtClassic2400, distance, excess),
+                },
+            };
+            tool_text(
+                &format!(
+                    "{{\"band\":\"{}\",\"distance_m\":{:.2},\"carrier_hz\":{:.3e},\"wavelength_m\":{:.6e},\"photon_energy_ev\":{:.6e},\"fspl_db\":{:.2},\"rx_power_dbm\":{:.2},\"noise_floor_dbm\":{:.2},\"snr_db\":{:.2},\"shannon_capacity_bps\":{:.2},\"practical_goodput_bps\":{:.2},\"viable\":{}}}",
+                    budget.band.name(),
+                    budget.distance_m,
+                    budget.carrier_hz,
+                    budget.wavelength_m,
+                    budget.photon_energy_ev,
+                    budget.fspl_db,
+                    budget.rx_power_dbm,
+                    budget.noise_floor_dbm,
+                    budget.snr_db,
+                    budget.shannon_capacity_bps,
+                    budget.practical_goodput_bps,
+                    budget.viable
+                ),
+                false,
+            )
+        }
+        "hive_oauth_status" => {
+            if let Some(store) = oauth_store {
+                if let Ok(mut guard) = store.lock() {
+                    let (codes, access, refresh) = guard.active_counts();
+                    return tool_text(
+                        &format!(
+                            "{{\"enabled\":true,\"pending_codes\":{codes},\"active_access_tokens\":{access},\"active_refresh_tokens\":{refresh},\"mode\":\"loopback-rfc8252-pkce-s256\"}}"
+                        ),
+                        false,
+                    );
+                }
+            }
+            tool_text(
+                r#"{"enabled":false,"note":"Start hive-mcp with --oauth-loopback 127.0.0.1:<port> to enable RFC 7636 PKCE."}"#,
+                false,
+            )
+        }
+        "hive_oauth_revoke" => {
+            if let Err(msg) = check_auth(args, mcp_bearer, oauth_store, "hive:control") {
+                return tool_text(&msg, true);
+            }
+            let Some(store) = oauth_store else {
+                return tool_text("OAuth loopback gateway is not enabled.", true);
+            };
+            let Ok(mut guard) = store.lock() else {
+                return tool_text("OAuth store lock unavailable.", true);
+            };
+            if matches!(args.get("all"), Some(Json::Bool(true))) {
+                guard.revoke_all();
+                return tool_text(r#"{"revoked_all":true}"#, false);
+            }
+            let token = args.get("token").and_then(Json::as_str).unwrap_or("");
+            if token.is_empty() {
+                return tool_text("Provide 'token' or 'all': true.", true);
+            }
+            let removed = guard.revoke(token);
+            tool_text(&format!("{{\"revoked\":{removed}}}"), false)
+        }
         "hive_optimal_transfer_plan" => {
             let bps = args.get("throughput_bps").and_then(Json::as_f64).unwrap_or(0.0);
             let rtt = args.get("rtt_ms").and_then(Json::as_f64).unwrap_or(0.0);
@@ -238,7 +419,7 @@ fn call_tool(
             )
         }
         "hive_ping_agent" => {
-            if let Err(msg) = check_bearer(args, mcp_bearer) {
+            if let Err(msg) = check_auth(args, mcp_bearer, oauth_store, "hive:read") {
                 return tool_text(&msg, true);
             }
             let addr = args.get("addr").and_then(Json::as_str).unwrap_or(DEFAULT_AGENT_ADDR);
@@ -261,7 +442,7 @@ fn call_tool(
             }
         }
         "hive_send_control" => {
-            if let Err(msg) = check_bearer(args, mcp_bearer) {
+            if let Err(msg) = check_auth(args, mcp_bearer, oauth_store, "hive:control") {
                 return tool_text(&msg, true);
             }
             let addr = args.get("addr").and_then(Json::as_str).unwrap_or(DEFAULT_AGENT_ADDR);
@@ -294,6 +475,15 @@ pub fn handle_rpc_line(
     line: &str,
     session_key: Option<&[u8]>,
     mcp_bearer: Option<&[u8]>,
+) -> Option<String> {
+    handle_rpc_line_with_oauth(line, session_key, mcp_bearer, None)
+}
+
+fn handle_rpc_line_with_oauth(
+    line: &str,
+    session_key: Option<&[u8]>,
+    mcp_bearer: Option<&[u8]>,
+    oauth_store: Option<&Arc<Mutex<PkceStore>>>,
 ) -> Option<String> {
     if line.len() > MAX_LINE_BYTES {
         return Some(rpc_error(&Json::Null, -32600, "Request exceeds 1 MiB limit"));
@@ -341,7 +531,10 @@ pub fn handle_rpc_line(
             let args = params
                 .and_then(|p| p.get("arguments"))
                 .unwrap_or(&default_args);
-            Some(rpc_result(&id, &call_tool(name, args, session_key, mcp_bearer)))
+            Some(rpc_result(
+                &id,
+                &call_tool(name, args, session_key, mcp_bearer, oauth_store),
+            ))
         }
         _ => Some(rpc_error(&id, -32601, &format!("Method not found: {method}"))),
     }
@@ -410,6 +603,35 @@ fn main() -> io::Result<()> {
         Err(_) => None,
     };
 
+    let mut oauth_bind: Option<String> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--oauth-loopback" => {
+                let addr = args.next().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "missing value for --oauth-loopback")
+                })?;
+                oauth_bind = Some(addr);
+            }
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unknown flag: {other}"),
+                ));
+            }
+        }
+    }
+
+    let oauth_store = match oauth_bind {
+        Some(bind) => {
+            let store = Arc::new(Mutex::new(PkceStore::new()));
+            let local = spawn_loopback_gateway(&bind, Arc::clone(&store))?;
+            eprintln!("[hive-mcp] OAuth 2.0 PKCE loopback gateway listening on http://{local}");
+            Some(store)
+        }
+        None => None,
+    };
+
     let stdin = io::stdin();
     let mut reader = stdin.lock();
     let mut stdout = io::stdout().lock();
@@ -420,10 +642,11 @@ fn main() -> io::Result<()> {
             stdout.flush()?;
             continue;
         }
-        if let Some(resp) = handle_rpc_line(
+        if let Some(resp) = handle_rpc_line_with_oauth(
             &line,
             session_key.as_deref(),
             mcp_bearer.as_deref(),
+            oauth_store.as_ref(),
         ) {
             writeln!(stdout, "{resp}")?;
             stdout.flush()?;
@@ -456,6 +679,8 @@ mod tests {
         )
         .unwrap();
         assert!(list.contains("hive_optimal_transfer_plan"));
+        assert!(list.contains("hive_photon_link_budget"));
+        assert!(list.contains("hive_oauth_status"));
         assert!(list.contains("hive_predict_pointer"));
         assert!(list.contains("hive_send_control"));
 
@@ -466,7 +691,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_transfer_plan_and_kalman_tools() {
+    fn mcp_transfer_plan_photon_budget_and_kalman_tools() {
         let plan = handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hive_optimal_transfer_plan","arguments":{"throughput_bps":100000000,"rtt_ms":20,"chunk_bytes":1048576,"data_shards":16,"loss_rate":0.05}}}"#,
             None,
@@ -475,6 +700,16 @@ mod tests {
         .unwrap();
         assert!(plan.contains("\\\"optimal_inflight_chunks\\\":2"));
         assert!(plan.contains("\"isError\":false"));
+
+        let photon = handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"hive_photon_link_budget","arguments":{"distance_m":3.0,"band":"wifi6"}}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(photon.contains("wifi-6ghz"));
+        assert!(photon.contains("shannon_capacity_bps"));
+        assert!(photon.contains("\"isError\":false"));
 
         let pred = handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"hive_predict_pointer","arguments":{"lookahead_sec":0.05,"samples":[{"pos":0.1,"t_sec":0.0},{"pos":0.15,"t_sec":0.1},{"pos":0.20,"t_sec":0.2}]}}}"#,
@@ -486,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_bearer_auth_and_loopback_policy() {
+    fn mcp_bearer_auth_oauth_scope_and_loopback_policy() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
@@ -542,5 +777,29 @@ mod tests {
         .unwrap();
         assert!(allowed.contains("ack:open-camera"));
         server.join().unwrap();
+
+        // OAuth PKCE read-only scope cannot execute control commands.
+        let store = Arc::new(Mutex::new(PkceStore::new()));
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let challenge = oauth::pkce_s256_challenge(verifier);
+        let pair = {
+            let mut g = store.lock().unwrap();
+            let code = g
+                .issue_code("cli", "http://127.0.0.1:8080/cb", "hive:read", &challenge, "S256")
+                .unwrap();
+            g.exchange_code(&code, "cli", "http://127.0.0.1:8080/cb", verifier)
+                .unwrap()
+        };
+        let blocked = handle_rpc_line_with_oauth(
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{{"name":"hive_send_control","arguments":{{"addr":"127.0.0.1:9","command":"lock","auth_token":"{}"}}}}}}"#,
+                pair.access_token
+            ),
+            None,
+            None,
+            Some(&store),
+        )
+        .unwrap();
+        assert!(blocked.contains("Unauthorized"));
     }
 }

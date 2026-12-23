@@ -3,6 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::math::{optimal_inflight_window, spectral_high_freq_ratio, RttEstimator};
+use crate::photon::{compute_link_budget, Band, LinkBudget};
 
 const HISTORY_LEN: usize = 32;
 pub const MAX_TRACKED_PATHS: usize = 128;
@@ -19,6 +20,16 @@ pub enum LinkKind {
 }
 
 impl LinkKind {
+    pub fn carrier_band(self) -> Band {
+        match self {
+            LinkKind::BluetoothControl => Band::BtClassic2400,
+            LinkKind::BluetoothL2cap => Band::Ble2400,
+            LinkKind::WifiDirect | LinkKind::WifiAware | LinkKind::LocalHotspot => Band::Wifi5000,
+            LinkKind::LanTcp => Band::Wifi6000,
+            LinkKind::Unknown => Band::Wifi2400,
+        }
+    }
+
     pub fn prior_rate_bps(self) -> f64 {
         match self {
             LinkKind::BluetoothControl => 150_000.0,
@@ -29,6 +40,10 @@ impl LinkKind {
             LinkKind::LanTcp => 50_000_000.0,
             LinkKind::Unknown => 1_000_000.0,
         }
+    }
+
+    pub fn link_budget(self, distance_m: f64) -> LinkBudget {
+        compute_link_budget(self.carrier_band(), distance_m, None)
     }
 }
 

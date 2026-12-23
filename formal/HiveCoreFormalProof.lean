@@ -251,10 +251,99 @@ theorem fec_parity_bounded (dataShards rawParity : Nat) :
   · simp [h0]
     exact Nat.min_le_left dataShards rawParity
 
-/-! ## 7. Complete Hive Subsystem Coverage Inventory -/
+/-! ## 7. Mutual Fresh-Nonce Cross-Reconnect Handshake (`protocol.rs` / `hive-agent`) -/
+
+structure SessionTranscript where
+  masterKeyId : Nat
+  serverNonce : Nat
+  clientNonce : Nat
+deriving DecidableEq, Repr
+
+def verifySessionFrame (expected actual : SessionTranscript) : Bool :=
+  expected == actual
+
+theorem fresh_server_nonce_blocks_replay (m s1 c1 s2 c2 : Nat)
+    (hFresh : s1 ≠ s2) :
+    verifySessionFrame { masterKeyId := m, serverNonce := s2, clientNonce := c2 }
+                       { masterKeyId := m, serverNonce := s1, clientNonce := c1 } = false := by
+  unfold verifySessionFrame
+  simp [hFresh, Ne.symm hFresh]
+
+theorem fresh_client_nonce_blocks_replay (m s1 c1 s2 c2 : Nat)
+    (hFresh : c1 ≠ c2) :
+    verifySessionFrame { masterKeyId := m, serverNonce := s2, clientNonce := c2 }
+                       { masterKeyId := m, serverNonce := s1, clientNonce := c1 } = false := by
+  unfold verifySessionFrame
+  simp [hFresh, Ne.symm hFresh]
+
+theorem matching_transcript_accepts (t : SessionTranscript) :
+    verifySessionFrame t t = true := by
+  simp [verifySessionFrame]
+
+/-! ## 8. OAuth 2.0 PKCE Single-Use Authorization Code (`hive-mcp/src/oauth.rs`) -/
+
+structure CodeSlot where
+  codeHash : Nat
+  challenge : Nat
+  consumed : Bool
+deriving DecidableEq, Repr
+
+def consumeCode (slot : CodeSlot) (presentedHash computedChallenge : Nat) : CodeSlot × Bool :=
+  if slot.consumed then
+    (slot, false)
+  else if presentedHash = slot.codeHash ∧ computedChallenge = slot.challenge then
+    ({ slot with consumed := true }, true)
+  else
+    ({ slot with consumed := true }, false)
+
+theorem pkce_code_cannot_replay_after_exchange (slot : CodeSlot) (h1 c1 h2 c2 : Nat) :
+    (consumeCode (consumeCode slot h1 c1).1 h2 c2).2 = false := by
+  unfold consumeCode
+  cases slot.consumed <;> simp
+  · by_cases hMatch : h1 = slot.codeHash ∧ c1 = slot.challenge <;> simp [hMatch]
+
+theorem pkce_success_requires_binding (slot : CodeSlot) (h c : Nat)
+    (hOk : (consumeCode slot h c).2 = true) :
+    slot.consumed = false ∧ h = slot.codeHash ∧ c = slot.challenge := by
+  unfold consumeCode at hOk
+  cases hc : slot.consumed
+  · simp [hc] at hOk
+    exact ⟨rfl, hOk⟩
+  · simp [hc] at hOk
+
+/-! ## 9. Photon / EM-Spectrum Shannon-Hartley Capacity Monotonicity (`photon.rs`) -/
+
+def shannonDiscrete (bandwidthHz spectralEffBitsPerHz : Nat) : Nat :=
+  bandwidthHz * spectralEffBitsPerHz
+
+theorem shannon_zero_bandwidth (eff : Nat) :
+    shannonDiscrete 0 eff = 0 := by
+  simp [shannonDiscrete]
+
+theorem shannon_monotone_bandwidth (bw1 bw2 eff : Nat) (h : bw1 ≤ bw2) :
+    shannonDiscrete bw1 eff ≤ shannonDiscrete bw2 eff := by
+  exact Nat.mul_le_mul_right eff h
+
+theorem shannon_monotone_snr_gain (bw eff1 eff2 : Nat) (h : eff1 ≤ eff2) :
+    shannonDiscrete bw eff1 ≤ shannonDiscrete bw eff2 := by
+  exact Nat.mul_le_mul_left bw h
+
+/-! ## 10. Remote Camera2 Authorization Gate (`ConnectionService` / `RtcPeerManager`) -/
+
+def cameraOpAllowed (peerAuthorized hasOsCameraPerm sidMatches : Bool) : Bool :=
+  peerAuthorized && hasOsCameraPerm && sidMatches
+
+theorem camera_op_requires_all_guards (auth perm sid : Bool)
+    (h : cameraOpAllowed auth perm sid = true) :
+    auth = true ∧ perm = true ∧ sid = true := by
+  cases auth <;> cases perm <;> cases sid <;> simp [cameraOpAllowed] at h ⊢
+
+/-! ## 11. Complete Hive Subsystem Coverage Inventory -/
 
 inductive HiveComponent where
   | hiveCoreMath
+  | hiveCorePhotonPhysics
+  | hiveCoreJniBridge
   | hiveCoreScheduler
   | hiveCoreProtocol
   | hiveCoreTransfer
@@ -264,6 +353,7 @@ inductive HiveComponent where
   | hiveCoreAccess
   | hiveAgentDesktop
   | hiveMcpServer
+  | hiveMcpOauthPkce
   | androidDeviceIdentity
   | androidBeaconListener
   | androidAccessGate
@@ -272,7 +362,7 @@ inductive HiveComponent where
   | androidHiveDashboard
 deriving DecidableEq, Repr
 
-def componentCount : Nat := 16
+def componentCount : Nat := 19
 
 theorem hive_component_inventory_nonempty : componentCount > 0 := by
   decide

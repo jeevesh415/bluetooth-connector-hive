@@ -32,25 +32,28 @@ One controller (**Phone A**, unlocked via the local **🔑 Access Code** gate) c
 
 | Path | Purpose |
 | :--- | :--- |
-| **`app/`** | Android application (`minSdk 29`, `compileSdk 36`, `targetSdk 36`, Java 17) — AirDroid-style icon-tile UI, Bluetooth RFCOMM control & BLE L2CAP bulk, Wi-Fi Direct/Aware, WebRTC screen/mic, Accessibility automation, flashlight (`device.torch`), sensors, and encrypted resumable multipath transfer (`BCL2` magic, version 3). |
-| **`hive-core/`** | Zero-dependency, memory-safe Rust library (`lib`, `cdylib`, `staticlib`) with streaming SHA-256/HMAC-SHA256, `HV` binary framing, replay guard, 1€ & Joseph-form Kalman filters, Hann DFT instability estimator, BDP windowing, FEC sizing, and scheduler. Note: Android currently executes a mirrored pure-Java bridge (`HiveCoreBridge.java`), not JNI-loaded `libhive_core.so`. |
-| **`hive-agent/`** | Lightweight native desktop TCP node agent speaking the `hive-core` framed protocol (pre-alloc header validation, fatal auth/header disconnect, 32-client cap, 10 s timeouts, per-connection replay guard, optional HMAC-SHA256 auth, and UDP `HIVE1` beacon broadcaster). |
-| **`hive-mcp/`** | Zero-dependency **Model Context Protocol (MCP 2025-03-26)** JSON-RPC 2.0 server with strict RFC 8259 parser, loopback-only default SSRF policy (`HIVE_MCP_ALLOWED_HOSTS` opt-in for LAN), and bearer-token auth on live agent tools (`hive_ping_agent`, `hive_send_control`). |
+| **`app/`** | Android application (`minSdk 29`, `compileSdk 36`, `targetSdk 36`, Java 17) — AirDroid-style icon-tile UI, Bluetooth RFCOMM control & BLE L2CAP bulk, Wi-Fi Direct/Aware, WebRTC screen/camera/mic (with remote `Camera2` start/switch signaling), Accessibility automation, flashlight (`device.torch`), sensors, native Rust `libhive_core.so` JNI bridge (with pure-Java fallback), and encrypted resumable multipath transfer (`BCL2` magic, version 3). |
+| **`hive-core/`** | Zero-dependency, memory-safe Rust library (`lib`, `cdylib`, `staticlib`) with streaming SHA-256/HMAC-SHA256, OS CSPRNG, mutual fresh-nonce session KDF, `HV` binary framing, replay guard, 1€ & Joseph-form Kalman filters, Hann DFT instability estimator, BDP windowing, FEC sizing, EM/photon-channel link budget physics (`photon.rs`), scheduler, and zero-dependency Android JNI exports (`jni_bridge.rs`). |
+| **`hive-agent/`** | Lightweight native desktop TCP node agent speaking the `hive-core` framed protocol with mandatory mutual fresh-nonce challenge-response KDF (eliminating cross-reconnect replay), pre-alloc header validation, fatal auth/header disconnect, 32-client cap, 10 s timeouts, per-connection replay guard, and UDP `HIVE1` beacon broadcaster. |
+| **`hive-mcp/`** | Zero-dependency **Model Context Protocol (MCP 2025-03-26)** JSON-RPC 2.0 server with strict RFC 8259 parser, loopback-only default SSRF policy (`HIVE_MCP_ALLOWED_HOSTS` opt-in for LAN), bearer-token **and** RFC 7636 OAuth 2.0 PKCE (`S256`) loopback gateway auth (`--oauth-loopback 127.0.0.1:<port>`), mutual nonce client handshake, and `hive_photon_link_budget` physics tool. |
 | **`docs/`** | Architecture, protocol, multi-device, validation matrix, and engineering notes. |
-| **`formal/`** | Lean 4 formal protocol proof (`BlutoothConnectorFormalProof.lean`, `BlutoothConnectorRefinement.lean` historical snapshot) and `HiveCoreFormalProof.lean` (verified in CI with Lean 4). |
+| **`formal/`** | Lean 4 formal protocol proof (`BlutoothConnectorFormalProof.lean`, `BlutoothConnectorRefinement.lean` historical snapshot) and `HiveCoreFormalProof.lean` (verified in CI with Lean 4, covering access gate, replay guard, chunk geometry, BDP/FEC bounds, 12-digit ID, mutual fresh-nonce handshake, PKCE single-use codes, Shannon monotonicity, and remote Camera2 authorization). |
 | **`web/`** | Static Hive overview page (`app/src/main/assets/web/index.html` is the in-app WebView dashboard). |
 
-## Mathematical & Protocol Core
+## Mathematical, Physics & Protocol Core
 
+- **EM / Photon-Channel Link Budget Engine (`photon.rs` / `HiveCoreBridge.java`)** — exact SI 2019 constants (`h`, `c`, `k_B`, `e`), photon energy $E = h f$, vacuum wavelength $\lambda = c/f$, Friis FSPL, thermal noise floor, and finite-safe Shannon-Hartley capacity $C = B \log_2(1 + \text{SNR})$ across BLE 2.4 GHz, BT Classic, Wi-Fi 2.4/5/6 GHz, and visible 550 nm torch/camera links.
 - **RFC 6298 RTT Estimator (`RttEstimator`)** — Jacobson/Karels `SRTT`, `RTTVAR`, and exponential-backoff `RTO`.
 - **1€ Adaptive Filter (`OneEuroFilter` / `OneEuroFilter2D`)** — jitter-free steady touch with instant swipe response (ignores out-of-order timestamps & non-finite inputs).
 - **Kalman Motion Predictor (`KalmanMotion1D`)** — 2-state constant-velocity filter with Joseph-form symmetric covariance update.
 - **Aspect-Fit Homography (`ViewportMapper`)** — touch coordinate mapping across letterboxed/pillarboxed video frames.
 - **Hann-Windowed DFT Instability Estimator** — in both Rust (`hive-core`) and Android (`SpectralPathScheduler`), max-abs normalized and capped at 256 samples with `0.5` Nyquist weighting.
 - **Little's Law / BDP Window Sizer** — saturates `+inf` overflow cleanly to `max_window`.
-- **Adaptive FEC Parity Estimator (`recommended_fec_parity`)** — solves tail-bound parity shards over total block size `n = k + m`.
-- **UCB1 + Softmax Multipath Scheduler (`HiveScheduler`)** — prefers fast stable links (Wi-Fi Direct / Aware) and demotes failing paths back to Bluetooth; capped at 128 tracked paths.
+- **Adaptive FEC Parity Estimator (`recommended_fec_parity`)** — solves tail-bound parity shards over total block size `n = k + m` (exact parity between Rust and Java fallback).
+- **UCB1 + Softmax Multipath Scheduler (`HiveScheduler`)** — prefers fast stable links (Wi-Fi Direct / Aware) and demotes failing paths back to Bluetooth; capped at 128 tracked paths and linked to `photon::compute_link_budget`.
 - **Controller Access Gate (`access.rs` / `ControllerAccessGate.java`)** — length-prefixed salted SHA-256 + 10,000-round `hive-ctrl-v2` session key KDF, monotonic lockout, and 5-attempt cap.
+- **Mutual Fresh-Nonce Handshake (`protocol.rs` / `hive-agent` / `hive-mcp`)** — every HMAC-authenticated TCP connection exchanges fresh 256-bit OS CSPRNG server & client nonces (`Challenge` → `AuthProof` → `AuthOk`) to derive a unique ephemeral session key (`HIVE-KDF-V2`), blocking cross-reconnect frame replay without persistent server sequence state.
+- **OAuth 2.0 PKCE Gateway (`hive-mcp/src/oauth.rs`)** — zero-dependency RFC 7636 `S256` authorization code + rotating refresh token store with optional RFC 8252 loopback-only HTTP server (`--oauth-loopback 127.0.0.1:<port>`). Rejects non-loopback binds and DNS-rebinding `Host` headers.
 - **Wire Protocol (`hive-core/src/protocol.rs`)** — 20-byte binary frame (`HV`, version 1, kind, seq, length, table-driven IEEE 802.3 CRC32), `64 KiB` pre-auth payload cap, strict trailing-byte rejection, optional HMAC-SHA256 tag, and 64-wide per-connection replay guard.
 - **Bulk Transfer Crypto (`MultipathCrypto.java`)** — uses **deterministic** SHA-256-derived AES-GCM IVs (`BCL3-GCM-IV\0 || transferId || \0 || chunkIndex`) with domain-separated `BCL3-AES-256` & `BCL3-HMAC-256` subkeys; transfers abort immediately if the source file changes size/mtime mid-transfer to avoid nonce reuse.
 
@@ -70,10 +73,10 @@ cargo build --release --workspace
 HIVE_SESSION_KEY="replace-with-random-secret" \
   cargo run --release -p hive-agent -- 0.0.0.0:47821 --beacon --name my-pc
 
-# Run MCP server for AI agents (stdio JSON-RPC 2.0)
+# Run MCP server for AI agents (stdio JSON-RPC 2.0 + optional loopback OAuth 2.0 PKCE)
 HIVE_MCP_BEARER_TOKEN="replace-with-random-token" \
 HIVE_MCP_ALLOWED_HOSTS="192.168.1.50:47821" \
-  cargo run --release -p hive-mcp
+  cargo run --release -p hive-mcp -- --oauth-loopback 127.0.0.1:47822
 ```
 
 ### Connect Any AI Agent (MCP Config Example)
@@ -83,6 +86,7 @@ HIVE_MCP_ALLOWED_HOSTS="192.168.1.50:47821" \
   "mcpServers": {
     "bluetooth-connector-hive": {
       "command": "/path/to/bluetooth-connector-hive/target/release/hive-mcp",
+      "args": ["--oauth-loopback", "127.0.0.1:47822"],
       "env": {
         "HIVE_MCP_BEARER_TOKEN": "replace-with-random-token",
         "HIVE_SESSION_KEY": "optional-hmac-session-key"
@@ -95,17 +99,15 @@ HIVE_MCP_ALLOWED_HOSTS="192.168.1.50:47821" \
 ### Honest Status: Verified vs. Hardware Required
 
 - **Verified in VM / CI:**
-  - Rust workspace (`hive-core`, `hive-agent`, `hive-mcp`): unit, loopback TCP/UDP, error-handling, and release builds.
-  - Android: Gradle unit tests, Android Lint, debug APK, and persistently signed release APK (`compileSdk 36`, `targetSdk 36`, `minSdk 29`).
-  - Lean 4 (`v4.34.1`): formal invariant checks (zero `sorry` / axioms).
+  - Rust workspace (`hive-core`, `hive-agent`, `hive-mcp`): unit, photon physics, OAuth PKCE RFC 7636 Appendix B, mutual nonce cross-reconnect replay rejection, loopback TCP/UDP, and release builds.
+  - Android: Gradle unit tests (including `HiveCoreBridgeTest`), Android Lint, debug APK, and persistently signed release APK (`compileSdk 36`, `targetSdk 36`, `minSdk 29`) bundling native Rust `libhive_core.so` for `arm64-v8a`, `armeabi-v7a`, and `x86_64`.
+  - Lean 4 (`v4.34.1`): formal invariant checks (zero `sorry` / axioms) covering 19 Hive components.
 - **Requires two physical Android phones to verify end-to-end:**
   - Bluetooth Classic RFCOMM pairing, discoverability, auto-reconnect across sleep/OEM battery killers, and BLE L2CAP CoC throughput.
-  - Wi-Fi Direct / Wi-Fi Aware hardware negotiation, WebRTC live screen/audio streaming, Accessibility gesture dispatch, and flashlight/sensor HAL rates.
-- **Engine ready / not yet wired end-to-end:**
-  - WebRTC `Camera2` capture (`startCamera` / `switchCamera`) exists in `LowLatencyRtcEngine`, but Phone A → Phone B remote camera signaling trigger is not wired in UI yet.
-  - Full OAuth 2.0 PKCE gateway for remote AI agents is planned (local bearer token is implemented today).
-  - Android currently uses the mirrored Java `HiveCoreBridge` (no packaged NDK `libhive_core.so`).
-  - Desktop `hive-agent` replay guard is per-connection (no persistent cross-reconnect server nonce handshake yet).
+  - Wi-Fi Direct / Wi-Fi Aware hardware negotiation, live WebRTC screen/camera/audio streaming, Accessibility gesture dispatch, and flashlight/sensor HAL rates.
+- **Deployment notes / remaining external boundaries:**
+  - `hive-mcp`'s OAuth 2.0 PKCE HTTP gateway is strictly **loopback-only** (RFC 8252). To expose it over the internet or untrusted LAN, place it behind a TLS-terminating reverse proxy.
+  - Older Lean snapshot files (`formal/BlutoothConnectorFormalProof.lean`, `formal/BlutoothConnectorRefinement.lean`) retain historical class names as archival proof artifacts; `formal/HiveCoreFormalProof.lean` tracks the live Hive architecture.
 
 ### Android App (`app/`)
 

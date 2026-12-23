@@ -187,6 +187,50 @@ public final class ConnectionService extends Service {
         downgradeForegroundServiceType();
     }
 
+    public void startCameraShare(String peerAddress, boolean preferBack, int width, int height, int fps) {
+        MultiDeviceManager manager = peers;
+        if (manager == null) {
+            throw new IllegalStateException("Connection service not ready");
+        }
+        if (checkSelfPermission(android.Manifest.permission.CAMERA)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            throw new SecurityException("CAMERA permission must be granted on this device first");
+        }
+        DeviceSession target = manager.session(peerAddress);
+        if (target == null) {
+            throw new IllegalArgumentException("Peer is not connected");
+        }
+        if (!target.authenticated) {
+            throw new SecurityException("Peer session is not authenticated");
+        }
+        boolean includeMic = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        int safeW = Math.max(320, Math.min(1920, width));
+        int safeH = Math.max(240, Math.min(1080, height));
+        int safeFps = Math.max(10, Math.min(30, fps));
+
+        if (Build.VERSION.SDK_INT >= 30) {
+            int fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                    | ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
+            if (includeMic) {
+                fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+            }
+            startForeground(NOTIFICATION_ID, notification(), fgsType);
+        } else if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(
+                    NOTIFICATION_ID,
+                    notification(),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+        }
+        screenShareActive = true;
+        try {
+            rtc().startCameraPublisher(target, preferBack, includeMic, safeW, safeH, safeFps);
+        } catch (RuntimeException error) {
+            downgradeForegroundServiceType();
+            throw error;
+        }
+    }
+
     private void downgradeForegroundServiceType() {
         screenShareActive = false;
         if (Build.VERSION.SDK_INT >= 29) {
@@ -509,12 +553,26 @@ public final class ConnectionService extends Service {
                 return;
             }
 
+            if (Protocol.RTC_CAMERA_START.equals(frame.type)) {
+                if (!RemoteControlAuthorization.isAuthorized(this, session.address())) {
+                    throw new SecurityException("Peer is not authorized for remote camera access");
+                }
+                boolean preferBack = !"front".equalsIgnoreCase(frame.payload.optString("facing", "back"));
+                int width = frame.payload.optInt("width", 1280);
+                int height = frame.payload.optInt("height", 720);
+                int fps = frame.payload.optInt("fps", 30);
+                startCameraShare(session.address(), preferBack, width, height, fps);
+                return;
+            }
+
             if (Protocol.RTC_OFFER.equals(frame.type)
                     || Protocol.RTC_ANSWER.equals(frame.type)
                     || Protocol.RTC_ICE.equals(frame.type)
                     || Protocol.RTC_CONTROL.equals(frame.type)
+                    || Protocol.RTC_CAMERA_SWITCH.equals(frame.type)
                     || Protocol.RTC_STOP.equals(frame.type)) {
-                if (Protocol.RTC_CONTROL.equals(frame.type)
+                if ((Protocol.RTC_CONTROL.equals(frame.type)
+                        || Protocol.RTC_CAMERA_SWITCH.equals(frame.type))
                         && !RemoteControlAuthorization.isAuthorized(this, session.address())) {
                     throw new SecurityException("Peer is not authorized for remote control");
                 }
@@ -762,7 +820,8 @@ public final class ConnectionService extends Service {
             JSONArray features = new JSONArray()
                     .put(Protocol.FEATURE_CAPABILITY_MANIFEST_V1)
                     .put(Protocol.FEATURE_MULTIPATH_PATH_ID_V1)
-                    .put(Protocol.FEATURE_RTC_CONTROL_V3);
+                    .put(Protocol.FEATURE_RTC_CONTROL_V3)
+                    .put(Protocol.FEATURE_RTC_CAMERA_V1);
 
             JSONArray capabilityManifest = new JSONArray();
             for (CapabilityManifest.Entry entry : CapabilityManifest.from(registry)) {

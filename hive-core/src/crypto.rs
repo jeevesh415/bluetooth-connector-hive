@@ -204,6 +204,32 @@ pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     black_box(diff) == 0
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntropyError {
+    Unavailable,
+}
+
+/// Fill `out` with cryptographically strong OS randomness (never falls back to weak PRNGs).
+#[cfg(unix)]
+pub fn fill_random_bytes(out: &mut [u8]) -> Result<(), EntropyError> {
+    use std::fs::File;
+    use std::io::Read;
+    let mut file = File::open("/dev/urandom").map_err(|_| EntropyError::Unavailable)?;
+    file.read_exact(out).map_err(|_| EntropyError::Unavailable)
+}
+
+#[cfg(not(unix))]
+pub fn fill_random_bytes(_out: &mut [u8]) -> Result<(), EntropyError> {
+    Err(EntropyError::Unavailable)
+}
+
+/// Generate a fresh 32-byte cryptographic nonce/token from the OS CSPRNG.
+pub fn random_bytes_32() -> Result<[u8; 32], EntropyError> {
+    let mut out = [0u8; 32];
+    fill_random_bytes(&mut out)?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +281,12 @@ mod tests {
             to_hex(&mac6),
             "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
+    }
+
+    #[test]
+    fn os_csprng_produces_distinct_nonces() {
+        let a = random_bytes_32().unwrap();
+        let b = random_bytes_32().unwrap();
+        assert_ne!(a, b);
     }
 }

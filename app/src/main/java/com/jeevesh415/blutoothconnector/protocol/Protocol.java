@@ -19,6 +19,8 @@ public final class Protocol {
             "multipath-path-id-v1";
     public static final String FEATURE_RTC_CONTROL_V3 =
             "rtc-control-v3";
+    public static final String FEATURE_RTC_CAMERA_V1 =
+            "rtc-camera-v1";
     public static final UUID RFCOMM_UUID =
             UUID.fromString("7f6c4d32-6a3a-4d61-9d89-0b3b7b9e2a41");
 
@@ -40,6 +42,8 @@ public final class Protocol {
     public static final String RTC_ICE = "RTC_ICE";
     public static final String RTC_CONTROL = "RTC_CONTROL";
     public static final String RTC_STOP = "RTC_STOP";
+    public static final String RTC_CAMERA_START = "RTC_CAMERA_START";
+    public static final String RTC_CAMERA_SWITCH = "RTC_CAMERA_SWITCH";
 
     public static String id(long sequence) {
         return String.format(Locale.US, "%08x", sequence);

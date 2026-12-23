@@ -5,6 +5,7 @@
 # Gradle / Android
 .gradle/
 **/build/
+app/src/main/jniLibs/
 local.properties
 
 # IDE / OS

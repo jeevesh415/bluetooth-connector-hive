@@ -1812,6 +1812,7 @@ public final class MainActivity extends Activity {
             addIfMissing(missing, Manifest.permission.ACCESS_FINE_LOCATION);
         }
         addIfMissing(missing, Manifest.permission.RECORD_AUDIO);
+        addIfMissing(missing, Manifest.permission.CAMERA);
 
         if (missing.isEmpty()) {
             refreshReadiness();

@@ -179,14 +179,18 @@ public final class DeviceSessionActivity extends Activity {
                 iconTile("⏹️", "Stop", panel2, border, red, v -> stopStream())));
         addGap(root, dp(10));
         root.addView(tileRow(
-                iconTile("🔦", "Torch", panel2, border, accent, v -> toggleRemoteTorch()),
-                iconTile("🔋", "Status", panel2, border, textPrimary, v -> queryDevice()),
-                iconTile("🚀", "Apps", panel2, border, textPrimary, v -> launchApp())));
+                iconTile("📷", "Camera", panel2, border, accent, v -> promptRemoteCamera()),
+                iconTile("🔄", "Flip Cam", panel2, border, textPrimary, v -> switchRemoteCamera()),
+                iconTile("🔦", "Torch", panel2, border, accent, v -> toggleRemoteTorch())));
         addGap(root, dp(10));
         root.addView(tileRow(
-                iconTile("📁", "Files", panel2, border, textPrimary, v -> chooseFile()),
-                iconTile("⚡", "Wi-Fi", panel2, border, accent, v -> startWifiDirect()),
-                iconTile("📶", "Aware", panel2, border, textPrimary, v -> startWifiAware())));
+                iconTile("🔋", "Status", panel2, border, textPrimary, v -> queryDevice()),
+                iconTile("🚀", "Apps", panel2, border, textPrimary, v -> launchApp()),
+                iconTile("📁", "Files", panel2, border, textPrimary, v -> chooseFile())));
+        addGap(root, dp(10));
+        root.addView(twoTileRow(
+                compactTile("⚡", "Wi-Fi Direct", panel2, border, accent, v -> startWifiDirect()),
+                compactTile("📶", "Wi-Fi Aware", panel2, border, textPrimary, v -> startWifiAware())));
 
         addSection(root, "PERMISSIONS");
         root.addView(twoTileRow(
@@ -442,6 +446,73 @@ public final class DeviceSessionActivity extends Activity {
         }
         startActivity(new Intent(this, RtcViewerActivity.class)
                 .putExtra("peer_address", session.address()));
+    }
+
+    private void promptRemoteCamera() {
+        ConnectionService localService = service;
+        DeviceSession session = selectedSession();
+        if (localService == null || session == null) {
+            status.setText("No connected device.");
+            return;
+        }
+        if (isFinishing() || isDestroyed()) return;
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Remote Camera")
+                .setMessage("Requires Remote Control authorization and Camera permission on the target device.")
+                .setPositiveButton("Back Camera", (d, w) -> startRemoteCamera(localService, session, true))
+                .setNeutralButton("Front Camera", (d, w) -> startRemoteCamera(localService, session, false))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void startRemoteCamera(ConnectionService localService, DeviceSession session, boolean preferBack) {
+        status.setText(preferBack ? "Starting remote rear camera…" : "Starting remote front camera…");
+        Thread t = new Thread(() -> {
+            try {
+                localService.rtc().requestRemoteCamera(session, preferBack, 1280, 720, 30);
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        startActivity(new Intent(this, RtcViewerActivity.class)
+                                .putExtra("peer_address", session.address()));
+                    }
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        status.setText("Camera request failed: " + e.getMessage());
+                    }
+                });
+            }
+        }, "rtc-cam-req");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void switchRemoteCamera() {
+        ConnectionService localService = service;
+        DeviceSession session = selectedSession();
+        if (localService == null || session == null) {
+            status.setText("No connected device.");
+            return;
+        }
+        Thread t = new Thread(() -> {
+            try {
+                localService.rtc().requestSwitchCamera(session);
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        status.setText("Remote camera switch requested.");
+                    }
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        status.setText("Could not switch camera: " + e.getMessage());
+                    }
+                });
+            }
+        }, "rtc-cam-switch");
+        t.setDaemon(true);
+        t.start();
     }
 
     private void stopStream() {

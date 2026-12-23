@@ -151,6 +151,80 @@ public final class RtcPeerManager implements AutoCloseable {
         }
     }
 
+    public void startCameraPublisher(DeviceSession session,
+                                     boolean preferBack,
+                                     boolean includeMic,
+                                     int width,
+                                     int height,
+                                     int fps) {
+        final String peer = session.address();
+        stop(peer);
+        String sessionId = java.util.UUID.randomUUID().toString();
+        sessionIds.put(peer, sessionId);
+        outboundControl.put(peer, new AtomicLong());
+        inboundControl.put(peer, new ControlReplayGuard());
+
+        LowLatencyRtcEngine engine = create(session, sessionId);
+        try {
+            if (includeMic) {
+                engine.addMicrophone();
+            }
+            engine.startCamera(preferBack, width, height, fps);
+            engine.createControlChannel();
+            engine.createOffer();
+            notifyState(peer, preferBack ? "camera:back" : "camera:front");
+        } catch (Exception error) {
+            sessionIds.remove(peer, sessionId);
+            inboundControl.remove(peer);
+            outboundControl.remove(peer);
+            lastRemoteVideos.remove(peer);
+            if (engines.remove(peer, engine)) {
+                engine.close();
+            }
+            notifyError(peer, error);
+        }
+    }
+
+    public void requestRemoteCamera(DeviceSession session,
+                                    boolean preferBack,
+                                    int width,
+                                    int height,
+                                    int fps) {
+        if (closed.get()) throw new IllegalStateException("RTC manager closed");
+        if (session == null) throw new IllegalArgumentException("session");
+        try {
+            send(session, Protocol.RTC_CAMERA_START,
+                    new JSONObject()
+                            .put("facing", preferBack ? "back" : "front")
+                            .put("width", width)
+                            .put("height", height)
+                            .put("fps", fps));
+        } catch (org.json.JSONException error) {
+            throw new IllegalStateException("Could not encode camera start request", error);
+        }
+    }
+
+    public void requestSwitchCamera(DeviceSession session) {
+        if (closed.get()) throw new IllegalStateException("RTC manager closed");
+        if (session == null) throw new IllegalArgumentException("session");
+        String sid = sessionIds.get(session.address());
+        try {
+            JSONObject payload = new JSONObject();
+            if (sid != null) payload.put("sid", sid);
+            send(session, Protocol.RTC_CAMERA_SWITCH, payload);
+        } catch (org.json.JSONException error) {
+            throw new IllegalStateException("Could not encode camera switch request", error);
+        }
+    }
+
+    public void switchCamera(String peerAddress) {
+        if (closed.get() || peerAddress == null) return;
+        LowLatencyRtcEngine engine = engines.get(peerAddress);
+        if (engine != null) {
+            engine.switchCamera();
+        }
+    }
+
     public void handle(DeviceSession session, Frame frame) {
         final String peer = session.address();
         try {
@@ -192,6 +266,13 @@ public final class RtcPeerManager implements AutoCloseable {
                             peer,
                             frame.payload.toString());
                     break;
+                case Protocol.RTC_CAMERA_SWITCH:
+                    if (!RemoteControlAuthorization.isAuthorized(context, peer)) {
+                        throw new SecurityException("Remote camera control is not authorized for this peer");
+                    }
+                    requireSessionMatch(peer, frame);
+                    switchCamera(peer);
+                    break;
                 case Protocol.RTC_STOP:
                     requireSessionMatch(peer, frame);
                     stop(peer);
@@ -200,7 +281,7 @@ public final class RtcPeerManager implements AutoCloseable {
                     break;
             }
         } catch (Exception error) {
-            listener.onError(peer, error);
+            notifyError(peer, error);
         }
     }
 
