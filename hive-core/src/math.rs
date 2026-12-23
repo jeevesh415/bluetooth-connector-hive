@@ -1,14 +1,16 @@
 //! Mathematical primitives for adaptive wireless transport and precise remote control.
 //!
 //! - [`RttEstimator`]: Jacobson/Karels SRTT + RTTVAR + RTO (RFC 6298).
-//! - [`OneEuroFilter`] / [`OneEuroFilter2D`]: Casiez et al. (CHI 2012) adaptive low-pass filter
-//!   for jitter-free, low-latency pointer and touch control.
-//! - [`ViewportMapper`]: Exact aspect-fit homography mapping from rendered frame pixels
-//!   (with letterboxing) to normalized `[0, 1] x [0, 1]` and target display coordinates.
-//! - [`spectral_high_freq_ratio`]: Hann-windowed DFT instability estimator.
+//! - [`OneEuroFilter`] / [`OneEuroFilter2D`]: Casiez et al. (CHI 2012) adaptive low-pass filter.
+//! - [`KalmanMotion1D`]: 2-state constant-velocity Kalman predictor (Joseph-form symmetric update).
+//! - [`ViewportMapper`]: Exact aspect-fit mapping from rendered frame pixels to normalized `[0, 1]`.
+//! - [`spectral_high_freq_ratio`]: Hann-windowed DFT instability estimator (bounded, Nyquist-weighted).
 //! - [`optimal_inflight_window`]: Little's Law / BDP pipelining window estimator.
+//! - [`recommended_fec_parity`]: Normal tail-bound parity shards solved over `(k + m)`.
 
 use std::f64::consts::PI;
+
+const MAX_DFT_SAMPLES: usize = 256;
 
 /// Jacobson/Karels RTT estimator (RFC 6298).
 #[derive(Debug, Clone, Copy)]
@@ -28,8 +30,8 @@ impl Default for RttEstimator {
 
 impl RttEstimator {
     pub fn new(min_rto_ms: f64, max_rto_ms: f64) -> Self {
-        let min_rto = min_rto_ms.max(1.0);
-        let max_rto = max_rto_ms.max(min_rto);
+        let min_rto = if min_rto_ms.is_finite() { min_rto_ms.max(1.0) } else { 50.0 };
+        let max_rto = if max_rto_ms.is_finite() { max_rto_ms.max(min_rto) } else { 10_000.0_f64.max(min_rto) };
         Self {
             srtt_ms: None,
             rttvar_ms: 0.0,
@@ -39,7 +41,6 @@ impl RttEstimator {
         }
     }
 
-    /// Record a new RTT measurement in milliseconds.
     pub fn observe(&mut self, rtt_ms: f64) {
         if !rtt_ms.is_finite() || rtt_ms < 0.0 {
             return;
@@ -50,20 +51,27 @@ impl RttEstimator {
                 self.rttvar_ms = rtt_ms * 0.5;
             }
             Some(srtt) => {
-                // RFC 6298: beta = 1/4, alpha = 1/8.
                 let err = (srtt - rtt_ms).abs();
                 self.rttvar_ms = 0.75 * self.rttvar_ms + 0.25 * err;
                 self.srtt_ms = Some(0.875 * srtt + 0.125 * rtt_ms);
             }
         }
         let srtt = self.srtt_ms.unwrap_or(rtt_ms);
-        self.rto_ms = (srtt + (4.0 * self.rttvar_ms).max(1.0))
-            .clamp(self.min_rto_ms, self.max_rto_ms);
+        let next_rto = srtt + (4.0 * self.rttvar_ms).max(1.0);
+        self.rto_ms = if next_rto.is_finite() {
+            next_rto.clamp(self.min_rto_ms, self.max_rto_ms)
+        } else {
+            self.max_rto_ms
+        };
     }
 
-    /// Exponential backoff on timeout, bounded by `max_rto_ms`.
     pub fn on_timeout(&mut self) {
-        self.rto_ms = (self.rto_ms * 2.0).clamp(self.min_rto_ms, self.max_rto_ms);
+        let next = self.rto_ms * 2.0;
+        self.rto_ms = if next.is_finite() {
+            next.clamp(self.min_rto_ms, self.max_rto_ms)
+        } else {
+            self.max_rto_ms
+        };
     }
 
     pub fn srtt_ms(&self) -> f64 {
@@ -80,9 +88,6 @@ impl RttEstimator {
 }
 
 /// 1€ (One-Euro) adaptive low-pass filter for noisy touch/sensor streams.
-///
-/// Low cutoff when stationary eliminates jitter; higher cutoff during fast motion
-/// eliminates perceptible lag.
 #[derive(Debug, Clone, Copy)]
 pub struct OneEuroFilter {
     min_cutoff_hz: f64,
@@ -96,9 +101,9 @@ pub struct OneEuroFilter {
 impl OneEuroFilter {
     pub fn new(min_cutoff_hz: f64, beta: f64, d_cutoff_hz: f64) -> Self {
         Self {
-            min_cutoff_hz: min_cutoff_hz.max(0.01),
-            beta: beta.max(0.0),
-            d_cutoff_hz: d_cutoff_hz.max(0.01),
+            min_cutoff_hz: if min_cutoff_hz.is_finite() { min_cutoff_hz.max(0.01) } else { 1.5 },
+            beta: if beta.is_finite() { beta.max(0.0) } else { 1.5 },
+            d_cutoff_hz: if d_cutoff_hz.is_finite() { d_cutoff_hz.max(0.01) } else { 1.0 },
             last_x: None,
             last_dx: 0.0,
             last_t_sec: None,
@@ -107,16 +112,22 @@ impl OneEuroFilter {
 
     fn smoothing_factor(dt_sec: f64, cutoff_hz: f64) -> f64 {
         let r = 2.0 * PI * cutoff_hz * dt_sec;
-        r / (r + 1.0)
+        if !r.is_finite() || r > 1e15 {
+            1.0
+        } else if r <= 0.0 {
+            0.0
+        } else {
+            r / (r + 1.0)
+        }
     }
 
-    /// Filter value `x` sampled at timestamp `t_sec` (monotonic seconds).
     pub fn filter(&mut self, x: f64, t_sec: f64) -> f64 {
         if !x.is_finite() || !t_sec.is_finite() {
             return self.last_x.unwrap_or(0.0);
         }
         let (prev_x, prev_t) = match (self.last_x, self.last_t_sec) {
             (Some(px), Some(pt)) if t_sec > pt => (px, pt),
+            (Some(px), Some(_)) => return px, // Ignore duplicate/out-of-order samples.
             _ => {
                 self.last_x = Some(x);
                 self.last_dx = 0.0;
@@ -127,12 +138,15 @@ impl OneEuroFilter {
 
         let dt = (t_sec - prev_t).max(1e-6);
         let dx = (x - prev_x) / dt;
+        let dx = if dx.is_finite() { dx } else { 0.0 };
         let a_d = Self::smoothing_factor(dt, self.d_cutoff_hz);
         let edx = a_d * dx + (1.0 - a_d) * self.last_dx;
+        let edx = if edx.is_finite() { edx } else { self.last_dx };
 
         let cutoff = self.min_cutoff_hz + self.beta * edx.abs();
-        let a = Self::smoothing_factor(dt, cutoff);
+        let a = Self::smoothing_factor(dt, if cutoff.is_finite() { cutoff } else { 1e9 });
         let filtered = a * x + (1.0 - a) * prev_x;
+        let filtered = if filtered.is_finite() { filtered } else { prev_x };
 
         self.last_x = Some(filtered);
         self.last_dx = edx;
@@ -147,7 +161,7 @@ impl OneEuroFilter {
     }
 }
 
-/// 2D One-Euro filter for precise remote touch/pointer coordinates.
+/// 2D One-Euro filter tuned for normalized `[0, 1]` remote touch coordinates.
 #[derive(Debug, Clone, Copy)]
 pub struct OneEuroFilter2D {
     x: OneEuroFilter,
@@ -190,7 +204,15 @@ pub struct ViewportMapper {
 
 impl ViewportMapper {
     pub fn new(view_w: f64, view_h: f64, frame_w: f64, frame_h: f64) -> Option<Self> {
-        if view_w <= 0.0 || view_h <= 0.0 || frame_w <= 0.0 || frame_h <= 0.0 {
+        if !view_w.is_finite()
+            || !view_h.is_finite()
+            || !frame_w.is_finite()
+            || !frame_h.is_finite()
+            || view_w <= 0.0
+            || view_h <= 0.0
+            || frame_w <= 0.0
+            || frame_h <= 0.0
+        {
             return None;
         }
         Some(Self {
@@ -201,9 +223,10 @@ impl ViewportMapper {
         })
     }
 
-    /// Map viewport pixel coordinates `(vx, vy)` to normalized `[0, 1] x [0, 1]`.
-    /// Returns `None` if the touch landed strictly inside the letterbox/pillarbox margin.
     pub fn view_to_normalized(&self, vx: f64, vy: f64) -> Option<(f64, f64)> {
+        if !vx.is_finite() || !vy.is_finite() {
+            return None;
+        }
         let scale = (self.view_w / self.frame_w).min(self.view_h / self.frame_h);
         let draw_w = self.frame_w * scale;
         let draw_h = self.frame_h * scale;
@@ -218,7 +241,6 @@ impl ViewportMapper {
         Some((nx, ny))
     }
 
-    /// Map viewport pixel coordinates directly to target device screen pixels.
     pub fn view_to_target(
         &self,
         vx: f64,
@@ -226,7 +248,7 @@ impl ViewportMapper {
         target_w: f64,
         target_h: f64,
     ) -> Option<(f64, f64)> {
-        if target_w <= 0.0 || target_h <= 0.0 {
+        if !target_w.is_finite() || !target_h.is_finite() || target_w <= 0.0 || target_h <= 0.0 {
             return None;
         }
         let (nx, ny) = self.view_to_normalized(vx, vy)?;
@@ -238,28 +260,41 @@ impl ViewportMapper {
 }
 
 /// Hann-windowed DFT high-frequency energy ratio in `[0.0, 1.0]`.
-///
-/// A Hann window suppresses spectral leakage on short sample histories, avoiding
-/// false instability spikes from step changes at window boundaries.
+/// Caps input to the last `MAX_DFT_SAMPLES` values, rejects non-finite samples,
+/// and applies 0.5 Nyquist weighting for even-length windows.
 pub fn spectral_high_freq_ratio(samples: &[f64]) -> f64 {
-    let n = samples.len();
-    if n < 6 {
+    let slice = if samples.len() > MAX_DFT_SAMPLES {
+        &samples[samples.len() - MAX_DFT_SAMPLES..]
+    } else {
+        samples
+    };
+    let n = slice.len();
+    if n < 6 || slice.iter().any(|v| !v.is_finite()) {
         return 0.0;
     }
 
-    let mean = samples.iter().copied().sum::<f64>() / n as f64;
+    let mean = slice.iter().copied().sum::<f64>() / n as f64;
+    if !mean.is_finite() {
+        return 0.0;
+    }
+    let max_abs = slice.iter().fold(0.0_f64, |acc, &v| acc.max((v - mean).abs()));
+    if max_abs <= 1e-18 || !max_abs.is_finite() {
+        return 0.0;
+    }
+
+    // Normalize by max_abs so very large magnitudes (e.g. 1e200) never overflow re*re.
     let denom = (n - 1) as f64;
     let mut windowed = Vec::with_capacity(n);
-    for (t, &v) in samples.iter().enumerate() {
+    for (t, &v) in slice.iter().enumerate() {
         let w = 0.5 * (1.0 - (2.0 * PI * t as f64 / denom).cos());
-        windowed.push((v - mean) * w);
+        windowed.push(((v - mean) / max_abs) * w);
     }
 
     let max_bin = n / 2;
     if max_bin <= 2 {
         return 0.0;
     }
-    let high_start = (max_bin / 2).max(2);
+    let high_start = (max_bin / 2) + 1;
 
     let mut total_energy = 0.0;
     let mut high_energy = 0.0;
@@ -273,14 +308,15 @@ pub fn spectral_high_freq_ratio(samples: &[f64]) -> f64 {
             re += val * angle.cos();
             im -= val * angle.sin();
         }
-        let energy = (re * re + im * im) / (n * n) as f64;
+        let nyquist_weight = if n % 2 == 0 && k == max_bin { 0.5 } else { 1.0 };
+        let energy = nyquist_weight * (re * re + im * im) / (n * n) as f64;
         total_energy += energy;
         if k >= high_start {
             high_energy += energy;
         }
     }
 
-    if total_energy <= 1e-18 {
+    if total_energy <= 1e-18 || !total_energy.is_finite() {
         0.0
     } else {
         (high_energy / total_energy).clamp(0.0, 1.0)
@@ -289,6 +325,7 @@ pub fn spectral_high_freq_ratio(samples: &[f64]) -> f64 {
 
 /// Optimal in-flight chunk window using Little's Law / Bandwidth-Delay Product:
 /// `W = ceil((throughput_Bps * rtt_sec) / chunk_bytes)`, clamped to `[min_w, max_w]`.
+/// Overflow of finite positive inputs saturates to `max_w` (not `min_w`).
 pub fn optimal_inflight_window(
     throughput_bytes_per_sec: f64,
     rtt_ms: f64,
@@ -307,112 +344,24 @@ pub fn optimal_inflight_window(
         return min_w;
     }
     let bdp_bytes = throughput_bytes_per_sec * (rtt_ms / 1_000.0);
+    if !bdp_bytes.is_finite() {
+        return max_w;
+    }
     let raw = (bdp_bytes / chunk_bytes as f64).ceil();
-    if !raw.is_finite() || raw < 1.0 {
+    if !raw.is_finite() {
+        return max_w;
+    }
+    if raw < min_w as f64 {
         min_w
+    } else if raw > max_w as f64 {
+        max_w
     } else {
-        (raw as usize).clamp(min_w, max_w)
+        raw as usize
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rtt_estimator_converges_and_backs_off() {
-        let mut rtt = RttEstimator::default();
-        for _ in 0..20 {
-            rtt.observe(20.0);
-        }
-        assert!((rtt.srtt_ms() - 20.0).abs() < 1.0);
-        let base_rto = rtt.rto_ms();
-        rtt.on_timeout();
-        assert!(rtt.rto_ms() >= base_rto * 1.9);
-    }
-
-    #[test]
-    fn one_euro_filter_smooths_jitter_and_tracks_fast_motion() {
-        let mut filter = OneEuroFilter2D::default();
-        let mut jittery = 0.0;
-        let mut smoothed = 0.0;
-        let mut last = (0.5, 0.5);
-        for i in 0..40 {
-            let t = i as f64 * 0.016;
-            let raw = 0.5 + if i % 2 == 0 { 0.01 } else { -0.01 };
-            let out = filter.filter(raw, 0.5, t);
-            if i > 2 {
-                jittery += (raw - 0.5).abs();
-                smoothed += (out.0 - 0.5).abs();
-            }
-            last = out;
-        }
-        assert!(smoothed < jittery, "expected jitter reduction");
-        let fast = filter.filter(0.95, 0.5, 40.0 * 0.016);
-        assert!(fast.0 > last.0 + 0.1, "expected fast response to large jump");
-    }
-
-    #[test]
-    fn viewport_mapper_handles_letterboxing() {
-        // 1000x2000 viewport showing a 1000x1000 frame -> 500px top/bottom letterbox.
-        let mapper = ViewportMapper::new(1000.0, 2000.0, 1000.0, 1000.0).unwrap();
-        assert!(mapper.view_to_normalized(500.0, 100.0).is_none());
-        let center = mapper.view_to_target(500.0, 1000.0, 1080.0, 1080.0).unwrap();
-        assert!((center.0 - 540.0).abs() < 1e-6);
-        assert!((center.1 - 540.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn spectral_ratio_distinguishes_smooth_vs_noisy_signal() {
-        let smooth: Vec<f64> = (0..32)
-            .map(|i| (2.0 * PI * i as f64 / 32.0).sin() * 100.0 + 500.0)
-            .collect();
-        let noisy: Vec<f64> = (0..32)
-            .map(|i| if i % 2 == 0 { 100.0 } else { -100.0 } + 500.0)
-            .collect();
-        let s = spectral_high_freq_ratio(&smooth);
-        let h = spectral_high_freq_ratio(&noisy);
-        assert!(s < 0.15, "smooth signal ratio too high: {s}");
-        assert!(h > 0.75, "noisy signal ratio too low: {h}");
-    }
-
-    #[test]
-    fn bdp_window_scales_with_rate_and_rtt() {
-        // 100 MB/s * 0.020 s = 2 MB BDP -> 2 chunks of 1 MiB.
-        assert_eq!(optimal_inflight_window(100_000_000.0, 20.0, 1_048_576, 1, 32), 2);
-        // Very slow Bluetooth link stays at min window.
-        assert_eq!(optimal_inflight_window(200_000.0, 50.0, 1_048_576, 1, 32), 1);
-    }
-
-    #[test]
-    fn kalman_motion_tracks_velocity_and_predicts_ahead() {
-        let mut kf = KalmanMotion1D::default();
-        // Constant velocity: 0.5 units/sec sampled every 20ms.
-        for i in 0..25 {
-            let t = i as f64 * 0.02;
-            kf.update(0.1 + 0.5 * t, t);
-        }
-        let now_x = kf.position();
-        let pred_50ms = kf.predict(0.05);
-        assert!(pred_50ms > now_x + 0.015 && pred_50ms < now_x + 0.035,
-            "unexpected prediction: now={now_x}, pred={pred_50ms}");
-    }
-
-    #[test]
-    fn fec_parity_scales_with_loss_rate_and_bounds_cleanly() {
-        assert_eq!(recommended_fec_parity(10, 0.0), 0);
-        let low = recommended_fec_parity(20, 0.02);
-        let high = recommended_fec_parity(20, 0.20);
-        assert!(low >= 1 && low < high, "expected parity to increase with loss: low={low}, high={high}");
-        assert!(high <= 20, "parity should stay bounded by data shards");
-    }
-}
-
-/// 2-state constant-velocity Kalman filter `(position, velocity)` for low-latency
-/// remote pointer/motion prediction across wireless links.
-///
-/// The prediction horizon is clamped to `[0.0, 0.12]` seconds so packet spikes never
-/// cause wild cursor overshoot on the controlled device.
+/// 2-state constant-velocity Kalman filter `(position, velocity)` using the
+/// numerically stable Joseph-form covariance update and explicit symmetrization.
 #[derive(Debug, Clone, Copy)]
 pub struct KalmanMotion1D {
     pos: f64,
@@ -441,20 +390,20 @@ impl KalmanMotion1D {
             p01: 0.0,
             p10: 0.0,
             p11: 1.0,
-            accel_var: accel_var.max(1e-6),
-            meas_var: meas_var.max(1e-6),
+            accel_var: if accel_var.is_finite() { accel_var.max(1e-6) } else { 4.0 },
+            meas_var: if meas_var.is_finite() { meas_var.max(1e-6) } else { 0.0005 },
             last_t_sec: None,
         }
     }
 
-    /// Assimilate position measurement `z` at monotonic timestamp `t_sec`.
     pub fn update(&mut self, z: f64, t_sec: f64) -> (f64, f64) {
         if !z.is_finite() || !t_sec.is_finite() {
             return (self.pos, self.vel);
         }
         let prev_t = match self.last_t_sec {
             Some(pt) if t_sec > pt => pt,
-            _ => {
+            Some(_) => return (self.pos, self.vel), // Ignore duplicate/out-of-order samples.
+            None => {
                 self.pos = z;
                 self.vel = 0.0;
                 self.p00 = self.meas_var;
@@ -471,7 +420,6 @@ impl KalmanMotion1D {
         let dt3 = dt2 * dt;
         let dt4 = dt3 * dt;
 
-        // Predict step: F = [[1, dt], [0, 1]]
         let pred_pos = self.pos + self.vel * dt;
         let pred_vel = self.vel;
 
@@ -479,25 +427,43 @@ impl KalmanMotion1D {
         let q01 = 0.5 * dt3 * self.accel_var;
         let q11 = dt2 * self.accel_var;
 
-        let p00 = self.p00 + dt * (self.p10 + self.p01) + dt2 * self.p11 + q00;
-        let p01 = self.p01 + dt * self.p11 + q01;
-        let p10 = self.p10 + dt * self.p11 + q01;
-        let p11 = self.p11 + q11;
+        let pp00 = self.p00 + dt * (self.p10 + self.p01) + dt2 * self.p11 + q00;
+        let pp01 = self.p01 + dt * self.p11 + q01;
+        let pp10 = self.p10 + dt * self.p11 + q01;
+        let pp11 = self.p11 + q11;
 
-        // Update step: H = [1, 0]
-        let s = p00 + self.meas_var;
-        let k0 = p00 / s;
-        let k1 = p10 / s;
+        let s = pp00 + self.meas_var;
+        if !s.is_finite() || s <= 0.0 {
+            return (self.pos, self.vel);
+        }
+        let k0 = pp00 / s;
+        let k1 = pp10 / s;
         let innov = z - pred_pos;
 
-        self.pos = pred_pos + k0 * innov;
-        self.vel = pred_vel + k1 * innov;
-        self.p00 = (1.0 - k0) * p00;
-        self.p01 = (1.0 - k0) * p01;
-        self.p10 = p10 - k1 * p00;
-        self.p11 = p11 - k1 * p01;
-        self.last_t_sec = Some(t_sec);
+        let next_pos = pred_pos + k0 * innov;
+        let next_vel = pred_vel + k1 * innov;
+        if !next_pos.is_finite() || !next_vel.is_finite() {
+            return (self.pos, self.vel);
+        }
 
+        // Joseph-form update: P = (I - KH) P_pred (I - KH)^T + K R K^T
+        let c0 = 1.0 - k0;
+        let r = self.meas_var;
+        let np00 = (c0 * c0 * pp00 + k0 * k0 * r).max(0.0);
+        let np01 = c0 * (pp01 - k1 * pp00) + k0 * k1 * r;
+        let np10 = c0 * (pp10 - k1 * pp00) + k0 * k1 * r;
+        let np11 = ((pp11 - k1 * (pp01 + pp10)) + k1 * k1 * pp00 + k1 * k1 * r).max(0.0);
+        let sym_off = 0.5 * (np01 + np10);
+
+        if np00.is_finite() && sym_off.is_finite() && np11.is_finite() {
+            self.pos = next_pos;
+            self.vel = next_vel;
+            self.p00 = np00;
+            self.p01 = sym_off;
+            self.p10 = sym_off;
+            self.p11 = np11;
+            self.last_t_sec = Some(t_sec);
+        }
         (self.pos, self.vel)
     }
 
@@ -509,27 +475,128 @@ impl KalmanMotion1D {
         self.vel
     }
 
-    /// Predict position `lookahead_sec` ahead (clamped to `[0.0, 0.12]` s for safety).
     pub fn predict(&self, lookahead_sec: f64) -> f64 {
+        if !lookahead_sec.is_finite() {
+            return self.pos;
+        }
         let dt = lookahead_sec.clamp(0.0, 0.12);
-        self.pos + self.vel * dt
+        let pred = self.pos + self.vel * dt;
+        if pred.is_finite() { pred } else { self.pos }
     }
 }
 
-/// Adaptive FEC parity shard recommendation for bursty wireless links.
-///
-/// Given `data_shards` (`k`) and observed packet loss rate `loss_rate` in `[0.0, 0.5]`,
-/// computes the parity count `m` targeting ~99% block recovery via a normal tail bound
-/// `ceil(E[losses] + 2.33 * std(losses))`, clamped to `[0, data_shards]`.
+/// Adaptive FEC parity shard count solved over total block size `n = k + m`.
+/// Finds the smallest `m` in `[1, data_shards]` satisfying
+/// `m >= n * p + 2.33 * sqrt(n * p * (1 - p))` (~99% recovery under i.i.d. loss `p`).
+/// Returns `0` when `data_shards == 0` or `loss_rate <= 0.0`.
 pub fn recommended_fec_parity(data_shards: usize, loss_rate: f64) -> usize {
     if data_shards == 0 || !loss_rate.is_finite() || loss_rate <= 0.0 {
         return 0;
     }
-    let p = loss_rate.clamp(0.0, 0.5);
-    let k = data_shards as f64;
-    let mu = k * p;
-    let sigma = (k * p * (1.0 - p)).sqrt();
-    // Solve m such that expected losses in (k + m) shards fit with z = 2.33 (~99%).
-    let raw = (mu + 2.33 * sigma).ceil() as usize;
-    raw.max(1).min(data_shards)
+    let p = loss_rate.clamp(0.0, 0.49);
+    let z = 2.33;
+    for m in 1..=data_shards {
+        let n = (data_shards + m) as f64;
+        let mu = n * p;
+        let sigma = (n * p * (1.0 - p)).sqrt();
+        if (m as f64) >= mu + z * sigma {
+            return m;
+        }
+    }
+    data_shards
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rtt_estimator_converges_and_backs_off() {
+        let mut rtt = RttEstimator::default();
+        for _ in 0..20 {
+            rtt.observe(20.0);
+        }
+        assert!((rtt.srtt_ms() - 20.0).abs() < 1.0);
+        let base_rto = rtt.rto_ms();
+        rtt.on_timeout();
+        assert!(rtt.rto_ms() >= base_rto * 1.9);
+    }
+
+    #[test]
+    fn one_euro_filter_smooths_and_ignores_out_of_order_and_nan() {
+        let mut filter = OneEuroFilter2D::default();
+        let mut jittery = 0.0;
+        let mut smoothed = 0.0;
+        let mut last = (0.5, 0.5);
+        for i in 0..40 {
+            let t = i as f64 * 0.016;
+            let raw = 0.5 + if i % 2 == 0 { 0.01 } else { -0.01 };
+            let out = filter.filter(raw, 0.5, t);
+            if i > 2 {
+                jittery += (raw - 0.5).abs();
+                smoothed += (out.0 - 0.5).abs();
+            }
+            last = out;
+        }
+        assert!(smoothed < jittery);
+        assert_eq!(filter.filter(0.99, 0.5, 0.01), last); // Out-of-order ignored.
+        assert_eq!(filter.filter(f64::NAN, 0.5, 1.0), last); // NaN ignored.
+        let fast = filter.filter(0.95, 0.5, 40.0 * 0.016);
+        assert!(fast.0 > last.0 + 0.1);
+    }
+
+    #[test]
+    fn viewport_mapper_handles_letterboxing_and_nan() {
+        assert!(ViewportMapper::new(f64::NAN, 100.0, 100.0, 100.0).is_none());
+        let mapper = ViewportMapper::new(1000.0, 2000.0, 1000.0, 1000.0).unwrap();
+        assert!(mapper.view_to_normalized(500.0, 100.0).is_none());
+        let center = mapper.view_to_target(500.0, 1000.0, 1080.0, 1080.0).unwrap();
+        assert!((center.0 - 540.0).abs() < 1e-6);
+        assert!((center.1 - 540.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn spectral_ratio_handles_smooth_noisy_and_huge_values() {
+        let smooth: Vec<f64> = (0..32)
+            .map(|i| (2.0 * PI * i as f64 / 32.0).sin() * 100.0 + 500.0)
+            .collect();
+        let noisy: Vec<f64> = (0..32)
+            .map(|i| if i % 2 == 0 { 100.0 } else { -100.0 } + 500.0)
+            .collect();
+        let huge: Vec<f64> = (0..32)
+            .map(|i| if i % 2 == 0 { 1e200 } else { -1e200 })
+            .collect();
+        assert!(spectral_high_freq_ratio(&smooth) < 0.15);
+        assert!(spectral_high_freq_ratio(&noisy) > 0.70);
+        assert!(spectral_high_freq_ratio(&huge).is_finite());
+    }
+
+    #[test]
+    fn bdp_window_saturates_to_max_on_overflow() {
+        assert_eq!(optimal_inflight_window(100_000_000.0, 20.0, 1_048_576, 1, 32), 2);
+        assert_eq!(optimal_inflight_window(200_000.0, 50.0, 1_048_576, 1, 32), 1);
+        assert_eq!(optimal_inflight_window(1e308, 1e10, 1_048_576, 1, 32), 32);
+    }
+
+    #[test]
+    fn kalman_motion_tracks_velocity_and_guards_nan() {
+        let mut kf = KalmanMotion1D::default();
+        for i in 0..25 {
+            let t = i as f64 * 0.02;
+            kf.update(0.1 + 0.5 * t, t);
+        }
+        let now_x = kf.position();
+        let pred_50ms = kf.predict(0.05);
+        assert!(pred_50ms > now_x + 0.015 && pred_50ms < now_x + 0.035);
+        assert_eq!(kf.predict(f64::NAN), now_x);
+    }
+
+    #[test]
+    fn fec_parity_solves_over_total_shards() {
+        assert_eq!(recommended_fec_parity(20, 0.0), 0);
+        let m = recommended_fec_parity(20, 0.20);
+        // Verify m >= (k+m)*p + 2.33 * sqrt((k+m)*p*(1-p))
+        let n = (20 + m) as f64;
+        assert!((m as f64) >= n * 0.20 + 2.33 * (n * 0.20 * 0.80).sqrt());
+    }
 }

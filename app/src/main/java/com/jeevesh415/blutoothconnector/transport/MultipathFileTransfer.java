@@ -120,12 +120,14 @@ public final class MultipathFileTransfer {
             throw new IllegalArgumentException("maxAttempts");
         }
 
-        byte[] hash =
-                BulkTransferProtocol.sha256(file);
-        String transferId =
-                UUID.randomUUID().toString();
-        long countLong =
-                (file.length() + CHUNK - 1L) / CHUNK;
+        final long initialFileSize = file.length();
+        final long initialLastModified = file.lastModified();
+        byte[] hash = BulkTransferProtocol.sha256(file);
+        if (file.length() != initialFileSize || file.lastModified() != initialLastModified) {
+            throw new java.io.IOException("Source file changed during hashing");
+        }
+        String transferId = UUID.randomUUID().toString();
+        long countLong = (initialFileSize + CHUNK - 1L) / CHUNK;
 
         if (countLong > MAX_CHUNKS) {
             throw new IllegalArgumentException(
@@ -153,9 +155,6 @@ public final class MultipathFileTransfer {
                 continue;
             }
 
-            // These addresses arrive from the remote peer. Never use an
-            // advertised DNS name or public Internet address as a socket target.
-            // Context-free loopback is retained only for local loopback tests.
             String safeHost = normalizeLocalEndpointHost(
                     advertisedEndpoint.host, context == null);
             if (safeHost == null) continue;
@@ -171,41 +170,30 @@ public final class MultipathFileTransfer {
 
             boolean matchedNetwork = false;
 
-            for (NetworkPathCatalog.Path path
-                    : localPaths) {
-                if (!endpoint.transport.equals(path.kind)) {
-                    continue;
-                }
-                if (!path.canRouteTo(endpoint.host)) {
-                    continue;
-                }
+            for (NetworkPathCatalog.Path path : localPaths) {
+                if (!endpoint.transport.equals(path.kind)) continue;
+                if (!path.canRouteTo(endpoint.host)) continue;
 
                 String pathId = endpoint.transport
                         + ":" + endpoint.host
                         + ":" + endpoint.port
                         + "@" + path.id;
 
-                candidates.add(new Candidate(
-                        endpoint,
-                        path.network,
-                        pathId));
+                candidates.add(new Candidate(endpoint, path.network, pathId));
                 matchedNetwork = true;
             }
 
-            if (!matchedNetwork) {
+            boolean requiresBoundNetwork = "wifi-direct".equals(endpoint.transport)
+                    || "wifi-aware".equals(endpoint.transport);
+            if (!matchedNetwork && !requiresBoundNetwork) {
                 String pathId = endpoint.transport
                         + ":" + endpoint.host
                         + ":" + endpoint.port
                         + "@unbound";
-
-                candidates.add(new Candidate(
-                        endpoint,
-                        null,
-                        pathId));
+                candidates.add(new Candidate(endpoint, null, pathId));
             }
         }
 
-        // Remove duplicate endpoint/network tuples before scheduling.
         List<Candidate> unique = new ArrayList<>();
         Set<String> seenPathIds = new HashSet<>();
         for (Candidate candidate : candidates) {
@@ -216,32 +204,22 @@ public final class MultipathFileTransfer {
         candidates = unique;
 
         if (candidates.isEmpty()) {
-            throw new IllegalArgumentException(
-                    "No usable TCP paths");
+            throw new IllegalArgumentException("No usable TCP paths");
         }
 
-        SpectralPathScheduler scheduler =
-                new SpectralPathScheduler();
-
+        SpectralPathScheduler scheduler = new SpectralPathScheduler();
         for (Candidate candidate : candidates) {
-            scheduler.path(
-                    candidate.pathId,
-                    candidate.endpoint.transport)
-                    .observe(1_000_000, 10);
+            scheduler.path(candidate.pathId, candidate.endpoint.transport);
         }
 
-        // Endpoint/network combinations are untrusted input. Keep per-transfer
-        // concurrency bounded even when many routes are available.
         int workers = Math.min(
                 MAX_WORKERS,
                 Math.min(
                         Math.max(1, candidates.size() * 2),
                         Math.max(1, chunkCount)));
 
-        ExecutorService pool =
-                Executors.newFixedThreadPool(workers);
-        CompletionService<ChunkOutcome> completion =
-                new ExecutorCompletionService<>(pool);
+        ExecutorService pool = Executors.newFixedThreadPool(workers);
+        CompletionService<ChunkOutcome> completion = new ExecutorCompletionService<>(pool);
 
         int nextChunk = 0;
         int inFlight = 0;
@@ -735,33 +713,32 @@ public final class MultipathFileTransfer {
                             plaintext,
                             aad,
                             iv);
+            try {
+                out.writeInt(ciphertext.length);
+                out.write(ciphertext);
+                out.flush();
+            } finally {
+                java.util.Arrays.fill(plaintext, (byte) 0);
+                java.util.Arrays.fill(ciphertext, (byte) 0);
+                java.util.Arrays.fill(token, (byte) 0);
+            }
 
-            out.writeInt(ciphertext.length);
-            out.write(ciphertext);
-            out.flush();
+            int responseMagic = in.readInt();
+            int version = in.readInt();
+            int status = in.readInt();
+            long acknowledged = in.readLong();
 
-            int responseMagic =
-                    in.readInt();
-            int version =
-                    in.readInt();
-            int status =
-                    in.readInt();
-            long acknowledged =
-                    in.readLong();
-
-            if (responseMagic
-                        != 0x4241434B
+            if (responseMagic != 0x4241434B
                     || version != VERSION
                     || status != 0
                     || acknowledged != length) {
                 throw new java.io.IOException(
-                        "Chunk rejected: status="
-                                + status
-                                + " ack="
-                                + acknowledged);
+                        "Chunk rejected: status=" + status + " ack=" + acknowledged);
             }
 
             return length;
+        } finally {
+            java.util.Arrays.fill(token, (byte) 0);
         }
     }
 

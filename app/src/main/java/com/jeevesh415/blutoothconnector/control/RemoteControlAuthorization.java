@@ -38,7 +38,7 @@ public final class RemoteControlAuthorization {
         }
         prefs(context).edit()
                 .putBoolean(KEY_PREFIX + fingerprint(peerAddress), value)
-                .apply();
+                .commit();
     }
 
     private static SharedPreferences prefs(Context context) {

@@ -35,17 +35,31 @@ android {
     val releaseKeystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
     val releaseKeyAlias = System.getenv("ANDROID_KEY_ALIAS")
     val releaseKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+    val signingVars = listOf(
+        releaseKeystorePath,
+        releaseKeystorePassword,
+        releaseKeyAlias,
+        releaseKeyPassword
+    )
+    val hasAllSigningVars = signingVars.all { !it.isNullOrBlank() }
+    val hasAnySigningVar = signingVars.any { !it.isNullOrBlank() }
+
+    if (hasAnySigningVar && !hasAllSigningVars) {
+        throw GradleException(
+            "Partial Android release signing configuration detected; set all 4 ANDROID_KEY* env vars or none."
+        )
+    }
+    if (hasAllSigningVars && !file(releaseKeystorePath!!).isFile) {
+        throw GradleException("ANDROID_KEYSTORE_PATH does not exist: $releaseKeystorePath")
+    }
 
     signingConfigs {
-        if (releaseKeystorePath != null &&
-            releaseKeystorePassword != null &&
-            releaseKeyAlias != null &&
-            releaseKeyPassword != null) {
+        if (hasAllSigningVars) {
             create("release") {
-                storeFile = file(releaseKeystorePath)
-                storePassword = releaseKeystorePassword
-                keyAlias = releaseKeyAlias
-                keyPassword = releaseKeyPassword
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseKeystorePassword!!
+                keyAlias = releaseKeyAlias!!
+                keyPassword = releaseKeyPassword!!
             }
         }
     }
@@ -53,18 +67,11 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            if (releaseKeystorePath != null &&
-                releaseKeystorePassword != null &&
-                releaseKeyAlias != null &&
-                releaseKeyPassword != null) {
+            if (hasAllSigningVars) {
                 signingConfig = signingConfigs.getByName("release")
             }
         }
     }
-
-    // Android 10 (API 29) is the minimum supported OS.
-    // API 36 is used as the stable compilation/target baseline; Android 17 remains
-    // runtime-compatible without requiring the Android 17 preview SDK package.
 }
 
 dependencies {

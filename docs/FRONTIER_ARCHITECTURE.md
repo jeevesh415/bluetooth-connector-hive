@@ -89,7 +89,7 @@ Measurements should distinguish **logical path diversity** from **physical path 
 
 ### 5. Android 17 is a first-class constraint
 
-The project targets SDK 37. Android 17 introduces mandatory local-network permission enforcement for apps targeting API 37+, including an `ACCESS_LOCAL_NETWORK` runtime permission path.
+The project compiles and targets SDK 36 (`minSdk = 29`) and remains runtime-compatible with newer Android versions without requiring an Android 17 preview SDK. Note: `ACCESS_LOCAL_NETWORK` runtime permission enforcement will apply only if/when `targetSdk` is raised to 37+.
 
 Any new LAN transport, discovery mechanism, TCP endpoint, or WebRTC local-network path must be audited against that boundary.
 

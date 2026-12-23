@@ -1,8 +1,8 @@
 //! `hive-core`: memory-safe, zero-dependency core engine for the Blutooth Connector Hive.
 //!
 //! Designed to compile once and run identically inside:
-//! - Android (via JNI / UniFFI bridge)
 //! - Desktop agents (Windows / macOS / Linux native binaries)
+//! - Future Android NDK / JNI wrappers (currently Android uses the mirrored pure-Java bridge)
 
 pub mod access;
 pub mod crypto;
@@ -13,7 +13,7 @@ pub mod protocol;
 pub mod scheduler;
 pub mod transfer;
 
-/// C-ABI helper for quick native integration smoke checks from Android JNI or desktop FFI.
+/// C-ABI helper for native desktop FFI integration.
 #[no_mangle]
 pub extern "C" fn hive_core_optimal_window(
     throughput_bytes_per_sec: f64,

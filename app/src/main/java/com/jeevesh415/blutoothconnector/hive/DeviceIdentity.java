@@ -2,44 +2,61 @@ package com.jeevesh415.blutoothconnector.hive;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
-import android.os.Build;
+import android.content.SharedPreferences;
 import android.provider.Settings;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Locale;
+import java.util.UUID;
 
 /**
  * Stable, deterministic Hive Device Identity Number ({@code XXXX-XXXX-XXXX}).
  *
  * Uses {@link Settings.Secure#ANDROID_ID}, which Android preserves across uninstall and
  * reinstall as long as the APK is signed with the same persistent signing key.
+ * Rejects blank values and the known legacy emulator sentinel, falling back to a locally
+ * persisted UUID rather than a colliding device-model fingerprint or zero ID.
  * Matches {@code hive_core::identity::format_device_id} byte-for-byte.
  */
 public final class DeviceIdentity {
     private static final String DOMAIN_PREFIX = "hive-id-v1:";
     private static final long MOD_12_DIGITS = 1_000_000_000_000L;
+    private static final String EMULATOR_SENTINEL = "9774d56d682e549c";
+    private static final String PREFS = "hive_device_identity";
+    private static final String KEY_FALLBACK_ID = "fallback_uuid";
 
     private DeviceIdentity() {}
 
     @SuppressLint("HardwareIds")
     public static String getHiveId(Context context) {
+        Context app = context.getApplicationContext();
         String androidId = null;
         try {
             androidId = Settings.Secure.getString(
-                    context.getContentResolver(),
+                    app.getContentResolver(),
                     Settings.Secure.ANDROID_ID);
         } catch (Exception ignored) {
-            // Fall back to stable build fingerprint below.
+            // Fall back to a persisted per-install UUID below.
         }
-        if (androidId == null || androidId.trim().isEmpty()) {
-            androidId = Build.MANUFACTURER + ":" + Build.MODEL + ":" + Build.FINGERPRINT;
+        String trimmed = androidId == null ? "" : androidId.trim();
+        if (trimmed.isEmpty() || EMULATOR_SENTINEL.equalsIgnoreCase(trimmed)) {
+            SharedPreferences prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            String saved = prefs.getString(KEY_FALLBACK_ID, null);
+            if (saved == null || saved.trim().isEmpty()) {
+                saved = UUID.randomUUID().toString();
+                prefs.edit().putString(KEY_FALLBACK_ID, saved).commit();
+            }
+            trimmed = saved;
         }
-        return formatDeviceId("android-" + androidId.trim());
+        return formatDeviceId("android-" + trimmed);
     }
 
     public static String formatDeviceId(String platformId) {
         String normalized = platformId == null ? "" : platformId.trim();
+        if (normalized.isEmpty()) {
+            throw new IllegalArgumentException("platformId must not be blank");
+        }
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
             md.update(DOMAIN_PREFIX.getBytes(StandardCharsets.UTF_8));
@@ -54,14 +71,13 @@ public final class DeviceIdentity {
                     | ((long) (d[5] & 0xFF) << 16)
                     | ((long) (d[6] & 0xFF) << 8)
                     | ((long) (d[7] & 0xFF));
-            // Match Rust unsigned remainder (u64 % 1_000_000_000_000).
             long value = Long.remainderUnsigned(raw, MOD_12_DIGITS);
             long part1 = value / 100_000_000L;
             long part2 = (value / 10_000L) % 10_000L;
             long part3 = value % 10_000L;
             return String.format(Locale.US, "%04d-%04d-%04d", part1, part2, part3);
         } catch (Exception e) {
-            return "0000-0000-0000";
+            throw new IllegalStateException("SHA-256 unavailable for Hive Device ID", e);
         }
     }
 }

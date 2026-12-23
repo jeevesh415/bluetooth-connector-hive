@@ -3,8 +3,14 @@ package com.jeevesh415.blutoothconnector.hive;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -17,25 +23,29 @@ public final class HiveBeaconListener implements AutoCloseable {
     public static final int DISCOVERY_PORT = 47822;
     private static final byte[] MAGIC = "HIVE1".getBytes(StandardCharsets.US_ASCII);
     private static final int MAX_NAME_LEN = 64;
-    private static final long STALE_MS = 10_000L;
+    private static final int MAX_NODES = 64;
+    private static final long STALE_NS = 10_000_000_000L;
 
     public static final class DiscoveredNode {
         public final String host;
         public final int tcpPort;
         public final int nodeKind; // 1 = Android, 2 = Desktop
         public final String name;
-        public final long lastSeenMs;
+        public final long lastSeenNs;
 
-        DiscoveredNode(String host, int tcpPort, int nodeKind, String name, long lastSeenMs) {
+        DiscoveredNode(String host, int tcpPort, int nodeKind, String name, long lastSeenNs) {
             this.host = host;
             this.tcpPort = tcpPort;
             this.nodeKind = nodeKind;
             this.name = name;
-            this.lastSeenMs = lastSeenMs;
+            this.lastSeenNs = lastSeenNs;
         }
 
         public String key() {
-            return host + ":" + tcpPort;
+            String formattedHost = host.indexOf(':') >= 0 && !host.startsWith("[")
+                    ? "[" + host + "]"
+                    : host;
+            return formattedHost + ":" + tcpPort;
         }
 
         public String kindLabel() {
@@ -44,12 +54,12 @@ public final class HiveBeaconListener implements AutoCloseable {
     }
 
     public interface Listener {
-        void onNodesChanged(java.util.Collection<DiscoveredNode> nodes);
+        void onNodesChanged(Collection<DiscoveredNode> nodes);
     }
 
     private final Listener listener;
-    private final AtomicBoolean running = new AtomicBoolean();
     private final Map<String, DiscoveredNode> nodes = new ConcurrentHashMap<>();
+    private AtomicBoolean activeFlag;
     private DatagramSocket socket;
     private Thread thread;
 
@@ -58,13 +68,15 @@ public final class HiveBeaconListener implements AutoCloseable {
     }
 
     public synchronized void start() {
-        if (!running.compareAndSet(false, true)) return;
-        thread = new Thread(this::runLoop, "hive-beacon-listener");
+        if (activeFlag != null && activeFlag.get()) return;
+        final AtomicBoolean runFlag = new AtomicBoolean(true);
+        activeFlag = runFlag;
+        thread = new Thread(() -> runLoop(runFlag), "hive-beacon-listener");
         thread.setDaemon(true);
         thread.start();
     }
 
-    private void runLoop() {
+    private void runLoop(AtomicBoolean runFlag) {
         DatagramSocket localSocket = null;
         try {
             localSocket = new DatagramSocket(null);
@@ -72,57 +84,105 @@ public final class HiveBeaconListener implements AutoCloseable {
             localSocket.bind(new InetSocketAddress(DISCOVERY_PORT));
             localSocket.setSoTimeout(2000);
             synchronized (this) {
+                if (!runFlag.get()) {
+                    return;
+                }
                 socket = localSocket;
             }
             byte[] buf = new byte[128];
-            while (running.get()) {
+            while (runFlag.get()) {
                 try {
                     DatagramPacket packet = new DatagramPacket(buf, buf.length);
                     localSocket.receive(packet);
+                    String host = packet.getAddress() == null ? null : packet.getAddress().getHostAddress();
+                    if (host == null || host.isEmpty()) continue;
                     DiscoveredNode node = decodeBeacon(
                             packet.getData(),
                             packet.getLength(),
-                            packet.getAddress().getHostAddress(),
-                            System.currentTimeMillis());
+                            host,
+                            System.nanoTime());
                     if (node != null) {
-                        nodes.put(node.key(), node);
-                        pruneAndNotify();
+                        String key = node.key();
+                        DiscoveredNode prev = nodes.get(key);
+                        if (prev == null && nodes.size() >= MAX_NODES) {
+                            pruneExpired(System.nanoTime());
+                            if (nodes.size() >= MAX_NODES) continue;
+                        }
+                        nodes.put(key, node);
+                        boolean metadataChanged = prev == null
+                                || prev.nodeKind != node.nodeKind
+                                || !prev.name.equals(node.name);
+                        boolean pruned = pruneExpired(System.nanoTime());
+                        if (metadataChanged || pruned) {
+                            notifySnapshot();
+                        }
                     }
                 } catch (java.net.SocketTimeoutException timeout) {
-                    pruneAndNotify();
+                    if (pruneExpired(System.nanoTime())) {
+                        notifySnapshot();
+                    }
                 }
             }
         } catch (Exception ignored) {
             // Port may be unavailable or closed during shutdown.
         } finally {
+            runFlag.set(false);
             if (localSocket != null) {
                 try { localSocket.close(); } catch (Exception ignored) {}
+            }
+            synchronized (this) {
+                if (socket == localSocket) {
+                    socket = null;
+                }
+                if (activeFlag == runFlag) {
+                    activeFlag = null;
+                    thread = null;
+                }
             }
         }
     }
 
-    private void pruneAndNotify() {
-        long now = System.currentTimeMillis();
-        nodes.entrySet().removeIf(e -> now - e.getValue().lastSeenMs > STALE_MS);
+    private boolean pruneExpired(long nowNs) {
+        return nodes.entrySet().removeIf(e -> nowNs - e.getValue().lastSeenNs > STALE_NS);
+    }
+
+    private void notifySnapshot() {
         if (listener != null) {
-            listener.onNodesChanged(nodes.values());
+            listener.onNodesChanged(new ArrayList<>(nodes.values()));
         }
     }
 
-    public static DiscoveredNode decodeBeacon(byte[] data, int length, String host, long nowMs) {
-        if (data == null || length < 9) return null;
+    public static DiscoveredNode decodeBeacon(byte[] data, int length, String host, long nowNs) {
+        if (data == null || host == null || host.isEmpty()) return null;
+        if (length < 9 || length > data.length) return null;
         if (!Arrays.equals(Arrays.copyOfRange(data, 0, 5), MAGIC)) return null;
         int kind = data[5] & 0xFF;
         if (kind != 1 && kind != 2) return null;
         int port = ((data[6] & 0xFF) << 8) | (data[7] & 0xFF);
+        if (port <= 0) return null;
         int nameLen = data[8] & 0xFF;
-        if (nameLen > MAX_NAME_LEN || length < 9 + nameLen) return null;
-        String name = new String(data, 9, nameLen, StandardCharsets.UTF_8);
-        return new DiscoveredNode(host, port, kind, name, nowMs);
+        if (nameLen == 0 || nameLen > MAX_NAME_LEN || length != 9 + nameLen) return null;
+        CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT);
+        String name;
+        try {
+            name = decoder.decode(ByteBuffer.wrap(data, 9, nameLen)).toString();
+        } catch (CharacterCodingException e) {
+            return null;
+        }
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (Character.isISOControl(c)) return null;
+        }
+        return new DiscoveredNode(host, port, kind, name, nowNs);
     }
 
     @Override public synchronized void close() {
-        running.set(false);
+        if (activeFlag != null) {
+            activeFlag.set(false);
+            activeFlag = null;
+        }
         if (socket != null) {
             try { socket.close(); } catch (Exception ignored) {}
             socket = null;

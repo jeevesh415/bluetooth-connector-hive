@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0b1020">
-<title>Blutooth Connector</title>
+<title>Bluetooth Connector Hive</title>
 <style>
 :root{font-family:system-ui,-apple-system,Segoe UI,sans-serif;color:#eef2ff;background:#080c18}
 *{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(circle at top,#17213e,#080c18 55%)}
-main{max-width:760px;margin:auto;padding:28px 18px 48px}
+main{max-width:760px;margin:auto;padding:calc(28px + env(safe-area-inset-top)) calc(18px + env(safe-area-inset-right)) calc(48px + env(safe-area-inset-bottom)) calc(18px + env(safe-area-inset-left))}
 h1{font-size:28px;margin:0 0 6px}.sub{color:#9ca8c7;margin-bottom:22px}
 .card{background:#11182b;border:1px solid #273252;border-radius:18px;padding:18px;margin:12px 0;box-shadow:0 10px 30px #0004}
 .status{white-space:pre-wrap;font-family:ui-monospace,monospace;color:#b8c7ff;min-height:80px}
@@ -20,7 +20,7 @@ small{color:#8491b0}
 </head>
 <body>
 <main>
-  <h1>Blutooth Connector</h1>
+  <h1>Bluetooth Connector Hive</h1>
   <div class="sub">Multi-path device information and control plane</div>
   <section class="card">
     <div id="status" class="status">Connecting to native transport…</div>

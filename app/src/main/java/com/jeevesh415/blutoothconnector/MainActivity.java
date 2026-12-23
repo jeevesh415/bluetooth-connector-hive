@@ -417,7 +417,10 @@ public final class MainActivity extends Activity {
 
         Button sensorBtn = roundIconButton("◈", panel2, border, accent);
         sensorBtn.setContentDescription("Sensors");
-        sensorBtn.setOnClickListener(v -> openSensorControlPanel());
+        sensorBtn.setOnClickListener(v -> {
+            if (!requireControllerAccess()) return;
+            openSensorControlPanel();
+        });
         topBar.addView(sensorBtn, new LinearLayout.LayoutParams(dp(48), dp(48)));
         root.addView(topBar);
 
@@ -509,7 +512,10 @@ public final class MainActivity extends Activity {
                     startActivity(new Intent(this, DeviceSessionActivity.class));
                 }), tileLp(true));
         row2.addView(iconTile("📡", "Wi-Fi Fast", panel2, border, textPrimary,
-                v -> startWifiDirect()), tileLp(false));
+                v -> {
+                    if (!requireControllerAccess()) return;
+                    startWifiDirect();
+                }), tileLp(false));
         root.addView(row2);
 
         addGap(root, 14);
@@ -517,8 +523,14 @@ public final class MainActivity extends Activity {
         // --- 4-ICON QUICK DOCK ---
         LinearLayout dock = new LinearLayout(this);
         dock.setOrientation(LinearLayout.HORIZONTAL);
-        dock.addView(miniIconTile("📶", "Ping", panel, border, textPrimary, v -> pingAll()), miniLp(true));
-        dock.addView(miniIconTile("🔋", "State", panel, border, textPrimary, v -> queryAllDeviceState()), miniLp(true));
+        dock.addView(miniIconTile("📶", "Ping", panel, border, textPrimary, v -> {
+            if (!requireControllerAccess()) return;
+            pingAll();
+        }), miniLp(true));
+        dock.addView(miniIconTile("🔋", "State", panel, border, textPrimary, v -> {
+            if (!requireControllerAccess()) return;
+            queryAllDeviceState();
+        }), miniLp(true));
         dock.addView(miniIconTile("♿", "Touch", panel, border, textPrimary, v -> {
             try {
                 startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
@@ -733,8 +745,13 @@ public final class MainActivity extends Activity {
                 "list",
                 null
         ).whenComplete((frame, error) -> runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
             if (error != null) {
                 updateStatus("Sensor inventory failed: " + safeError(error));
+                return;
+            }
+            if (Protocol.ERROR.equals(frame.type)) {
+                updateStatus("Sensor access denied: " + frame.payload.optString("message", "ERROR"));
                 return;
             }
             try {
@@ -745,16 +762,15 @@ public final class MainActivity extends Activity {
 
                 LinearLayout content = new LinearLayout(this);
                 content.setOrientation(LinearLayout.VERTICAL);
-                content.setPadding(22, 10, 22, 8);
+                content.setPadding(dp(16), dp(8), dp(16), dp(8));
 
                 TextView summary = new TextView(this);
                 summary.setText(
                         sensors.length() + " sensors  •  "
-                                + result.optInt("activeCount", 0) + " active\n"
-                                + "Remote acquisition runs at the fastest rate the sensor + Android stack accepts.");
+                                + result.optInt("activeCount", 0) + " active");
                 summary.setTextSize(14);
-                summary.setTextColor(android.graphics.Color.parseColor("#23324A"));
-                summary.setPadding(2, 2, 2, 12);
+                summary.setTextColor(android.graphics.Color.parseColor("#DCE9F8"));
+                summary.setPadding(dp(2), dp(2), dp(2), dp(10));
                 content.addView(summary);
 
                 LinearLayout primary = new LinearLayout(this);
@@ -764,41 +780,39 @@ public final class MainActivity extends Activity {
                 optimize.setTextSize(12);
                 optimize.setOnClickListener(v ->
                         configureAllSensorsForPerformance(session, active));
-                primary.addView(optimize, new LinearLayout.LayoutParams(0, 62, 1f));
+                primary.addView(optimize, new LinearLayout.LayoutParams(0, dp(56), 1f));
 
                 Button live = compactButton("LIVE\nSTATE");
                 live.setTextSize(12);
                 live.setOnClickListener(v ->
                         requestSensorSnapshot(session, active));
-                LinearLayout.LayoutParams liveLp = new LinearLayout.LayoutParams(0, 62, 1f);
-                liveLp.leftMargin = 8;
+                LinearLayout.LayoutParams liveLp = new LinearLayout.LayoutParams(0, dp(56), 1f);
+                liveLp.leftMargin = dp(6);
                 primary.addView(live, liveLp);
 
                 Button fusion = compactButton("IMU\nFUSION");
                 fusion.setTextSize(12);
                 fusion.setOnClickListener(v ->
                         requestSensorFusion(session, active));
-                LinearLayout.LayoutParams fusionLp = new LinearLayout.LayoutParams(0, 62, 1f);
-                fusionLp.leftMargin = 8;
+                LinearLayout.LayoutParams fusionLp = new LinearLayout.LayoutParams(0, dp(56), 1f);
+                fusionLp.leftMargin = dp(6);
                 primary.addView(fusion, fusionLp);
 
                 content.addView(primary);
 
                 Button stop = compactButton("STOP ALL SENSOR STREAMS");
-                stop.setOnClickListener(v ->
-                        stopAllRemoteSensors(session, active));
+                stop.setOnClickListener(v -> stopAllRemoteSensors(session, active));
                 content.addView(stop);
 
                 TextView matrixLabel = new TextView(this);
                 matrixLabel.setText("SENSOR MATRIX");
                 matrixLabel.setTextSize(11);
                 matrixLabel.setTypeface(null, android.graphics.Typeface.BOLD);
-                matrixLabel.setTextColor(android.graphics.Color.parseColor("#237D9F"));
-                matrixLabel.setPadding(2, 14, 2, 6);
+                matrixLabel.setTextColor(android.graphics.Color.parseColor("#55D6FF"));
+                matrixLabel.setPadding(dp(2), dp(12), dp(2), dp(6));
                 content.addView(matrixLabel);
 
-                android.widget.ScrollView listScroll =
-                        new android.widget.ScrollView(this);
+                android.widget.ScrollView listScroll = new android.widget.ScrollView(this);
                 LinearLayout list = new LinearLayout(this);
                 list.setOrientation(LinearLayout.VERTICAL);
 
@@ -814,7 +828,7 @@ public final class MainActivity extends Activity {
                     LinearLayout row = new LinearLayout(this);
                     row.setOrientation(LinearLayout.HORIZONTAL);
                     row.setGravity(Gravity.CENTER_VERTICAL);
-                    row.setPadding(4, 9, 4, 9);
+                    row.setPadding(dp(4), dp(8), dp(4), dp(8));
 
                     TextView label = new TextView(this);
                     String detail = "type " + type
@@ -824,7 +838,7 @@ public final class MainActivity extends Activity {
                             + "  •  " + (streamable ? "streamable" : "trigger/event");
                     label.setText(name + "\n" + detail);
                     label.setTextSize(12.5f);
-                    label.setTextColor(android.graphics.Color.parseColor("#23324A"));
+                    label.setTextColor(android.graphics.Color.parseColor("#DCE9F8"));
                     label.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
 
                     Button tune = compactButton(streamable ? "TUNE" : "TRIGGER");
@@ -843,7 +857,7 @@ public final class MainActivity extends Activity {
                 }
 
                 listScroll.addView(list);
-                content.addView(listScroll, new LinearLayout.LayoutParams(-1, 430));
+                content.addView(listScroll, new LinearLayout.LayoutParams(-1, dp(240)));
 
                 new android.app.AlertDialog.Builder(this)
                         .setTitle("Hardware & Sensor Control")
@@ -862,23 +876,22 @@ public final class MainActivity extends Activity {
     private void configureAllSensorsForPerformance(
             DeviceSession session,
             ReliableCommandClient client) {
-        client.execute(
-                session.nextSequence(),
-                "sensor.control",
-                "optimize",
-                null
-        ).whenComplete((frame, error) -> runOnUiThread(() -> {
-            if (error != null) {
-                updateStatus("Sensor optimization failed: " + safeError(error));
-                return;
-            }
-            JSONObject result = frame.payload.optJSONObject("result");
-            if (result == null) result = frame.payload;
-            updateStatus(
-                    "MAX PERFORMANCE requested • "
-                            + result.optInt("requested", 0) + " streams started • "
-                            + result.optInt("skipped", 0) + " trigger-only/unavailable");
-        }));
+        client.execute(session.nextSequence(), "sensor.control", "optimize", null)
+                .whenComplete((frame, error) -> runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (error != null) {
+                        updateStatus("Sensor optimization failed: " + safeError(error));
+                        return;
+                    }
+                    if (Protocol.ERROR.equals(frame.type)) {
+                        updateStatus("Sensor error: " + frame.payload.optString("message", "ERROR"));
+                        return;
+                    }
+                    JSONObject result = frame.payload.optJSONObject("result");
+                    if (result == null) result = frame.payload;
+                    updateStatus("MAX PERFORMANCE • " + result.optInt("requested", 0)
+                            + " active • " + result.optInt("skipped", 0) + " skipped");
+                }));
     }
 
     private void triggerRemoteSensor(
@@ -888,15 +901,17 @@ public final class MainActivity extends Activity {
             String name) {
         try {
             JSONObject payload = new JSONObject().put("handle", handle);
-            client.execute(
-                    session.nextSequence(),
-                    "sensor.control",
-                    "trigger",
-                    payload
-            ).whenComplete((frame, error) -> runOnUiThread(() ->
-                    updateStatus(error == null
-                            ? "Trigger armed for " + name + "."
-                            : "Trigger failed: " + safeError(error))));
+            client.execute(session.nextSequence(), "sensor.control", "trigger", payload)
+                    .whenComplete((frame, error) -> runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        if (error != null) {
+                            updateStatus("Trigger failed: " + safeError(error));
+                        } else if (Protocol.ERROR.equals(frame.type)) {
+                            updateStatus("Trigger denied: " + frame.payload.optString("message", "ERROR"));
+                        } else {
+                            updateStatus("Trigger armed for " + name + ".");
+                        }
+                    }));
         } catch (org.json.JSONException error) {
             updateStatus("Could not prepare trigger: " + safeError(error));
         }
@@ -908,10 +923,10 @@ public final class MainActivity extends Activity {
             int handle,
             String name,
             int minDelayUs) {
-        final android.widget.LinearLayout editor =
-                new android.widget.LinearLayout(this);
+        if (isFinishing() || isDestroyed()) return;
+        final android.widget.LinearLayout editor = new android.widget.LinearLayout(this);
         editor.setOrientation(LinearLayout.VERTICAL);
-        editor.setPadding(8, 4, 8, 0);
+        editor.setPadding(dp(12), dp(6), dp(12), 0);
 
         final android.widget.EditText rateInput = new android.widget.EditText(this);
         rateInput.setInputType(
@@ -919,16 +934,12 @@ public final class MainActivity extends Activity {
                         | android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL);
         rateInput.setHint("Sampling rate in Hz");
         if (minDelayUs > 0) {
-            rateInput.setText(String.format(
-                    java.util.Locale.US,
-                    "%.0f",
-                    1_000_000.0 / minDelayUs));
+            rateInput.setText(String.format(java.util.Locale.US, "%.0f", 1_000_000.0 / minDelayUs));
             rateInput.setSelection(rateInput.length());
         }
         editor.addView(rateInput);
 
-        final android.widget.EditText latencyInput =
-                new android.widget.EditText(this);
+        final android.widget.EditText latencyInput = new android.widget.EditText(this);
         latencyInput.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
         latencyInput.setHint("Batching latency (ms), 0 = immediate");
         latencyInput.setText("0");
@@ -936,57 +947,43 @@ public final class MainActivity extends Activity {
 
         new android.app.AlertDialog.Builder(this)
                 .setTitle("Tune • " + name)
-                .setMessage(
-                        "The request is clamped to the sensor's Android/HAL limits. "
-                                + "Use 0 ms latency for lowest acquisition delay.")
                 .setView(editor)
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Apply", (dialog, which) -> {
                     try {
-                        double hz = Double.parseDouble(
-                                rateInput.getText().toString().trim());
-                        long latencyMs = Long.parseLong(
-                                latencyInput.getText().toString().trim());
+                        double hz = Double.parseDouble(rateInput.getText().toString().trim());
+                        long latencyMs = Long.parseLong(latencyInput.getText().toString().trim());
                         if (!(hz > 0) || hz > 10000) {
-                            throw new IllegalArgumentException(
-                                    "Rate must be 0 < Hz <= 10000");
+                            throw new IllegalArgumentException("Rate must be 0 < Hz <= 10000");
                         }
                         if (latencyMs < 0 || latencyMs > 60000) {
-                            throw new IllegalArgumentException(
-                                    "Latency must be 0..60000 ms");
+                            throw new IllegalArgumentException("Latency must be 0..60000 ms");
                         }
 
-                        int requestedPeriodUs = (int) Math.max(
-                                1L,
-                                Math.round(1_000_000.0 / hz));
-                        int maxLatencyUs = (int) Math.min(
-                                Integer.MAX_VALUE,
-                                latencyMs * 1000L);
+                        int requestedPeriodUs = (int) Math.max(1L, Math.round(1_000_000.0 / hz));
+                        int maxLatencyUs = (int) Math.min(Integer.MAX_VALUE, latencyMs * 1000L);
 
                         JSONObject payload = new JSONObject()
                                 .put("handle", handle)
                                 .put("periodUs", requestedPeriodUs)
                                 .put("maxReportLatencyUs", maxLatencyUs);
 
-                        client.execute(
-                                session.nextSequence(),
-                                "sensor.control",
-                                "configure",
-                                payload
-                        ).whenComplete((frame, error) -> runOnUiThread(() -> {
-                            if (error != null) {
-                                updateStatus(
-                                        "Sensor tuning failed: " + safeError(error));
-                                return;
-                            }
-                            JSONObject result = frame.payload.optJSONObject("result");
-                            if (result == null) result = frame.payload;
-                            updateStatus(
-                                    "Configured " + name + " • requested "
-                                            + hz + " Hz • effective "
-                                            + result.optDouble("effectiveRateHz", hz)
-                                            + " Hz");
-                        }));
+                        client.execute(session.nextSequence(), "sensor.control", "configure", payload)
+                                .whenComplete((frame, error) -> runOnUiThread(() -> {
+                                    if (isFinishing() || isDestroyed()) return;
+                                    if (error != null) {
+                                        updateStatus("Sensor tuning failed: " + safeError(error));
+                                        return;
+                                    }
+                                    if (Protocol.ERROR.equals(frame.type)) {
+                                        updateStatus("Tune rejected: " + frame.payload.optString("message", "ERROR"));
+                                        return;
+                                    }
+                                    JSONObject result = frame.payload.optJSONObject("result");
+                                    if (result == null) result = frame.payload;
+                                    updateStatus("Configured " + name + " • "
+                                            + result.optDouble("effectiveRateHz", hz) + " Hz");
+                                }));
                     } catch (Exception error) {
                         updateStatus("Invalid sensor settings: " + safeError(error));
                     }
@@ -997,67 +994,67 @@ public final class MainActivity extends Activity {
     private void requestSensorSnapshot(
             DeviceSession session,
             ReliableCommandClient client) {
-        client.execute(
-                session.nextSequence(),
-                "sensor.control",
-                "snapshot",
-                null
-        ).whenComplete((frame, error) -> runOnUiThread(() -> {
-            if (error != null) {
-                updateStatus("Sensor snapshot failed: " + safeError(error));
-                return;
-            }
-            JSONObject result = frame.payload.optJSONObject("result");
-            if (result == null) result = frame.payload;
-            updateStatus(
-                    "LIVE STATE • " + result.optInt("count", 0)
-                            + " samples • "
-                            + result.optInt("activeCount", 0) + " active");
-        }));
+        client.execute(session.nextSequence(), "sensor.control", "snapshot", null)
+                .whenComplete((frame, error) -> runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (error != null) {
+                        updateStatus("Sensor snapshot failed: " + safeError(error));
+                        return;
+                    }
+                    if (Protocol.ERROR.equals(frame.type)) {
+                        updateStatus("Snapshot error: " + frame.payload.optString("message", "ERROR"));
+                        return;
+                    }
+                    JSONObject result = frame.payload.optJSONObject("result");
+                    if (result == null) result = frame.payload;
+                    updateStatus("LIVE STATE • " + result.optInt("count", 0)
+                            + " samples • " + result.optInt("activeCount", 0) + " active");
+                }));
     }
 
     private void requestSensorFusion(
             DeviceSession session,
             ReliableCommandClient client) {
-        client.execute(
-                session.nextSequence(),
-                "sensor.control",
-                "fusion",
-                null
-        ).whenComplete((frame, error) -> runOnUiThread(() -> {
-            if (error != null) {
-                updateStatus("IMU fusion unavailable: " + safeError(error));
-                return;
-            }
-            JSONObject result = frame.payload.optJSONObject("result");
-            if (result == null) result = frame.payload;
-            if (!result.optBoolean("available", false)) {
-                updateStatus("IMU fusion waiting for accelerometer/gyro samples.");
-                return;
-            }
-
-            double roll = result.optDouble("rollDeg", 0.0);
-            double pitch = result.optDouble("pitchDeg", 0.0);
-            double yaw = result.optDouble("yawDeg", 0.0);
-            updateStatus(String.format(
-                    java.util.Locale.US,
-                    "IMU FUSION • roll %.1f° • pitch %.1f° • yaw %.1f°",
-                    roll, pitch, yaw));
-        }));
+        client.execute(session.nextSequence(), "sensor.control", "fusion", null)
+                .whenComplete((frame, error) -> runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (error != null) {
+                        updateStatus("IMU fusion unavailable: " + safeError(error));
+                        return;
+                    }
+                    if (Protocol.ERROR.equals(frame.type)) {
+                        updateStatus("Fusion error: " + frame.payload.optString("message", "ERROR"));
+                        return;
+                    }
+                    JSONObject result = frame.payload.optJSONObject("result");
+                    if (result == null) result = frame.payload;
+                    if (!result.optBoolean("available", false)) {
+                        updateStatus("IMU fusion waiting for accelerometer/gyro samples.");
+                        return;
+                    }
+                    updateStatus(String.format(
+                            java.util.Locale.US,
+                            "IMU FUSION • roll %.1f° • pitch %.1f° • yaw %.1f°",
+                            result.optDouble("rollDeg", 0.0),
+                            result.optDouble("pitchDeg", 0.0),
+                            result.optDouble("yawDeg", 0.0)));
+                }));
     }
 
     private void stopAllRemoteSensors(
             DeviceSession session,
             ReliableCommandClient client) {
-        client.execute(
-                session.nextSequence(),
-                "sensor.control",
-                "stop",
-                null
-        ).whenComplete((frame, error) -> runOnUiThread(() ->
-                updateStatus(error == null
-                        ? "All remote sensor streams stopped."
-                        : "Could not stop sensor streams: " + safeError(error))));
+        client.execute(session.nextSequence(), "sensor.control", "stop", null)
+                .whenComplete((frame, error) -> runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (error != null) {
+                        updateStatus("Could not stop sensor streams: " + safeError(error));
+                    } else if (Protocol.ERROR.equals(frame.type)) {
+                        updateStatus("Stop rejected: " + frame.payload.optString("message", "ERROR"));
+                    } else {
+                        updateStatus("All remote sensor streams stopped.");
+                    }
+                }));
     }
 
     private void makeDiscoverable() {
@@ -1092,7 +1089,6 @@ public final class MainActivity extends Activity {
             updateStatus("Bluetooth unavailable");
             return;
         }
-
         if (!adapter.isEnabled()) {
             updateStatus("Enable Bluetooth");
             startActivity(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE));
@@ -1101,7 +1097,8 @@ public final class MainActivity extends Activity {
 
         devices.clear();
         try {
-            devices.addAll(adapter.getBondedDevices());
+            java.util.Set<BluetoothDevice> bonded = adapter.getBondedDevices();
+            if (bonded != null) devices.addAll(bonded);
         } catch (Exception error) {
             updateStatus("Paired read failed: " + safeError(error));
             return;
@@ -1111,7 +1108,7 @@ public final class MainActivity extends Activity {
 
         if (!devices.isEmpty() && peers != null && ControllerAccessGate.isControllerUnlocked(this)) {
             peers.connectAll(devices);
-            updateStatus("Scanning & auto-connecting " + devices.size() + " paired device(s)…");
+            updateStatus("Connecting " + devices.size() + " paired device(s)…");
             refreshHiveDevices();
             return;
         }
@@ -1132,6 +1129,12 @@ public final class MainActivity extends Activity {
             requestAllSetupPermissions();
             return;
         }
+        if (Build.VERSION.SDK_INT < 31
+                && checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                    != PackageManager.PERMISSION_GRANTED) {
+            requestAllSetupPermissions();
+            return;
+        }
         ensureDiscoveryReceiver();
         nearbyDevices.clear();
         try {
@@ -1144,14 +1147,43 @@ public final class MainActivity extends Activity {
         refreshHiveDevices();
     }
 
+    private BluetoothDevice extractBluetoothDevice(Intent intent) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            return intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice.class);
+        }
+        return intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+    }
+
     @android.annotation.SuppressLint("MissingPermission")
     private void ensureDiscoveryReceiver() {
         if (discoveryRegistered) return;
         discoveryReceiver = new android.content.BroadcastReceiver() {
             @Override public void onReceive(android.content.Context ctx, Intent intent) {
-                if (!BluetoothDevice.ACTION_FOUND.equals(intent.getAction())) return;
-                BluetoothDevice found = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+                String action = intent.getAction();
+                BluetoothDevice found = extractBluetoothDevice(intent);
                 if (found == null || found.getAddress() == null) return;
+                if (BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(action)) {
+                    int bondState = intent.getIntExtra(
+                            BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE);
+                    if (bondState == BluetoothDevice.BOND_BONDED) {
+                        nearbyDevices.removeIf(d -> found.getAddress().equals(d.getAddress()));
+                        if (peers != null && ControllerAccessGate.isControllerUnlocked(MainActivity.this)) {
+                            try {
+                                peers.connect(found);
+                            } catch (Exception ignored) {}
+                        }
+                        runOnUiThread(() -> {
+                            updateStatus("Paired with " + safeName(found) + " • Connecting…");
+                            refreshHiveDevices();
+                        });
+                    }
+                    return;
+                }
+                if (!BluetoothDevice.ACTION_FOUND.equals(action)) return;
+                if (peers != null && peers.session(found.getAddress()) != null) return;
+                for (BluetoothDevice bonded : devices) {
+                    if (found.getAddress().equals(bonded.getAddress())) return;
+                }
                 for (BluetoothDevice existing : nearbyDevices) {
                     if (found.getAddress().equals(existing.getAddress())) return;
                 }
@@ -1162,8 +1194,9 @@ public final class MainActivity extends Activity {
                 });
             }
         };
-        android.content.IntentFilter filter =
-                new android.content.IntentFilter(BluetoothDevice.ACTION_FOUND);
+        android.content.IntentFilter filter = new android.content.IntentFilter();
+        filter.addAction(BluetoothDevice.ACTION_FOUND);
+        filter.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(discoveryReceiver, filter, RECEIVER_EXPORTED);
         } else {
@@ -1176,7 +1209,10 @@ public final class MainActivity extends Activity {
     private void stopDiscoveryReceiver() {
         try {
             BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
-            if (adapter != null && hasBluetoothPermission() && adapter.isDiscovering()) {
+            boolean canScan = Build.VERSION.SDK_INT < 31
+                    || checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN)
+                        == PackageManager.PERMISSION_GRANTED;
+            if (adapter != null && canScan && adapter.isDiscovering()) {
                 adapter.cancelDiscovery();
             }
         } catch (Exception ignored) {}
@@ -1191,9 +1227,8 @@ public final class MainActivity extends Activity {
             status.setText("Bluetooth permission is required.");
             return;
         }
-        if (devices.isEmpty()) inspectBluetooth();
         if (devices.isEmpty()) {
-            status.setText("No paired devices.");
+            inspectBluetooth();
             return;
         }
         if (peers == null) {
@@ -1217,48 +1252,22 @@ public final class MainActivity extends Activity {
         }
 
         long now = System.nanoTime();
-        try {
-            peers.broadcast(new Frame(
-                    Protocol.VERSION,
-                    Protocol.PING,
-                    0,
-                    System.currentTimeMillis(),
-                    new JSONObject().put("t0", now)));
-            updateStatus("PING broadcast to " + peers.sessions().size() + " peers.");
-        } catch (Exception e) {
-            status.setText("Broadcast failed: " + safeError(e));
-        }
-    }
-
-    private void queryAllDeviceInfo() {
-        if (peers == null || peers.sessions().isEmpty()) {
-            status.setText("No connected peers.");
-            return;
-        }
-
+        int sent = 0;
         for (DeviceSession session : peers.sessions()) {
-            ReliableCommandClient client = commandClients.get(session.address());
-            if (client == null) {
-                attachCommandClient(session);
-                client = commandClients.get(session.address());
+            if (!session.authenticated) continue;
+            try {
+                session.lastPingSentNs = now;
+                session.sendSequenced(
+                        Protocol.VERSION,
+                        Protocol.PING,
+                        System.currentTimeMillis(),
+                        new JSONObject().put("t0", now));
+                sent++;
+            } catch (Exception e) {
+                updateStatus("Ping failed: " + safeError(e));
             }
-            if (client == null) continue;
-
-            client.execute(
-                    session.nextSequence(),
-                    "device.info",
-                    "get",
-                    null
-            ).whenComplete((frame, error) -> runOnUiThread(() -> {
-                if (error != null) {
-                    updateStatus("Device info failed for " + safeName(session.device)
-                            + ": " + safeError(error));
-                } else {
-                    updateStatus("Device info from " + safeName(session.device)
-                            + ": " + frame.payload.toString());
-                }
-            }));
         }
+        updateStatus("PING sent to " + sent + " authenticated peer(s).");
     }
 
     private void queryAllDeviceState() {
@@ -1281,14 +1290,22 @@ public final class MainActivity extends Activity {
                     "get",
                     null
             ).whenComplete((frame, error) -> runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
                 if (error != null) {
                     updateStatus("Device state failed for "
                             + safeName(session.device) + ": "
                             + safeError(error));
-                } else {
-                    updateStatus("Deep state from "
+                } else if (Protocol.ERROR.equals(frame.type)) {
+                    updateStatus("State error from "
                             + safeName(session.device) + ": "
-                            + frame.payload.toString());
+                            + frame.payload.optString("message", "ERROR"));
+                } else {
+                    JSONObject res = frame.payload.optJSONObject("result");
+                    if (res == null) res = frame.payload;
+                    updateStatus(safeName(session.device)
+                            + " • " + res.optInt("batteryPercent", -1) + "%"
+                            + (res.optBoolean("charging", false) ? " ⚡" : "")
+                            + " • API " + res.optInt("androidApi", 0));
                 }
             }));
         }
@@ -1534,15 +1551,14 @@ public final class MainActivity extends Activity {
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQUEST_SCREEN_CAPTURE) {
-            if (resultCode != RESULT_OK || data == null || pendingStreamPeer == null) {
+            final String targetPeer = pendingStreamPeer;
+            pendingStreamPeer = null;
+            if (resultCode != RESULT_OK || data == null || targetPeer == null || service == null) {
                 status.setText("Screen capture was not granted.");
                 return;
             }
             try {
-                service.startScreenShare(
-                        pendingStreamPeer,
-                        resultCode,
-                        data);
+                service.startScreenShare(targetPeer, resultCode, data);
                 status.setText("Screen + microphone streaming started.");
             } catch (Exception error) {
                 status.setText("Could not start stream: " + safeError(error));
@@ -1565,7 +1581,7 @@ public final class MainActivity extends Activity {
     }
 
     private File stageUri(Uri uri) throws Exception {
-        String name = "upload-" + System.currentTimeMillis() + ".bin";
+        String safeSuffix = ".bin";
         Cursor cursor = getContentResolver().query(
                 uri, new String[] {"_display_name"}, null, null, null);
         if (cursor != null) {
@@ -1573,8 +1589,11 @@ public final class MainActivity extends Activity {
                 if (cursor.moveToFirst()) {
                     String display = cursor.getString(0);
                     if (display != null && !display.isEmpty()) {
-                        display = display.replaceAll("[^a-zA-Z0-9._-]", "_");
-                        name = display;
+                        String cleaned = display.replaceAll("[^a-zA-Z0-9._-]", "_");
+                        int dot = cleaned.lastIndexOf('.');
+                        if (dot > 0 && dot < cleaned.length() - 1 && cleaned.length() - dot <= 16) {
+                            safeSuffix = cleaned.substring(dot);
+                        }
                     }
                 }
             } finally {
@@ -1582,7 +1601,7 @@ public final class MainActivity extends Activity {
             }
         }
 
-        File target = new File(getCacheDir(), name);
+        File target = File.createTempFile("hive-send-", safeSuffix, getCacheDir());
         try (java.io.InputStream in = getContentResolver().openInputStream(uri);
              java.io.OutputStream out = new java.io.BufferedOutputStream(
                      new java.io.FileOutputStream(target), 1024 * 1024)) {
@@ -1590,11 +1609,19 @@ public final class MainActivity extends Activity {
             byte[] buffer = new byte[1024 * 1024];
             int n;
             while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+        } catch (Exception error) {
+            target.delete();
+            throw error;
         }
         return target;
     }
 
     private void sendStagedFile(File file) {
+        if (peers == null || peers.sessions().isEmpty()) {
+            file.delete();
+            updateStatus("No connected peers.");
+            return;
+        }
         int total = peers.sessions().size();
         AtomicInteger complete = new AtomicInteger(0);
 
@@ -1603,21 +1630,25 @@ public final class MainActivity extends Activity {
         for (DeviceSession session : peers.sessions()) {
             peers.transferFile(session.address(), file, new MultiDeviceManager.TransferListener() {
                 @Override public void onComplete(DeviceSession peer, long bytes) {
-                    complete.incrementAndGet();
-                    runOnUiThread(() -> updateStatus(
-                            "Transfer complete: " + safeName(peer.device)
-                                    + " (" + bytes + " bytes), "
-                                    + complete.get() + "/" + total));
-                    if (complete.get() == total) file.delete();
+                    int done = complete.incrementAndGet();
+                    if (done == total) file.delete();
+                    runOnUiThread(() -> {
+                        if (!isFinishing() && !isDestroyed()) {
+                            updateStatus("Transfer complete: " + safeName(peer.device)
+                                    + " (" + bytes + " bytes), " + done + "/" + total);
+                        }
+                    });
                 }
 
                 @Override public void onError(DeviceSession peer, Exception error) {
-                    complete.incrementAndGet();
-                    runOnUiThread(() -> updateStatus(
-                            "Transfer failed: " + safeName(peer == null ? null : peer.device)
-                                    + " - " + safeError(error)
-                                    + " (" + complete.get() + "/" + total + ")"));
-                    if (complete.get() == total) file.delete();
+                    int done = complete.incrementAndGet();
+                    if (done == total) file.delete();
+                    runOnUiThread(() -> {
+                        if (!isFinishing() && !isDestroyed()) {
+                            updateStatus("Transfer failed: " + safeName(peer == null ? null : peer.device)
+                                    + " - " + safeError(error) + " (" + done + "/" + total + ")");
+                        }
+                    });
                 }
             });
         }
@@ -1632,9 +1663,7 @@ public final class MainActivity extends Activity {
         try {
             RemoteControlAuthorization.authorize(this, first.address());
             if (service != null) service.refreshCapabilities();
-            updateStatus(
-                    "Remote control authorized for " + safeName(first.device)
-                            + ". Enable this app's Accessibility service if it is not already enabled.");
+            updateStatus("Remote control authorized for " + safeName(first.device) + ".");
         } catch (Exception error) {
             status.setText("Could not authorize peer: " + safeError(error));
         }
@@ -1649,8 +1678,7 @@ public final class MainActivity extends Activity {
         try {
             RemoteControlAuthorization.revoke(this, first.address());
             if (service != null) service.refreshCapabilities();
-            updateStatus(
-                    "Remote control revoked for " + safeName(first.device) + ".");
+            updateStatus("Remote control revoked for " + safeName(first.device) + ".");
         } catch (Exception error) {
             status.setText("Could not revoke peer: " + safeError(error));
         }
@@ -1660,8 +1688,9 @@ public final class MainActivity extends Activity {
         commandClients.computeIfAbsent(
                 session.address(),
                 ignored -> new ReliableCommandClient(
-                        frame -> session.connection.send(frame),
-                        session.metrics::adaptiveTimeoutMs));
+                        session::sendFrame,
+                        session.metrics::adaptiveTimeoutMs,
+                        session::nextSequence));
     }
 
     private int peerCount() {
@@ -1711,6 +1740,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showAccessCodeDialog() {
+        if (isFinishing() || isDestroyed()) return;
         boolean configured = ControllerAccessGate.isConfigured(this);
         boolean unlocked = ControllerAccessGate.isControllerUnlocked(this);
 
@@ -1720,6 +1750,7 @@ public final class MainActivity extends Activity {
                     .setMessage("Phone A controller mode is currently unlocked on this device.")
                     .setPositiveButton("Lock Now", (d, w) -> {
                         ControllerAccessGate.lock(this);
+                        autoConnectAttempted = false;
                         refreshRoleUi();
                         updateStatus("Returned to Node mode. Controller access locked.");
                     })
@@ -1732,6 +1763,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showCodeInputDialog(boolean settingNewCode) {
+        if (isFinishing() || isDestroyed()) return;
         final android.widget.EditText input = new android.widget.EditText(this);
         input.setInputType(android.text.InputType.TYPE_CLASS_NUMBER
                 | android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD);
@@ -1757,6 +1789,10 @@ public final class MainActivity extends Activity {
                             : ControllerAccessGate.unlock(this, entered);
                     refreshRoleUi();
                     updateStatus(result.message);
+                    if (result.success) {
+                        autoConnectAttempted = false;
+                        autoConnectPairedIfController();
+                    }
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
@@ -1797,7 +1833,21 @@ public final class MainActivity extends Activity {
             String enabled = Settings.Secure.getString(
                     getContentResolver(),
                     Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-            return enabled != null && enabled.contains(getPackageName());
+            if (enabled == null || enabled.isEmpty()) return false;
+            String expected = new ComponentName(
+                    this,
+                    com.jeevesh415.blutoothconnector.control.RemoteInputAccessibilityService.class)
+                    .flattenToString();
+            String expectedShort = new ComponentName(
+                    this,
+                    com.jeevesh415.blutoothconnector.control.RemoteInputAccessibilityService.class)
+                    .flattenToShortString();
+            for (String entry : enabled.split(":")) {
+                if (expected.equalsIgnoreCase(entry) || expectedShort.equalsIgnoreCase(entry)) {
+                    return true;
+                }
+            }
+            return false;
         } catch (Exception e) {
             return false;
         }
@@ -1924,13 +1974,17 @@ public final class MainActivity extends Activity {
                 arrow.setTextColor(textSecondary);
                 row.addView(arrow);
 
-                row.setOnClickListener(v -> startActivity(new Intent(this, DeviceSessionActivity.class)));
+                row.setOnClickListener(v -> {
+                    if (!requireControllerAccess()) return;
+                    startActivity(new Intent(this, DeviceSessionActivity.class));
+                });
                 hiveDevicesContainer.addView(row);
             }
         }
 
         final int accent = android.graphics.Color.parseColor("#55D6FF");
         for (BluetoothDevice found : nearbyDevices) {
+            if (peers != null && peers.session(found.getAddress()) != null) continue;
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
@@ -1977,6 +2031,7 @@ public final class MainActivity extends Activity {
                 }
                 try {
                     stopDiscoveryReceiver();
+                    ensureDiscoveryReceiver();
                     if (Build.VERSION.SDK_INT >= 31
                             && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
                                 != PackageManager.PERMISSION_GRANTED) {
@@ -2001,7 +2056,7 @@ public final class MainActivity extends Activity {
             android.graphics.drawable.GradientDrawable bg =
                     new android.graphics.drawable.GradientDrawable();
             bg.setColor(rowBg);
-            bg.setCornerRadius(16f);
+            bg.setCornerRadius(dp(16));
             row.setBackground(bg);
 
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
@@ -2031,6 +2086,7 @@ public final class MainActivity extends Activity {
         super.onStart();
         if (beaconListener == null) {
             beaconListener = new HiveBeaconListener(nodes -> runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
                 synchronized (discoveredDesktops) {
                     discoveredDesktops.clear();
                     discoveredDesktops.addAll(nodes);
@@ -2057,10 +2113,6 @@ public final class MainActivity extends Activity {
         autoConnectAttempted = true;
         try {
             inspectBluetooth();
-            if (!devices.isEmpty()) {
-                peers.connectAll(devices);
-                updateStatus("Auto-connecting " + devices.size() + " paired Hive device(s)…");
-            }
         } catch (Exception error) {
             updateStatus("Auto-connect skipped: " + safeError(error));
         }

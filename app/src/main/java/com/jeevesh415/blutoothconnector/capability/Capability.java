@@ -15,4 +15,7 @@ public interface Capability {
     default boolean requiresExplicitAuthorization() {
         return false;
     }
+
+    /** Release any registered OS listeners, callbacks, or worker threads. */
+    default void close() {}
 }

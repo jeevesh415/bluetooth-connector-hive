@@ -74,10 +74,12 @@ public final class BluetoothThroughputOptimizer {
                 ? ewmaRttSeconds
                 : 0.020;
 
-        long bdp = Math.round(rate * rtt);
-        long target = Math.max(4L * packet, 4L * bdp);
-        target = Math.max(MIN_BUFFER, Math.min(MAX_BUFFER, target));
-        return (int) target;
+        double bdp = rate * rtt;
+        double target = Math.max(4.0 * packet, 4.0 * bdp);
+        if (!Double.isFinite(target) || target >= MAX_BUFFER) {
+            return MAX_BUFFER;
+        }
+        return (int) Math.max(MIN_BUFFER, Math.round(target));
     }
 
     public synchronized double estimatedBytesPerSecond() {

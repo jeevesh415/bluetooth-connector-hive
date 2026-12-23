@@ -43,7 +43,7 @@ Record for each run:
 ## Local-network and Wi-Fi Direct test
 
 1. Grant Nearby Wi-Fi devices permission on Android 13+.
-2. On Android 17/API 37+, grant local-network access when prompted.
+2. The current APK targets API 36 (`minSdk = 29`); if `targetSdk` is later raised to 37+, validate local-network permission prompts on Android 17+.
 3. Start Wi-Fi Direct discovery on both phones.
 4. Connect the peer and verify a wifi-direct endpoint is advertised.
 5. Transfer a large file and compare single-path vs available multipath throughput.

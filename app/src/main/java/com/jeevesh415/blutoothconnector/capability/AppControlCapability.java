@@ -21,14 +21,18 @@ public final class AppControlCapability implements Capability {
     @Override public boolean requiresExplicitAuthorization() { return true; }
 
     @Override public boolean canHandle(Frame command) {
-        return Protocol.COMMAND.equals(command.type)
+        return command != null
+                && Protocol.COMMAND.equals(command.type)
+                && id().equals(command.payload.optString("capability", ""))
                 && "launch".equals(command.payload.optString("operation", ""));
     }
 
     @Override public Frame handle(Frame command) throws Exception {
-        String packageName = command.payload.optString("packageName", "");
-        if (!packageName.matches("[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)+")
-                || packageName.length() > 255) {
+        JSONObject args = command.payload.optJSONObject("arguments");
+        if (args == null) args = command.payload;
+        String packageName = args.optString("packageName", "");
+        if (packageName.length() > 255
+                || !packageName.matches("[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)+")) {
             throw new IllegalArgumentException("Invalid packageName");
         }
 
@@ -39,7 +43,11 @@ public final class AppControlCapability implements Capability {
         }
 
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        context.startActivity(launch);
+        try {
+            context.startActivity(launch);
+        } catch (RuntimeException error) {
+            throw new IllegalStateException("Android blocked activity launch: " + error.getClass().getSimpleName(), error);
+        }
 
         return new Frame(
                 Protocol.VERSION,

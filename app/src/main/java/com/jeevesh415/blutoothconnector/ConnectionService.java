@@ -6,45 +6,48 @@ import android.app.NotificationManager;
 import android.app.Service;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkRequest;
 import android.os.Binder;
+import android.os.Build;
 import android.os.IBinder;
-import android.content.Intent;
-import android.content.pm.ServiceInfo;
 
-import com.jeevesh415.blutoothconnector.capability.CapabilityRegistry;
-import com.jeevesh415.blutoothconnector.capability.CapabilityManifest;
-import com.jeevesh415.blutoothconnector.capability.DeviceInfoCapability;
-import com.jeevesh415.blutoothconnector.capability.DeviceStateCapability;
-import com.jeevesh415.blutoothconnector.capability.RemoteControlCapability;
 import com.jeevesh415.blutoothconnector.capability.AppControlCapability;
+import com.jeevesh415.blutoothconnector.capability.CapabilityManifest;
+import com.jeevesh415.blutoothconnector.capability.CapabilityRegistry;
+import com.jeevesh415.blutoothconnector.capability.DeviceInfoCapability;
 import com.jeevesh415.blutoothconnector.capability.DevicePolicyCapability;
-import com.jeevesh415.blutoothconnector.capability.UiInspectCapability;
+import com.jeevesh415.blutoothconnector.capability.DeviceStateCapability;
+import com.jeevesh415.blutoothconnector.capability.FlashlightCapability;
+import com.jeevesh415.blutoothconnector.capability.RemoteControlCapability;
 import com.jeevesh415.blutoothconnector.capability.SensorControlCapability;
-import com.jeevesh415.blutoothconnector.protocol.CommandRouter;
-import com.jeevesh415.blutoothconnector.protocol.Frame;
-import com.jeevesh415.blutoothconnector.protocol.Protocol;
-import com.jeevesh415.blutoothconnector.security.SessionAuthenticator;
-import com.jeevesh415.blutoothconnector.transport.DeviceSession;
-import com.jeevesh415.blutoothconnector.transport.BulkTransferProtocol;
-import com.jeevesh415.blutoothconnector.transport.MultiDeviceManager;
-import com.jeevesh415.blutoothconnector.transport.TcpBulkEndpoint;
-import com.jeevesh415.blutoothconnector.transport.BluetoothL2capBulkTransport;
-import com.jeevesh415.blutoothconnector.transport.WifiDirectPathManager;
-import com.jeevesh415.blutoothconnector.transport.WifiAwarePathManager;
+import com.jeevesh415.blutoothconnector.capability.UiInspectCapability;
 import com.jeevesh415.blutoothconnector.control.BulkTransferAuthorization;
 import com.jeevesh415.blutoothconnector.control.RemoteControlAuthorization;
 import com.jeevesh415.blutoothconnector.control.RemoteInputAccessibilityService;
 import com.jeevesh415.blutoothconnector.media.RtcPeerManager;
+import com.jeevesh415.blutoothconnector.protocol.CommandRouter;
+import com.jeevesh415.blutoothconnector.protocol.Frame;
+import com.jeevesh415.blutoothconnector.protocol.Protocol;
+import com.jeevesh415.blutoothconnector.security.SessionAuthenticator;
+import com.jeevesh415.blutoothconnector.transport.BluetoothL2capBulkTransport;
+import com.jeevesh415.blutoothconnector.transport.BulkTransferProtocol;
+import com.jeevesh415.blutoothconnector.transport.DeviceSession;
+import com.jeevesh415.blutoothconnector.transport.MultiDeviceManager;
+import com.jeevesh415.blutoothconnector.transport.TcpBulkEndpoint;
+import com.jeevesh415.blutoothconnector.transport.WifiAwarePathManager;
+import com.jeevesh415.blutoothconnector.transport.WifiDirectPathManager;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
-import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -55,21 +58,22 @@ public final class ConnectionService extends Service {
     private static final int COMMAND_WORKERS = 4;
     private static final int MAX_PENDING_COMMANDS = 64;
 
-    private final IBinder binder =
-            new LocalBinder();
-    private final CapabilityRegistry registry =
-            new CapabilityRegistry();
-    private final CommandRouter router =
-            new CommandRouter(registry);
+    private final IBinder binder = new LocalBinder();
+    private final CapabilityRegistry registry = new CapabilityRegistry();
+    private final CommandRouter router = new CommandRouter(registry);
 
-    private MultiDeviceManager peers;
-    private TcpBulkEndpoint bulk;
-    private BluetoothL2capBulkTransport bluetoothBulk;
-    private WifiDirectPathManager wifiDirect;
-    private WifiAwarePathManager wifiAware;
-    private RtcPeerManager rtc;
+    private volatile MultiDeviceManager peers;
+    private volatile TcpBulkEndpoint bulk;
+    private volatile BluetoothL2capBulkTransport bluetoothBulk;
+    private volatile WifiDirectPathManager wifiDirect;
+    private volatile WifiAwarePathManager wifiAware;
+    private volatile RtcPeerManager rtc;
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
+    private android.content.BroadcastReceiver bluetoothStateReceiver;
+    private volatile String lastReceiverError;
+    private volatile String lastServiceError;
+    private volatile boolean screenShareActive;
 
     private final ThreadPoolExecutor commandExecutor =
             new ThreadPoolExecutor(
@@ -79,8 +83,7 @@ public final class ConnectionService extends Service {
                     TimeUnit.MILLISECONDS,
                     new ArrayBlockingQueue<>(MAX_PENDING_COMMANDS),
                     task -> {
-                        Thread thread = new Thread(
-                                task, "connection-command");
+                        Thread thread = new Thread(task, "connection-command");
                         thread.setDaemon(true);
                         return thread;
                     },
@@ -96,6 +99,10 @@ public final class ConnectionService extends Service {
         return peers;
     }
 
+    public String lastServiceError() {
+        return lastServiceError;
+    }
+
     public synchronized RtcPeerManager rtc() {
         if (rtc == null) {
             rtc = new RtcPeerManager(
@@ -107,26 +114,36 @@ public final class ConnectionService extends Service {
 
                         @Override public void onState(
                                 String peerAddress,
-                                String state) {}
+                                String state) {
+                            if ("closed".equalsIgnoreCase(state)
+                                    || "failed".equalsIgnoreCase(state)
+                                    || "stopped".equalsIgnoreCase(state)) {
+                                if (screenShareActive) {
+                                    downgradeForegroundServiceType();
+                                }
+                            }
+                        }
 
                         @Override public void onError(
                                 String peerAddress,
-                                Exception error) {}
+                                Exception error) {
+                            lastServiceError = formatError(error);
+                        }
                     });
         }
         return rtc;
     }
 
-    public synchronized void startScreenShare(
+    public void startScreenShare(
             String peerAddress,
             int resultCode,
             Intent projectionData) {
-        if (peers == null) {
+        MultiDeviceManager manager = peers;
+        if (manager == null) {
             throw new IllegalStateException("Connection service not ready");
         }
         if (resultCode != android.app.Activity.RESULT_OK) {
-            throw new SecurityException(
-                    "Screen capture consent was not granted");
+            throw new SecurityException("Screen capture consent was not granted");
         }
         if (projectionData == null) {
             throw new IllegalArgumentException("projectionData");
@@ -137,7 +154,7 @@ public final class ConnectionService extends Service {
                     "Microphone permission is required for screen-share publishing");
         }
 
-        DeviceSession target = peers.session(peerAddress);
+        DeviceSession target = manager.session(peerAddress);
         if (target == null) {
             throw new IllegalArgumentException("Peer is not connected");
         }
@@ -145,7 +162,7 @@ public final class ConnectionService extends Service {
             throw new SecurityException("Peer session is not authenticated");
         }
 
-        if (android.os.Build.VERSION.SDK_INT >= 29) {
+        if (Build.VERSION.SDK_INT >= 29) {
             startForeground(
                     NOTIFICATION_ID,
                     notification(),
@@ -153,50 +170,75 @@ public final class ConnectionService extends Service {
                             | ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
                             | ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
         }
+        screenShareActive = true;
+        try {
+            rtc().startPublisher(target, projectionData, 1280, 720, 30);
+        } catch (RuntimeException error) {
+            downgradeForegroundServiceType();
+            throw error;
+        }
+    }
 
-        rtc().startPublisher(target, projectionData, 1280, 720, 30);
+    public void stopScreenShare(String peerAddress) {
+        RtcPeerManager manager = rtc;
+        if (manager != null && peerAddress != null) {
+            manager.stop(peerAddress);
+        }
+        downgradeForegroundServiceType();
+    }
+
+    private void downgradeForegroundServiceType() {
+        screenShareActive = false;
+        if (Build.VERSION.SDK_INT >= 29) {
+            try {
+                startForeground(
+                        NOTIFICATION_ID,
+                        notification(),
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+            } catch (Exception ignored) {}
+        }
     }
 
     public synchronized void startWifiDirect() {
         if (wifiDirect != null) return;
 
         try {
-            wifiDirect =
-                    new WifiDirectPathManager(
-                            this,
-                            new WifiDirectPathManager.Listener() {
-                                @Override public void onPeerDiscovered(
-                                        android.net.wifi.p2p.WifiP2pDevice device) {}
+            wifiDirect = new WifiDirectPathManager(
+                    this,
+                    new WifiDirectPathManager.Listener() {
+                        @Override public void onPeerDiscovered(
+                                android.net.wifi.p2p.WifiP2pDevice device) {}
 
-                                @Override public void onConnected(
-                                        android.net.wifi.p2p.WifiP2pInfo info,
-                                        android.net.Network network,
-                                        String ipv4) {
-                                    refreshCapabilities();
-                                }
+                        @Override public void onConnected(
+                                android.net.wifi.p2p.WifiP2pInfo info,
+                                Network network,
+                                String ipv4) {
+                            refreshCapabilities();
+                        }
 
-                                @Override public void onDisconnected() {
-                                    refreshCapabilities();
-                                }
+                        @Override public void onDisconnected() {
+                            refreshCapabilities();
+                        }
 
-                                @Override public void onError(
-                                        Exception error) {}
-                            });
+                        @Override public void onError(Exception error) {
+                            lastServiceError = formatError(error);
+                        }
+                    });
             wifiDirect.start();
         } catch (Exception error) {
+            lastServiceError = formatError(error);
             if (wifiDirect != null) {
-                try { wifiDirect.close(); }
-                catch (Exception ignored) {}
+                try { wifiDirect.close(); } catch (Exception ignored) {}
             }
             wifiDirect = null;
         }
     }
 
-    public synchronized WifiDirectPathManager wifiDirect() {
+    public WifiDirectPathManager wifiDirect() {
         return wifiDirect;
     }
 
-    public synchronized WifiAwarePathManager wifiAware() {
+    public WifiAwarePathManager wifiAware() {
         return wifiAware;
     }
 
@@ -204,10 +246,11 @@ public final class ConnectionService extends Service {
         if (wifiAware != null) return;
         ensureBulkEndpoint();
 
-        if (bulk == null || bulk.port() <= 0) {
+        TcpBulkEndpoint localBulk = bulk;
+        if (localBulk == null || localBulk.port() <= 0) {
             throw new IllegalStateException("Bulk server is not available");
         }
-        byte[] token = bulk.authorizationToken();
+        byte[] token = localBulk.authorizationToken();
         if (token == null) {
             throw new IllegalStateException("Bulk authorization key is not available");
         }
@@ -215,11 +258,11 @@ public final class ConnectionService extends Service {
         try {
             wifiAware = new WifiAwarePathManager(
                     this,
-                    bulk.port(),
+                    localBulk.port(),
                     token,
                     new WifiAwarePathManager.Listener() {
                         @Override public void onPathAvailable(
-                                android.net.Network network,
+                                Network network,
                                 String localIpv6,
                                 int peerPort) {
                             refreshCapabilities();
@@ -229,17 +272,17 @@ public final class ConnectionService extends Service {
                             refreshCapabilities();
                         }
 
-                        @Override public void onError(Exception error) {}
+                        @Override public void onError(Exception error) {
+                            lastServiceError = formatError(error);
+                        }
                     });
             wifiAware.start();
         } catch (Exception error) {
             if (wifiAware != null) {
-                try { wifiAware.close(); }
-                catch (Exception ignored) {}
+                try { wifiAware.close(); } catch (Exception ignored) {}
             }
             wifiAware = null;
-            throw new IllegalStateException(
-                    "Could not start Wi-Fi Aware transport", error);
+            throw new IllegalStateException("Could not start Wi-Fi Aware transport", error);
         } finally {
             Arrays.fill(token, (byte) 0);
         }
@@ -249,28 +292,25 @@ public final class ConnectionService extends Service {
         super.onCreate();
         createNotificationChannel();
 
-        if (android.os.Build.VERSION.SDK_INT >= 29) {
+        if (Build.VERSION.SDK_INT >= 29) {
             startForeground(
                     NOTIFICATION_ID,
                     notification(),
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
         } else {
-            startForeground(
-                    NOTIFICATION_ID,
-                    notification());
+            startForeground(NOTIFICATION_ID, notification());
         }
 
         registry.register(new DeviceInfoCapability());
         registry.register(new DeviceStateCapability(this));
-        registry.register(new RemoteControlCapability(this));
+        registry.register(new RemoteControlCapability());
         registry.register(new AppControlCapability(this));
         registry.register(new DevicePolicyCapability(this));
         registry.register(new UiInspectCapability());
         registry.register(new SensorControlCapability(this));
-        registry.register(new com.jeevesh415.blutoothconnector.capability.FlashlightCapability(this));
+        registry.register(new FlashlightCapability(this));
 
-        BluetoothAdapter adapter =
-                BluetoothAdapter.getDefaultAdapter();
+        BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
         if (adapter == null) return;
 
         ensureBulkEndpoint();
@@ -281,42 +321,44 @@ public final class ConnectionService extends Service {
                 new BluetoothL2capBulkTransport.Listener() {
                     @Override public void onTransferComplete(File file) {}
 
-                    @Override public void onError(Exception error) {}
+                    @Override public void onError(Exception error) {
+                        lastServiceError = formatError(error);
+                    }
                 });
 
         peers = new MultiDeviceManager(
                 this,
                 adapter,
                 new MultiDeviceManager.Listener() {
-                    @Override public void onConnected(
-                            DeviceSession session) {
-                        // HELLO carries the identity key and nonce. Capabilities
-                        // are withheld until the signed handshake completes.
+                    @Override public void onConnected(DeviceSession session) {
+                        // Capabilities are withheld until the signed handshake completes.
                     }
 
-                    @Override public void onFrame(
-                            DeviceSession session,
-                            Frame frame) {
+                    @Override public void onFrame(DeviceSession session, Frame frame) {
                         handleFrame(session, frame);
                     }
 
                     @Override public void onDisconnected(
                             DeviceSession session,
                             Exception error) {
-                        if (rtc != null) {
-                            rtc.stop(session.address());
+                        RtcPeerManager localRtc = rtc;
+                        if (localRtc != null) {
+                            localRtc.stop(session.address());
+                        }
+                        if (screenShareActive) {
+                            downgradeForegroundServiceType();
                         }
                     }
 
                     @Override public void onConnectError(
                             BluetoothDevice device,
-                            Exception error) {}
+                            Exception error) {
+                        lastServiceError = formatError(error);
+                    }
                 });
 
-        try {
-            peers.startReceiver();
-        } catch (Exception ignored) {}
-
+        // Defer socket accept startup off the main thread when possible via commandExecutor.
+        commandExecutor.execute(this::ensureReceiverListening);
         registerNetworkTopologyMonitor();
     }
 
@@ -324,9 +366,7 @@ public final class ConnectionService extends Service {
     private synchronized void registerNetworkTopologyMonitor() {
         if (networkCallback != null) return;
 
-        connectivityManager =
-                (ConnectivityManager) getSystemService(
-                        ConnectivityManager.class);
+        connectivityManager = getSystemService(ConnectivityManager.class);
         if (connectivityManager == null) return;
 
         networkCallback = new ConnectivityManager.NetworkCallback() {
@@ -357,39 +397,35 @@ public final class ConnectionService extends Service {
     private synchronized void unregisterNetworkTopologyMonitor() {
         if (connectivityManager == null || networkCallback == null) return;
         try {
-            connectivityManager.unregisterNetworkCallback(
-                    networkCallback);
+            connectivityManager.unregisterNetworkCallback(networkCallback);
         } catch (Exception ignored) {}
         networkCallback = null;
         connectivityManager = null;
     }
 
-    public synchronized void ensureBulkEndpoint() {
-        if (bulk != null) return;
+    public void ensureBulkEndpoint() {
+        TcpBulkEndpoint candidate;
+        synchronized (this) {
+            if (bulk != null) return;
+            candidate = new TcpBulkEndpoint();
+            try {
+                candidate.start(
+                        new File(getFilesDir(), "transfers"),
+                        new TcpBulkEndpoint.Listener() {
+                            @Override public void onTransferComplete(File file) {}
 
-        TcpBulkEndpoint candidate =
-                new TcpBulkEndpoint();
-
-        try {
-            candidate.start(
-                    new File(
-                            getFilesDir(),
-                            "transfers"),
-                    new TcpBulkEndpoint.Listener() {
-                        @Override public void onTransferComplete(
-                                File file) {}
-
-                        @Override public void onError(
-                                Exception error) {}
-                    });
-
-            bulk = candidate;
-            refreshCapabilities();
-        } catch (Exception error) {
-            try { candidate.close(); }
-            catch (Exception ignored) {}
-            bulk = null;
+                            @Override public void onError(Exception error) {
+                                lastServiceError = formatError(error);
+                            }
+                        });
+                bulk = candidate;
+            } catch (Exception error) {
+                lastServiceError = formatError(error);
+                try { candidate.close(); } catch (Exception ignored) {}
+                return;
+            }
         }
+        refreshCapabilities();
     }
 
     public void refreshCapabilities() {
@@ -405,42 +441,35 @@ public final class ConnectionService extends Service {
         if (manager == null) return;
 
         if (rotateBulkToken) {
-            if (bluetoothBulk != null) {
-                bluetoothBulk.rotateAuthorizationToken();
-            }
-            if (bulk != null) {
-                bulk.rotateAuthorizationToken();
-            }
-            if (wifiAware != null) {
-                try {
-                    wifiAware.close();
-                } catch (Exception ignored) {}
+            WifiAwarePathManager awareToClose;
+            synchronized (this) {
+                if (bluetoothBulk != null) bluetoothBulk.rotateAuthorizationToken();
+                if (bulk != null) bulk.rotateAuthorizationToken();
+                awareToClose = wifiAware;
                 wifiAware = null;
+            }
+            if (awareToClose != null) {
+                try { awareToClose.close(); } catch (Exception ignored) {}
             }
         }
 
-        for (DeviceSession session :
-                manager.sessions()) {
+        for (DeviceSession session : manager.sessions()) {
             if (session.authenticated) {
                 sendCapabilities(session);
             }
         }
     }
 
-    private void handleFrame(
-            DeviceSession session,
-            Frame frame) {
+    private void handleFrame(DeviceSession session, Frame frame) {
         try {
             if (Protocol.HELLO.equals(frame.type)) {
                 handleHello(session, frame);
                 return;
             }
-
             if (Protocol.AUTH.equals(frame.type)) {
                 handleAuth(session, frame);
                 return;
             }
-
             if (Protocol.AUTH_OK.equals(frame.type)) {
                 handleAuthOk(session, frame);
                 return;
@@ -449,30 +478,34 @@ public final class ConnectionService extends Service {
             if (!session.authenticated) {
                 throw new SecurityException("Session is not authenticated");
             }
-
             if (!session.replayGuard.accept(frame.sequence)) {
                 throw new SecurityException("Replay or out-of-order frame rejected");
             }
 
             if (Protocol.CAPABILITIES.equals(frame.type)) {
+                MultiDeviceManager manager = peers;
+                if (manager != null) {
+                    manager.updateAuthenticatedCapabilities(session, frame);
+                }
                 syncAwarePeerKey(session, frame);
                 return;
             }
 
+            if (Protocol.PONG.equals(frame.type)) {
+                MultiDeviceManager manager = peers;
+                if (manager != null) {
+                    manager.updateAuthenticatedPong(session, frame);
+                }
+                return;
+            }
+
             if (Protocol.PING.equals(frame.type)) {
-                session.connection.send(
-                        new Frame(
-                                Protocol.VERSION,
-                                Protocol.PONG,
-                                session.nextSequence(),
-                                System.currentTimeMillis(),
-                                new JSONObject().put(
-                                        "t0",
-                                        frame.payload.optLong(
-                                                "t0",
-                                                0))));
-                session.lastTxMs =
-                        System.currentTimeMillis();
+                session.sendFrame(new Frame(
+                        Protocol.VERSION,
+                        Protocol.PONG,
+                        session.nextSequence(),
+                        System.currentTimeMillis(),
+                        new JSONObject().put("t0", frame.payload.optLong("t0", 0))));
                 return;
             }
 
@@ -481,40 +514,31 @@ public final class ConnectionService extends Service {
                     || Protocol.RTC_ICE.equals(frame.type)
                     || Protocol.RTC_CONTROL.equals(frame.type)
                     || Protocol.RTC_STOP.equals(frame.type)) {
+                if (Protocol.RTC_CONTROL.equals(frame.type)
+                        && !RemoteControlAuthorization.isAuthorized(this, session.address())) {
+                    throw new SecurityException("Peer is not authorized for remote control");
+                }
                 rtc().handle(session, frame);
                 return;
             }
 
             if (Protocol.COMMAND.equals(frame.type)) {
-                commandExecutor.execute(
-                        () -> handleCommand(
-                                session, frame));
+                commandExecutor.execute(() -> handleCommand(session, frame));
             }
         } catch (Exception error) {
-            sendProtocolError(
-                    session, frame, error);
+            sendProtocolError(session, frame, error);
         }
     }
 
-    private void handleHello(
-            DeviceSession session,
-            Frame frame) throws Exception {
-        String encodedKey =
-                frame.payload.optString("identityKey", "");
-        String encodedNonce =
-                frame.payload.optString("authNonce", "");
-
-        if (encodedKey.isEmpty()
-                || encodedNonce.isEmpty()) {
-            throw new SecurityException(
-                    "Peer did not present application identity");
+    private void handleHello(DeviceSession session, Frame frame) throws Exception {
+        String encodedKey = frame.payload.optString("identityKey", "");
+        String encodedNonce = frame.payload.optString("authNonce", "");
+        if (encodedKey.isEmpty() || encodedNonce.isEmpty()) {
+            throw new SecurityException("Peer did not present application identity");
         }
 
-        byte[] remoteKey =
-                java.util.Base64.getDecoder().decode(encodedKey);
-        byte[] remoteNonce =
-                java.util.Base64.getDecoder().decode(encodedNonce);
-
+        byte[] remoteKey = Base64.getDecoder().decode(encodedKey);
+        byte[] remoteNonce = Base64.getDecoder().decode(encodedNonce);
         if (remoteKey.length == 0
                 || remoteKey.length > SessionAuthenticator.MAX_PUBLIC_KEY_BYTES
                 || remoteNonce.length != SessionAuthenticator.NONCE_BYTES) {
@@ -526,28 +550,19 @@ public final class ConnectionService extends Service {
                 || session.localAuthSent) {
             if (session.remoteIdentityKey == null
                     || session.remoteAuthNonce == null
-                    || !java.security.MessageDigest.isEqual(
-                            session.remoteIdentityKey, remoteKey)
-                    || !java.security.MessageDigest.isEqual(
-                            session.remoteAuthNonce, remoteNonce)) {
+                    || !MessageDigest.isEqual(session.remoteIdentityKey, remoteKey)
+                    || !MessageDigest.isEqual(session.remoteAuthNonce, remoteNonce)) {
                 throw new SecurityException(
                         "Peer attempted to renegotiate an authenticated identity");
             }
-            // HELLO is a one-time handshake message. Do not emit another AUTH
-            // signature for duplicate HELLO packets while the handshake is live.
             if (session.authenticated || session.localAuthSent) {
                 return;
             }
         }
 
-        byte[] pinned =
-                SessionAuthenticator.pinnedPeer(
-                        this,
-                        session.address());
-        if (pinned != null && !java.security.MessageDigest.isEqual(
-                pinned, remoteKey)) {
-            throw new SecurityException(
-                    "Peer application identity changed");
+        byte[] pinned = SessionAuthenticator.pinnedPeer(this, session.address());
+        if (pinned != null && !MessageDigest.isEqual(pinned, remoteKey)) {
+            throw new SecurityException("Peer application identity changed");
         }
 
         session.remoteIdentityKey = remoteKey;
@@ -562,107 +577,79 @@ public final class ConnectionService extends Service {
 
         byte[] localKey = SessionAuthenticator.publicKey(this);
         byte[] transcript = SessionAuthenticator.transcript(
-                localKey,
-                session.localAuthNonce,
-                remoteKey,
-                remoteNonce);
+                localKey, session.localAuthNonce, remoteKey, remoteNonce);
+        byte[] signature = SessionAuthenticator.sign(this, transcript);
 
-        byte[] signature =
-                SessionAuthenticator.sign(this, transcript);
-
-        session.connection.send(
-                new Frame(
-                        Protocol.VERSION,
-                        Protocol.AUTH,
-                        session.nextSequence(),
-                        System.currentTimeMillis(),
-                        new JSONObject()
-                                .put(
-                                        "identityKey",
-                                        java.util.Base64.getEncoder()
-                                                .encodeToString(localKey))
-                                .put(
-                                        "signature",
-                                        java.util.Base64.getEncoder()
-                                                .encodeToString(signature))));
+        session.sendFrame(new Frame(
+                Protocol.VERSION,
+                Protocol.AUTH,
+                session.nextSequence(),
+                System.currentTimeMillis(),
+                new JSONObject()
+                        .put("identityKey", Base64.getEncoder().encodeToString(localKey))
+                        .put("signature", Base64.getEncoder().encodeToString(signature))));
         session.localAuthSent = true;
-        session.lastTxMs = System.currentTimeMillis();
         Arrays.fill(localKey, (byte) 0);
         Arrays.fill(transcript, (byte) 0);
         Arrays.fill(signature, (byte) 0);
     }
 
-    private void handleAuth(
-            DeviceSession session,
-            Frame frame) throws Exception {
-        // The signature was already verified for this transcript. Replayed AUTH
-        // frames must not repeat expensive verification or send more AUTH_OKs.
+    private void handleAuth(DeviceSession session, Frame frame) throws Exception {
         if (session.remoteAuthVerified) return;
-
-        if (session.remoteIdentityKey == null
-                || session.remoteAuthNonce == null) {
+        if (session.remoteIdentityKey == null || session.remoteAuthNonce == null) {
             throw new SecurityException("AUTH before HELLO");
         }
 
-        byte[] presentedKey =
-                java.util.Base64.getDecoder().decode(
-                        frame.payload.optString("identityKey", ""));
-        byte[] signature =
-                java.util.Base64.getDecoder().decode(
-                        frame.payload.optString("signature", ""));
-
-        if (!java.security.MessageDigest.isEqual(
-                presentedKey, session.remoteIdentityKey)) {
-            throw new SecurityException(
-                    "AUTH identity does not match HELLO");
+        byte[] presentedKey = Base64.getDecoder().decode(
+                frame.payload.optString("identityKey", ""));
+        byte[] signature = Base64.getDecoder().decode(
+                frame.payload.optString("signature", ""));
+        if (!MessageDigest.isEqual(presentedKey, session.remoteIdentityKey)) {
+            throw new SecurityException("AUTH identity does not match HELLO");
         }
 
         byte[] localKey = SessionAuthenticator.publicKey(this);
         byte[] transcript = SessionAuthenticator.transcript(
-                localKey,
-                session.localAuthNonce,
-                session.remoteIdentityKey,
-                session.remoteAuthNonce);
+                localKey, session.localAuthNonce,
+                session.remoteIdentityKey, session.remoteAuthNonce);
+        try {
+            if (!SessionAuthenticator.verify(presentedKey, transcript, signature)) {
+                throw new SecurityException("Peer identity signature invalid");
+            }
+            SessionAuthenticator.pinPeer(this, session.address(), presentedKey);
 
-        if (!SessionAuthenticator.verify(
-                presentedKey,
-                transcript,
-                signature)) {
-            throw new SecurityException("Peer identity signature invalid");
+            // Send AUTH_OK before marking peer verified so transient send errors can retry cleanly.
+            session.sendFrame(new Frame(
+                    Protocol.VERSION,
+                    Protocol.AUTH_OK,
+                    session.nextSequence(),
+                    System.currentTimeMillis(),
+                    new JSONObject().put(
+                            "fingerprint",
+                            SessionAuthenticator.publicKeyFingerprint(localKey))));
+            session.remoteAuthVerified = true;
+            maybeAuthenticate(session);
+        } finally {
+            Arrays.fill(localKey, (byte) 0);
+            Arrays.fill(transcript, (byte) 0);
+            Arrays.fill(signature, (byte) 0);
         }
-
-        SessionAuthenticator.pinPeer(
-                this,
-                session.address(),
-                presentedKey);
-        session.remoteAuthVerified = true;
-
-        session.connection.send(
-                new Frame(
-                        Protocol.VERSION,
-                        Protocol.AUTH_OK,
-                        session.nextSequence(),
-                        System.currentTimeMillis(),
-                        new JSONObject()
-                                .put(
-                                        "fingerprint",
-                                        SessionAuthenticator.publicKeyFingerprint(
-                                                localKey))));
-        session.lastTxMs = System.currentTimeMillis();
-        maybeAuthenticate(session);
-
-        Arrays.fill(localKey, (byte) 0);
-        Arrays.fill(transcript, (byte) 0);
-        Arrays.fill(signature, (byte) 0);
     }
 
-    private void handleAuthOk(
-            DeviceSession session,
-            Frame frame) {
+    private void handleAuthOk(DeviceSession session, Frame frame) {
         if (!session.localAuthSent) {
             throw new SecurityException("AUTH_OK before local AUTH sent");
         }
         if (session.authOkReceived) return;
+        byte[] remoteKey = session.remoteIdentityKey;
+        if (remoteKey == null) {
+            throw new SecurityException("AUTH_OK without peer identity");
+        }
+        String expectedFp = SessionAuthenticator.publicKeyFingerprint(remoteKey);
+        String actualFp = frame.payload.optString("fingerprint", "");
+        if (!expectedFp.equalsIgnoreCase(actualFp)) {
+            throw new SecurityException("AUTH_OK fingerprint mismatch");
+        }
         session.authOkReceived = true;
         maybeAuthenticate(session);
     }
@@ -677,282 +664,199 @@ public final class ConnectionService extends Service {
         }
     }
 
-    private void syncAwarePeerKey(
-            DeviceSession session,
-            Frame frame) {
-        if (wifiAware == null) return;
-        JSONArray endpoints =
-                frame.payload.optJSONArray("bulkEndpoints");
+    private void syncAwarePeerKey(DeviceSession session, Frame frame) {
+        WifiAwarePathManager localAware = wifiAware;
+        if (localAware == null) return;
+        if (!BulkTransferAuthorization.isAuthorized(this, session.address())) {
+            return;
+        }
+        JSONArray endpoints = frame.payload.optJSONArray("bulkEndpoints");
         if (endpoints == null) return;
 
         for (int i = 0; i < endpoints.length(); i++) {
             JSONObject item = endpoints.optJSONObject(i);
-            if (item == null
-                    || !"wifi-aware".equals(
-                            item.optString("transport", ""))) {
+            if (item == null || !"wifi-aware".equals(item.optString("transport", ""))) {
                 continue;
             }
-            String encoded =
-                    item.optString("token", "");
+            String encoded = item.optString("token", "");
             if (encoded.isEmpty()) return;
             try {
-                byte[] remoteToken =
-                        BulkTransferProtocol.decodeToken(encoded);
-                wifiAware.setPeerBulkToken(remoteToken);
+                byte[] remoteToken = BulkTransferProtocol.decodeToken(encoded);
+                localAware.setPeerBulkToken(remoteToken);
                 Arrays.fill(remoteToken, (byte) 0);
             } catch (Exception ignored) {}
             return;
         }
     }
 
-    private void sendProtocolError(
-            DeviceSession session,
-            Frame frame,
-            Exception error) {
+    private void sendProtocolError(DeviceSession session, Frame frame, Exception error) {
         try {
-            session.connection.send(
-                    new Frame(
-                            Protocol.VERSION,
-                            Protocol.ERROR,
-                            session.nextSequence(),
-                            System.currentTimeMillis(),
-                            new JSONObject()
-                                    .put(
-                                            "requestId",
-                                            frame.payload.optString(
-                                                    "requestId",
-                                                    ""))
-                                    .put(
-                                            "status",
-                                            "error")
-                                    .put(
-                                            "code",
-                                            "ROUTER_ERROR")
-                                    .put(
-                                            "message",
-                                            error.getMessage() == null
-                                                    ? error.getClass()
-                                                            .getSimpleName()
-                                                    : error.getMessage())));
-            session.lastTxMs =
-                    System.currentTimeMillis();
+            String requestId = frame == null ? "" : frame.payload.optString("requestId", "");
+            session.sendFrame(new Frame(
+                    Protocol.VERSION,
+                    Protocol.ERROR,
+                    session.nextSequence(),
+                    System.currentTimeMillis(),
+                    new JSONObject()
+                            .put("requestId", requestId)
+                            .put("status", "error")
+                            .put("code", "ROUTER_ERROR")
+                            .put("message", formatError(error))));
         } catch (Exception ignored) {}
     }
 
-    private void handleCommand(
-            DeviceSession session,
-            Frame frame) {
+    private void handleCommand(DeviceSession session, Frame frame) {
         synchronized (session.commandLock) {
             try {
-                Frame result =
-                        router.route(
-                                frame,
-                                session.address(),
-                                this);
-                session.connection.send(
-                        new Frame(
-                                result.version,
-                                result.type,
-                                session.nextSequence(),
-                                result.timestampMs,
-                                result.payload));
-                session.lastTxMs =
-                        System.currentTimeMillis();
+                Frame result = router.route(frame, session.address(), this);
+                session.sendFrame(new Frame(
+                        result.version,
+                        result.type,
+                        session.nextSequence(),
+                        result.timestampMs,
+                        result.payload));
             } catch (Exception error) {
-                sendProtocolError(
-                        session,
-                        frame,
-                        error);
+                sendProtocolError(session, frame, error);
             }
         }
     }
 
-    private void sendCapabilities(
-            DeviceSession session) {
+    private void sendCapabilities(DeviceSession session) {
         try {
-            JSONArray transports =
-                    new JSONArray()
-                            .put("bluetooth-rfcomm")
-                            .put("tcp-local");
-            if (wifiDirect != null) {
+            WifiDirectPathManager localDirect = wifiDirect;
+            WifiAwarePathManager localAware = wifiAware;
+            TcpBulkEndpoint localBulk = bulk;
+            BluetoothL2capBulkTransport localBtBulk = bluetoothBulk;
+
+            JSONArray transports = new JSONArray()
+                    .put("bluetooth-rfcomm")
+                    .put("tcp-local");
+            if (localDirect != null) {
                 transports.put("wifi-direct");
             }
-            if (wifiAware != null
-                    && wifiAware.localIpv6() != null) {
+            if (localAware != null && localAware.localIpv6() != null) {
                 transports.put("wifi-aware");
             }
 
-            JSONArray capabilities =
-                    new JSONArray()
-                            .put("transport.ping")
-                            .put("device.info")
-                            .put("device.state");
+            JSONArray capabilities = new JSONArray()
+                    .put("transport.ping")
+                    .put("device.info")
+                    .put("device.state");
 
-            boolean authorized =
-                    RemoteControlAuthorization.isAuthorized(
-                            this, session.address());
-            boolean bulkAuthorized =
-                    BulkTransferAuthorization.isAuthorized(
-                            this, session.address());
-
+            boolean authorized = RemoteControlAuthorization.isAuthorized(this, session.address());
+            boolean bulkAuthorized = BulkTransferAuthorization.isAuthorized(this, session.address());
             if (bulkAuthorized) {
                 capabilities.put("bulk.file-transfer");
             }
-
             if (authorized) {
                 capabilities.put("app.control");
                 capabilities.put("device.policy");
                 capabilities.put("sensor.control");
                 capabilities.put("device.torch");
             }
-
-            if (authorized
-                    && RemoteInputAccessibilityService.instance() != null) {
+            if (authorized && RemoteInputAccessibilityService.instance() != null) {
                 capabilities.put("remote.control");
                 capabilities.put("ui.inspect");
             }
 
-            JSONArray features =
-                    new JSONArray()
-                            .put(Protocol.FEATURE_CAPABILITY_MANIFEST_V1)
-                            .put(Protocol.FEATURE_MULTIPATH_PATH_ID_V1)
-                            .put(Protocol.FEATURE_RTC_CONTROL_V3);
+            JSONArray features = new JSONArray()
+                    .put(Protocol.FEATURE_CAPABILITY_MANIFEST_V1)
+                    .put(Protocol.FEATURE_MULTIPATH_PATH_ID_V1)
+                    .put(Protocol.FEATURE_RTC_CONTROL_V3);
 
-            JSONArray capabilityManifest =
-                    new JSONArray();
-            for (CapabilityManifest.Entry entry :
-                    CapabilityManifest.from(registry)) {
-                capabilityManifest.put(
-                        new JSONObject()
-                                .put("id", entry.id)
-                                .put("version", entry.version)
-                                .put(
-                                        "requiresExplicitAuthorization",
-                                        entry.requiresExplicitAuthorization));
+            JSONArray capabilityManifest = new JSONArray();
+            for (CapabilityManifest.Entry entry : CapabilityManifest.from(registry)) {
+                capabilityManifest.put(new JSONObject()
+                        .put("id", entry.id)
+                        .put("version", entry.version)
+                        .put("requiresExplicitAuthorization", entry.requiresExplicitAuthorization));
             }
 
-            JSONObject payload =
-                    new JSONObject()
-                            .put(
-                                    "protocol",
-                                    Protocol.VERSION)
-                            .put(
-                                    "maxBluetoothPeers",
-                                    MultiDeviceManager.MAX_CLASSIC_PEERS)
-                            .put(
-                                    "transports",
-                                    transports)
-                            .put(
-                                    "features",
-                                    features)
-                            .put(
-                                    "capabilities",
-                                    capabilities)
-                            .put(
-                                    "capabilityManifest",
-                                    capabilityManifest);
+            JSONObject payload = new JSONObject()
+                    .put("protocol", Protocol.VERSION)
+                    .put("maxBluetoothPeers", MultiDeviceManager.MAX_CLASSIC_PEERS)
+                    .put("transports", transports)
+                    .put("features", features)
+                    .put("capabilities", capabilities)
+                    .put("capabilityManifest", capabilityManifest);
 
-            JSONArray endpoints =
-                    new JSONArray();
-
-            if (bulkAuthorized
-                    && bluetoothBulk != null
-                    && bluetoothBulk.available()) {
-                byte[] bluetoothToken = bluetoothBulk.authorizationToken();
+            JSONArray endpoints = new JSONArray();
+            if (bulkAuthorized && localBtBulk != null && localBtBulk.available()) {
+                byte[] bluetoothToken = localBtBulk.authorizationToken();
                 if (bluetoothToken != null) {
-                    endpoints.put(
-                            new JSONObject()
-                                    .put("host", "")
-                                    .put("port", -1)
-                                    .put("psm", bluetoothBulk.psm())
-                                    .put("token",
-                                            BulkTransferProtocol.encodeToken(
-                                                    bluetoothToken))
-                                    .put("transport",
-                                            BluetoothL2capBulkTransport.TRANSPORT));
-                    Arrays.fill(bluetoothToken, (byte) 0);
-                }
-            }
-
-            if (bulkAuthorized && bulk != null) {
-                for (TcpBulkEndpoint.Endpoint endpoint :
-                        bulk.endpoints()) {
-                    endpoints.put(
-                            new JSONObject()
-                                    .put(
-                                            "host",
-                                            endpoint.host)
-                                    .put(
-                                            "port",
-                                            endpoint.port)
-                                    .put(
-                                            "token",
-                                            endpoint.tokenBase64)
-                                    .put(
-                                            "transport",
-                                            endpoint.transport));
-                }
-
-                if (wifiAware != null) {
-                    String localIpv6 = wifiAware.localIpv6();
-                    if (localIpv6 != null) {
-                        endpoints.put(
-                                new JSONObject()
-                                        .put("host", localIpv6)
-                                        .put("port", bulk.port())
-                                        .put("token",
-                                                BulkTransferProtocol.encodeToken(
-                                                        bulk.authorizationToken()))
-                                        .put("transport", "wifi-aware"));
+                    try {
+                        endpoints.put(new JSONObject()
+                                .put("host", "")
+                                .put("port", -1)
+                                .put("psm", localBtBulk.psm())
+                                .put("token", BulkTransferProtocol.encodeToken(bluetoothToken))
+                                .put("transport", BluetoothL2capBulkTransport.TRANSPORT));
+                    } finally {
+                        Arrays.fill(bluetoothToken, (byte) 0);
                     }
                 }
             }
 
-            payload.put(
-                    "bulkEndpoints",
-                    endpoints);
+            if (bulkAuthorized && localBulk != null) {
+                for (TcpBulkEndpoint.Endpoint endpoint : localBulk.endpoints()) {
+                    endpoints.put(new JSONObject()
+                            .put("host", endpoint.host)
+                            .put("port", endpoint.port)
+                            .put("token", endpoint.tokenBase64)
+                            .put("transport", endpoint.transport));
+                }
+                if (localAware != null) {
+                    String localIpv6 = localAware.localIpv6();
+                    if (localIpv6 != null) {
+                        byte[] awareToken = localBulk.authorizationToken();
+                        if (awareToken != null) {
+                            try {
+                                endpoints.put(new JSONObject()
+                                        .put("host", localIpv6)
+                                        .put("port", localBulk.port())
+                                        .put("token", BulkTransferProtocol.encodeToken(awareToken))
+                                        .put("transport", "wifi-aware"));
+                            } finally {
+                                Arrays.fill(awareToken, (byte) 0);
+                            }
+                        }
+                    }
+                }
+            }
 
-            session.connection.send(
-                    new Frame(
-                            Protocol.VERSION,
-                            Protocol.CAPABILITIES,
-                            session.nextSequence(),
-                            System.currentTimeMillis(),
-                            payload));
+            payload.put("bulkEndpoints", endpoints);
+            session.sendFrame(new Frame(
+                    Protocol.VERSION,
+                    Protocol.CAPABILITIES,
+                    session.nextSequence(),
+                    System.currentTimeMillis(),
+                    payload));
         } catch (Exception ignored) {}
     }
 
     private void createNotificationChannel() {
-        NotificationManager nm =
-                getSystemService(
-                        NotificationManager.class);
-        nm.createNotificationChannel(
-                new NotificationChannel(
-                        CHANNEL,
-                        "Blutooth connection",
-                        NotificationManager.IMPORTANCE_LOW));
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm == null) return;
+        nm.createNotificationChannel(new NotificationChannel(
+                CHANNEL,
+                "Bluetooth connection",
+                NotificationManager.IMPORTANCE_LOW));
     }
 
     private Notification notification() {
-        return new Notification.Builder(
-                this,
-                CHANNEL)
-                .setContentTitle(
-                        "Blutooth Connector")
-                .setContentText(
-                        "Multi-device connection service is active")
-                .setSmallIcon(
-                        android.R.drawable
-                                .stat_sys_data_bluetooth)
+        return new Notification.Builder(this, CHANNEL)
+                .setContentTitle("Bluetooth Connector Hive")
+                .setContentText(screenShareActive
+                        ? "Screen sharing session is active"
+                        : "Multi-device connection service is active")
+                .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
                 .setOngoing(true)
                 .build();
     }
 
-    private android.content.BroadcastReceiver bluetoothStateReceiver;
-    private volatile String lastReceiverError;
-
     public boolean isReceiverListening() {
-        return peers != null && peers.isReceiverListening();
+        MultiDeviceManager manager = peers;
+        return manager != null && manager.isReceiverListening();
     }
 
     public String lastReceiverError() {
@@ -960,18 +864,17 @@ public final class ConnectionService extends Service {
     }
 
     public synchronized void ensureReceiverListening() {
-        if (peers == null) return;
-        if (peers.isReceiverListening()) {
+        MultiDeviceManager manager = peers;
+        if (manager == null) return;
+        if (manager.isReceiverListening()) {
             lastReceiverError = null;
             return;
         }
         try {
-            peers.startReceiver();
+            manager.startReceiver();
             lastReceiverError = null;
         } catch (Exception error) {
-            lastReceiverError = error.getMessage() == null
-                    ? error.getClass().getSimpleName()
-                    : error.getMessage();
+            lastReceiverError = formatError(error);
         }
     }
 
@@ -982,13 +885,13 @@ public final class ConnectionService extends Service {
                 if (!BluetoothAdapter.ACTION_STATE_CHANGED.equals(intent.getAction())) return;
                 int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
                 if (state == BluetoothAdapter.STATE_ON) {
-                    ensureReceiverListening();
+                    commandExecutor.execute(ConnectionService.this::ensureReceiverListening);
                 }
             }
         };
         android.content.IntentFilter filter =
                 new android.content.IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED);
-        if (android.os.Build.VERSION.SDK_INT >= 33) {
+        if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(bluetoothStateReceiver, filter, RECEIVER_EXPORTED);
         } else {
             registerReceiver(bluetoothStateReceiver, filter);
@@ -1001,42 +904,35 @@ public final class ConnectionService extends Service {
         bluetoothStateReceiver = null;
     }
 
-    @Override public int onStartCommand(
-            Intent intent,
-            int flags,
-            int startId) {
+    @Override public int onStartCommand(Intent intent, int flags, int startId) {
         registerBluetoothStateMonitor();
-        ensureReceiverListening();
+        commandExecutor.execute(this::ensureReceiverListening);
         return START_STICKY;
     }
 
     @Override public void onDestroy() {
         commandExecutor.shutdownNow();
+        registry.closeAll();
         if (rtc != null) rtc.close();
         unregisterNetworkTopologyMonitor();
         unregisterBluetoothStateMonitor();
 
-        if (wifiDirect != null) {
-            wifiDirect.close();
-        }
-        if (wifiAware != null) {
-            wifiAware.close();
-        }
-        if (peers != null) {
-            peers.close();
-        }
-        if (bulk != null) {
-            bulk.close();
-        }
-        if (bluetoothBulk != null) {
-            bluetoothBulk.close();
-        }
+        if (wifiDirect != null) wifiDirect.close();
+        if (wifiAware != null) wifiAware.close();
+        if (peers != null) peers.close();
+        if (bulk != null) bulk.close();
+        if (bluetoothBulk != null) bluetoothBulk.close();
 
         super.onDestroy();
     }
 
-    @Override public IBinder onBind(
-            Intent intent) {
+    @Override public IBinder onBind(Intent intent) {
         return binder;
+    }
+
+    private static String formatError(Exception error) {
+        if (error == null) return "Unknown error";
+        String msg = error.getMessage();
+        return (msg == null || msg.isEmpty()) ? error.getClass().getSimpleName() : msg;
     }
 }

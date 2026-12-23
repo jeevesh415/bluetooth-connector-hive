@@ -22,7 +22,11 @@ public final class DevicePolicyCapability implements Capability {
     @Override public boolean requiresExplicitAuthorization() { return true; }
 
     @Override public boolean canHandle(Frame command) {
-        if (!Protocol.COMMAND.equals(command.type)) return false;
+        if (command == null
+                || !Protocol.COMMAND.equals(command.type)
+                || !id().equals(command.payload.optString("capability", ""))) {
+            return false;
+        }
         String operation = command.payload.optString("operation", "");
         return "status".equals(operation)
                 || "lock".equals(operation)
@@ -54,11 +58,19 @@ public final class DevicePolicyCapability implements Capability {
             return result(command, new JSONObject().put("locked", true));
         }
 
-        if (!owner) {
-            throw new SecurityException("Reboot requires device-owner provisioning");
+        if ("reboot".equals(operation)) {
+            if (!owner) {
+                throw new SecurityException("Reboot requires device-owner provisioning");
+            }
+            try {
+                dpm.reboot(admin);
+            } catch (IllegalStateException error) {
+                throw new IllegalStateException("Reboot rejected by device policy", error);
+            }
+            return result(command, new JSONObject().put("rebootRequested", true));
         }
-        dpm.reboot(admin);
-        return result(command, new JSONObject().put("rebootRequested", true));
+
+        throw new IllegalArgumentException("Unsupported operation: " + operation);
     }
 
     private Frame result(Frame command, JSONObject payload) {

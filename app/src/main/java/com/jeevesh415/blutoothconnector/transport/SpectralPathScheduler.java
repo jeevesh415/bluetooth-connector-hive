@@ -32,36 +32,36 @@ public final class SpectralPathScheduler {
 
         public synchronized void observe(
                 double bytesPerSecond, double rttMs) {
-            if (bytesPerSecond > 0) {
+            boolean observed = false;
+            if (Double.isFinite(bytesPerSecond) && bytesPerSecond > 0) {
                 ewmaRate = ewmaRate == 0
                         ? bytesPerSecond
-                        : 0.2 * bytesPerSecond
-                                + 0.8 * ewmaRate;
+                        : 0.2 * bytesPerSecond + 0.8 * ewmaRate;
                 push(rate, bytesPerSecond);
+                observed = true;
             }
-
-            if (rttMs >= 0) {
+            if (Double.isFinite(rttMs) && rttMs >= 0) {
                 ewmaRtt = !hasRtt
                         ? rttMs
                         : 0.2 * rttMs + 0.8 * ewmaRtt;
                 hasRtt = true;
                 push(rtt, rttMs);
+                observed = true;
             }
-
-            failureEwma *= 0.70;
+            if (observed) {
+                failureEwma *= 0.70;
+            }
         }
 
         public synchronized void observeFailure() {
-            failureEwma =
-                    0.35 + 0.65 * failureEwma;
+            failureEwma = 0.35 + 0.65 * failureEwma;
         }
 
         public synchronized double failureRateEstimate() {
             return failureEwma;
         }
 
-        private static void push(
-                Deque<Double> q, double value) {
+        private static void push(Deque<Double> q, double value) {
             q.addLast(value);
             while (q.size() > 32) {
                 q.removeFirst();
@@ -70,12 +70,10 @@ public final class SpectralPathScheduler {
 
         private synchronized double instability() {
             return spectralHighFrequencyEnergy(rate)
-                    + 0.25
-                    * spectralHighFrequencyEnergy(rtt);
+                    + 0.25 * spectralHighFrequencyEnergy(rtt);
         }
 
-        private static double spectralHighFrequencyEnergy(
-                Deque<Double> values) {
+        private static double spectralHighFrequencyEnergy(Deque<Double> values) {
             int n = values.size();
             if (n < 6) return 0.0;
 
@@ -84,7 +82,6 @@ public final class SpectralPathScheduler {
             for (double v : x) mean += v;
             mean /= n;
 
-            // Hann window suppresses spectral leakage on short sample histories.
             double denom = n - 1;
             double[] windowed = new double[n];
             for (int t = 0; t < n; t++) {
@@ -109,9 +106,7 @@ public final class SpectralPathScheduler {
                     im -= windowed[t] * Math.sin(angle);
                 }
 
-                double energy =
-                        (re * re + im * im)
-                                / (n * n);
+                double energy = (re * re + im * im) / (n * n);
                 total += energy;
                 if (k >= highStart) high += energy;
             }
@@ -119,10 +114,6 @@ public final class SpectralPathScheduler {
             return total <= 1e-18 ? 0.0 : Math.min(1.0, Math.max(0.0, high / total));
         }
 
-        /**
-         * Recommended in-flight chunk window via Little's Law / BDP:
-         * {@code ceil((ewmaRate * ewmaRttSec) / chunkBytes)}, clamped to {@code [minWindow, maxWindow]}.
-         */
         public synchronized int recommendedWindow(
                 long chunkBytes, int minWindow, int maxWindow) {
             return com.jeevesh415.blutoothconnector.hive.HiveCoreBridge
@@ -130,21 +121,12 @@ public final class SpectralPathScheduler {
         }
 
         synchronized double utility() {
-            double rateScore =
-                    Math.log1p(
-                            Math.max(0, ewmaRate));
-            double latencyPenalty =
-                    Math.log1p(
-                            Math.max(0, ewmaRtt));
-            double instabilityPenalty =
-                    0.8 * instability();
-            double failurePenalty =
-                    1.5 * failureEwma;
-
-            return rateScore
-                    - 0.35 * latencyPenalty
-                    - instabilityPenalty
-                    - failurePenalty;
+            double rateScore = Math.log1p(Math.max(0, ewmaRate));
+            double latencyPenalty = Math.log1p(Math.max(0, ewmaRtt));
+            double instabilityPenalty = 0.8 * instability();
+            double failurePenalty = 1.5 * failureEwma;
+            double u = rateScore - 0.35 * latencyPenalty - instabilityPenalty - failurePenalty;
+            return Double.isFinite(u) ? u : -1.0e9;
         }
     }
 
@@ -158,17 +140,13 @@ public final class SpectralPathScheduler {
         }
     }
 
-    private final Map<String, Path> paths =
-            new HashMap<>();
+    private final Map<String, Path> paths = new HashMap<>();
 
-    public synchronized Path path(
-            String id, String kind) {
+    public synchronized Path path(String id, String kind) {
         if (id == null || id.isEmpty()) {
             throw new IllegalArgumentException("path id");
         }
-        return paths.computeIfAbsent(
-                id,
-                ignored -> new Path(id, kind));
+        return paths.computeIfAbsent(id, ignored -> new Path(id, kind));
     }
 
     public synchronized List<Allocation> allocate() {
@@ -176,43 +154,30 @@ public final class SpectralPathScheduler {
             return new ArrayList<>();
         }
 
-        double max =
-                Double.NEGATIVE_INFINITY;
+        Map<Path, Double> utilities = new HashMap<>(paths.size());
+        double max = Double.NEGATIVE_INFINITY;
         for (Path path : paths.values()) {
-            max = Math.max(max, path.utility());
+            double u = path.utility();
+            utilities.put(path, u);
+            max = Math.max(max, u);
         }
 
         double denominator = 0.0;
-        Map<Path, Double> weights =
-                new HashMap<>();
-
-        for (Path path : paths.values()) {
-            double weight = Math.exp(
-                    Math.max(
-                            -20,
-                            Math.min(
-                                    20,
-                                    path.utility() - max)));
-            weights.put(path, weight);
+        Map<Path, Double> weights = new HashMap<>(paths.size());
+        for (Map.Entry<Path, Double> entry : utilities.entrySet()) {
+            double weight = Math.exp(Math.max(-20.0, Math.min(20.0, entry.getValue() - max)));
+            weights.put(entry.getKey(), weight);
             denominator += weight;
         }
 
-        List<Path> sorted =
-                new ArrayList<>(paths.values());
-        sorted.sort(
-                Comparator.comparingDouble(
-                        Path::utility).reversed());
+        List<Path> sorted = new ArrayList<>(utilities.keySet());
+        sorted.sort((a, b) -> Double.compare(utilities.get(b), utilities.get(a)));
 
-        List<Allocation> result =
-                new ArrayList<>(sorted.size());
+        List<Allocation> result = new ArrayList<>(sorted.size());
         for (Path path : sorted) {
-            result.add(
-                    new Allocation(
-                            path.id,
-                            denominator == 0
-                                    ? 0
-                                    : weights.get(path)
-                                            / denominator));
+            result.add(new Allocation(
+                    path.id,
+                    denominator == 0.0 ? 0.0 : weights.get(path) / denominator));
         }
         return result;
     }

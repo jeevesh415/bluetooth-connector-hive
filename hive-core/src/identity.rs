@@ -2,10 +2,6 @@
 //!
 //! Derived from a platform-stable device identifier via `SHA-256("hive-id-v1:" || raw_id)`
 //! mapped to a 12-digit decimal number grouped as `XXXX-XXXX-XXXX`.
-//!
-//! - On Android, `raw_id` is `Settings.Secure.ANDROID_ID` (persists across uninstall/reinstall
-//!   when signed with the same persistent signing key).
-//! - On desktop OSes, `raw_id` is the OS machine ID / hostname.
 
 use crate::crypto::sha256;
 
@@ -13,10 +9,16 @@ const DOMAIN_PREFIX: &[u8] = b"hive-id-v1:";
 const MOD_12_DIGITS: u64 = 1_000_000_000_000;
 
 /// Compute a deterministic 12-digit Hive Identity Number formatted as `XXXX-XXXX-XXXX`.
-pub fn format_device_id(platform_id: &str) -> String {
-    let mut input = Vec::with_capacity(DOMAIN_PREFIX.len() + platform_id.len());
+/// Returns `None` for empty/whitespace-only platform IDs so callers never collapse onto
+/// a single shared fallback ID.
+pub fn try_format_device_id(platform_id: &str) -> Option<String> {
+    let trimmed = platform_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut input = Vec::with_capacity(DOMAIN_PREFIX.len() + trimmed.len());
     input.extend_from_slice(DOMAIN_PREFIX);
-    input.extend_from_slice(platform_id.trim().as_bytes());
+    input.extend_from_slice(trimmed.as_bytes());
     let digest = sha256(&input);
 
     let raw = u64::from_be_bytes([
@@ -26,7 +28,12 @@ pub fn format_device_id(platform_id: &str) -> String {
     let part1 = value / 100_000_000;
     let part2 = (value / 10_000) % 10_000;
     let part3 = value % 10_000;
-    format!("{part1:04}-{part2:04}-{part3:04}")
+    Some(format!("{part1:04}-{part2:04}-{part3:04}"))
+}
+
+/// Convenience wrapper matching `DeviceIdentity.formatDeviceId` on Android.
+pub fn format_device_id(platform_id: &str) -> String {
+    try_format_device_id(platform_id).unwrap_or_else(|| "0000-0000-0000".to_string())
 }
 
 #[cfg(test)]
@@ -34,7 +41,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn device_id_is_deterministic_and_grouped() {
+    fn device_id_is_deterministic_grouped_and_rejects_blank() {
+        assert_eq!(try_format_device_id("   "), None);
         let a1 = format_device_id("android-9f8e7d6c5b4a3210");
         let a2 = format_device_id("android-9f8e7d6c5b4a3210");
         let b = format_device_id("android-1111222233334444");

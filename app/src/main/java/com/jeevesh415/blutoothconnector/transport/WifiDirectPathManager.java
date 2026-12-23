@@ -209,28 +209,29 @@ public final class WifiDirectPathManager implements AutoCloseable {
         if (!started || closed) return;
 
         manager.requestConnectionInfo(channel, (WifiP2pInfo info) -> {
-            if (!info.groupFormed || info.groupOwnerAddress == null) {
+            if (closed || info == null || !info.groupFormed || info.groupOwnerAddress == null) {
                 clearCurrentPath();
                 return;
             }
 
             InetAddress owner = info.groupOwnerAddress;
-            String ipv4 = owner instanceof Inet4Address
-                    ? owner.getHostAddress() : null;
+            String ipv4 = owner instanceof Inet4Address ? owner.getHostAddress() : null;
             Network selected = null;
 
-            try {
-                NetworkPathCatalog catalog =
-                        new NetworkPathCatalog(context);
-                for (NetworkPathCatalog.Path path : catalog.snapshot()) {
-                    if ("wifi-direct".equals(path.kind)) {
-                        selected = path.network;
-                        break;
+            if (ipv4 != null) {
+                try {
+                    NetworkPathCatalog catalog = new NetworkPathCatalog(context);
+                    for (NetworkPathCatalog.Path path : catalog.snapshot()) {
+                        if ("wifi-direct".equals(path.kind) && path.canRouteTo(ipv4)) {
+                            selected = path.network;
+                            break;
+                        }
                     }
-                }
-            } catch (Exception ignored) {}
+                } catch (Exception ignored) {}
+            }
 
             synchronized (WifiDirectPathManager.this) {
+                if (closed) return;
                 currentNetwork = selected;
                 currentPeerIpv4 = ipv4;
             }
@@ -242,21 +243,24 @@ public final class WifiDirectPathManager implements AutoCloseable {
     }
 
     private void clearCurrentPath() {
+        boolean wasConnected;
         synchronized (this) {
+            wasConnected = currentNetwork != null || currentPeerIpv4 != null;
             currentNetwork = null;
             currentPeerIpv4 = null;
         }
-        if (listener != null) listener.onDisconnected();
+        if (wasConnected && listener != null) listener.onDisconnected();
     }
 
-    private WifiP2pManager.ActionListener actionListener(
-            final String operation) {
+    private WifiP2pManager.ActionListener actionListener(final String operation) {
         return new WifiP2pManager.ActionListener() {
             @Override public void onSuccess() {}
 
             @Override public void onFailure(int reason) {
-                notifyError(new IllegalStateException(
-                        operation + " failed, reason=" + reason));
+                if (!closed) {
+                    notifyError(new IllegalStateException(
+                            operation + " failed, reason=" + reason));
+                }
             }
         };
     }
@@ -271,19 +275,22 @@ public final class WifiDirectPathManager implements AutoCloseable {
         closed = true;
         started = false;
 
-        try {
-            if (serviceRequest != null) {
-                manager.removeServiceRequest(
-                        channel, serviceRequest, null);
+        if (channel != null) {
+            try { manager.stopPeerDiscovery(channel, null); } catch (Exception ignored) {}
+            try {
+                if (serviceRequest != null) {
+                    manager.removeServiceRequest(channel, serviceRequest, null);
+                }
+                manager.clearServiceRequests(channel, null);
+                manager.clearLocalServices(channel, null);
+            } catch (Exception ignored) {}
+            if (Build.VERSION.SDK_INT >= 27) {
+                try { channel.close(); } catch (Exception ignored) {}
             }
-            manager.clearServiceRequests(channel, null);
-            manager.clearLocalServices(channel, null);
-        } catch (Exception ignored) {}
+        }
 
         if (receiver != null) {
-            try {
-                context.unregisterReceiver(receiver);
-            } catch (Exception ignored) {}
+            try { context.unregisterReceiver(receiver); } catch (Exception ignored) {}
             receiver = null;
         }
 

@@ -10,21 +10,24 @@ import com.jeevesh415.blutoothconnector.protocol.Frame;
 import com.jeevesh415.blutoothconnector.protocol.Protocol;
 import com.jeevesh415.blutoothconnector.security.SessionAuthenticator;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 public final class MultiDeviceManager implements AutoCloseable {
@@ -51,27 +54,29 @@ public final class MultiDeviceManager implements AutoCloseable {
     private final BluetoothTransport transport;
     private final BluetoothCapabilityProfile bluetoothCapabilities;
     private final Context bulkContext;
+    private final Object admissionLock = new Object();
     private final Map<String, DeviceSession> sessions = new ConcurrentHashMap<>();
     private final Map<String, BluetoothDevice> knownDevices = new ConcurrentHashMap<>();
     private final Map<String, Integer> retryAttempts = new ConcurrentHashMap<>();
     private final Map<String, Boolean> connecting = new ConcurrentHashMap<>();
-    private final ScheduledExecutorService scheduler =
-            Executors.newScheduledThreadPool(2);
-    private final ThreadPoolExecutor bulkExecutor =
-            new ThreadPoolExecutor(
-                    MAX_CONCURRENT_BULK_TRANSFERS,
-                    MAX_CONCURRENT_BULK_TRANSFERS,
-                    0L,
-                    TimeUnit.MILLISECONDS,
-                    new ArrayBlockingQueue<>(MAX_QUEUED_BULK_TRANSFERS),
-                    task -> {
-                        Thread thread = new Thread(task, "bulk-transfer");
-                        thread.setDaemon(true);
-                        return thread;
-                    },
-                    new ThreadPoolExecutor.AbortPolicy());
-    private final CopyOnWriteArrayList<Listener> listeners =
-            new CopyOnWriteArrayList<>();
+    private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2, runnable -> {
+        Thread t = new Thread(runnable, "hive-peer-scheduler");
+        t.setDaemon(true);
+        return t;
+    });
+    private final ThreadPoolExecutor bulkExecutor = new ThreadPoolExecutor(
+            MAX_CONCURRENT_BULK_TRANSFERS,
+            MAX_CONCURRENT_BULK_TRANSFERS,
+            0L,
+            TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(MAX_QUEUED_BULK_TRANSFERS),
+            task -> {
+                Thread thread = new Thread(task, "bulk-transfer");
+                thread.setDaemon(true);
+                return thread;
+            },
+            new ThreadPoolExecutor.AbortPolicy());
+    private final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
     private volatile boolean closed;
 
     public MultiDeviceManager(Context context, BluetoothAdapter adapter, Listener listener) {
@@ -122,30 +127,32 @@ public final class MultiDeviceManager implements AutoCloseable {
 
     public void connect(BluetoothDevice device) {
         if (closed || device == null) return;
-        if (sessions.size() >= MAX_CLASSIC_PEERS
-                && !sessions.containsKey(device.getAddress())) {
-            throw new IllegalStateException(
-                    "Application peer limit reached: " + MAX_CLASSIC_PEERS);
-        }
-
         String address = device.getAddress();
-        knownDevices.put(address, device);
-        retryAttempts.remove(address);
-        if (connecting.putIfAbsent(address, Boolean.TRUE) == null) {
-            transport.connect(device);
+        synchronized (admissionLock) {
+            if (closed) return;
+            if (sessions.size() >= MAX_CLASSIC_PEERS && !sessions.containsKey(address)) {
+                throw new IllegalStateException("Application peer limit reached: " + MAX_CLASSIC_PEERS);
+            }
+            knownDevices.put(address, device);
+            retryAttempts.remove(address);
+            if (connecting.putIfAbsent(address, Boolean.TRUE) == null) {
+                transport.connect(device);
+            }
         }
     }
 
     public void connectAll(Collection<BluetoothDevice> devices) {
-        int budget = MAX_CLASSIC_PEERS - sessions.size();
+        if (closed || devices == null) return;
+        int budget = Math.max(0, MAX_CLASSIC_PEERS - sessions.size());
         int started = 0;
-        if (devices == null) return;
-
         for (BluetoothDevice device : devices) {
             if (started >= budget) break;
-            if (device != null && !sessions.containsKey(device.getAddress())) {
-                connect(device);
-                started++;
+            if (device != null) {
+                String addr = device.getAddress();
+                if (!sessions.containsKey(addr) && !connecting.containsKey(addr)) {
+                    connect(device);
+                    started++;
+                }
             }
         }
     }
@@ -155,14 +162,64 @@ public final class MultiDeviceManager implements AutoCloseable {
     }
 
     public DeviceSession session(String address) {
-        return sessions.get(address);
+        return address == null ? null : sessions.get(address);
+    }
+
+    public void updateAuthenticatedCapabilities(DeviceSession session, Frame frame) {
+        if (session == null || frame == null || !session.authenticated) return;
+        List<BulkEndpointInfo> parsed = new ArrayList<>();
+        JSONArray endpoints = frame.payload.optJSONArray("bulkEndpoints");
+        if (endpoints != null) {
+            for (int i = 0; i < endpoints.length() && parsed.size() < MAX_BULK_ENDPOINTS_PER_PEER; i++) {
+                JSONObject item = endpoints.optJSONObject(i);
+                if (item == null) continue;
+                try {
+                    BulkEndpointInfo endpoint = BulkEndpointInfo.fromJson(item);
+                    if (endpoint.tokenBase64 == null || endpoint.tokenBase64.isEmpty()) {
+                        continue;
+                    }
+                    if (BluetoothL2capBulkTransport.TRANSPORT.equals(endpoint.transport)) {
+                        if (endpoint.psm < 1 || endpoint.psm > 65535) continue;
+                    } else {
+                        if (endpoint.host == null || endpoint.host.isEmpty() || endpoint.port < 1) {
+                            continue;
+                        }
+                    }
+                    parsed.add(endpoint);
+                } catch (Exception ignored) {
+                    // Skip malformed endpoint entries.
+                }
+            }
+        }
+        session.bulkEndpoints.clear();
+        session.bulkEndpoints.addAll(parsed);
+    }
+
+    public void updateAuthenticatedPong(DeviceSession session, Frame frame) {
+        if (session == null || frame == null || !session.authenticated) return;
+        long sent = frame.payload.optLong("t0", 0);
+        if (sent != 0 && sent == session.lastPingSentNs) {
+            session.lastPingSentNs = 0L;
+            long rttNanos = System.nanoTime() - sent;
+            long rttMs = rttNanos / 1_000_000L;
+            if (rttMs >= 0 && rttMs < 300_000L) {
+                session.metrics.observe(rttMs);
+                BluetoothL2capBulkTransport.observeRtt(session.address(), rttNanos);
+            }
+        }
     }
 
     public void transferFile(String address, File file, TransferListener listener) {
-        if (file == null || !file.isFile()) {
+        if (closed) {
+            if (listener != null) {
+                listener.onError(sessions.get(address), new IOException("Manager closed"));
+            }
+            return;
+        }
+        if (file == null || !file.isFile() || file.length() <= 0L) {
             if (listener != null) {
                 listener.onError(sessions.get(address),
-                        new IllegalArgumentException("Not a readable file"));
+                        new IllegalArgumentException("File is missing or empty"));
             }
             return;
         }
@@ -170,8 +227,7 @@ public final class MultiDeviceManager implements AutoCloseable {
         DeviceSession session = sessions.get(address);
         if (session == null) {
             if (listener != null) {
-                listener.onError(null,
-                        new IllegalStateException("Device not connected: " + address));
+                listener.onError(null, new IllegalStateException("Device not connected: " + address));
             }
             return;
         }
@@ -179,83 +235,78 @@ public final class MultiDeviceManager implements AutoCloseable {
         try {
             bulkExecutor.execute(() -> {
                 try {
-                    List<BulkEndpointInfo> endpoints =
-                        new ArrayList<>(session.bulkEndpoints);
-                if (endpoints.isEmpty()) {
-                    throw new IllegalStateException("No bulk endpoint advertised");
-                }
-
-                // Prefer the native Bluetooth LE L2CAP CoC bulk plane. This keeps
-                // large transfers on Bluetooth instead of serializing them through
-                // the RFCOMM control stream. TCP/Wi-Fi paths remain an explicit
-                // fallback/aggregation path when L2CAP is unavailable.
-                BulkEndpointInfo bluetooth = null;
-                for (BulkEndpointInfo endpoint : endpoints) {
-                    if (BluetoothL2capBulkTransport.TRANSPORT.equals(
-                            endpoint.transport)
-                            && endpoint.psm > 0
-                            && endpoint.tokenBase64 != null
-                            && !endpoint.tokenBase64.isEmpty()) {
-                        bluetooth = endpoint;
-                        break;
+                    List<BulkEndpointInfo> endpoints = new ArrayList<>(session.bulkEndpoints);
+                    if (endpoints.isEmpty()) {
+                        throw new IllegalStateException("No bulk endpoint advertised");
                     }
-                }
 
-                if (bluetooth != null) {
-                    byte[] token = BulkTransferProtocol.decodeToken(
-                            bluetooth.tokenBase64);
+                    BulkEndpointInfo bluetooth = null;
+                    List<BulkEndpointInfo> tcpEndpoints = new ArrayList<>();
+                    for (BulkEndpointInfo endpoint : endpoints) {
+                        if (BluetoothL2capBulkTransport.TRANSPORT.equals(endpoint.transport)) {
+                            if (bluetooth == null
+                                    && endpoint.psm > 0
+                                    && endpoint.psm <= 65535
+                                    && endpoint.tokenBase64 != null
+                                    && !endpoint.tokenBase64.isEmpty()) {
+                                bluetooth = endpoint;
+                            }
+                        } else {
+                            tcpEndpoints.add(endpoint);
+                        }
+                    }
+
+                    Exception l2capFailure = null;
+                    if (bluetooth != null) {
+                        byte[] token = BulkTransferProtocol.decodeToken(bluetooth.tokenBase64);
+                        try {
+                            long bytes = BluetoothL2capBulkTransport.send(
+                                    session.device, bluetooth.psm, token, file);
+                            if (listener != null) listener.onComplete(session, bytes);
+                            return;
+                        } catch (Exception bluetoothError) {
+                            l2capFailure = bluetoothError;
+                        } finally {
+                            Arrays.fill(token, (byte) 0);
+                        }
+                    }
+
+                    if (tcpEndpoints.isEmpty()) {
+                        if (l2capFailure != null) throw l2capFailure;
+                        throw new IllegalStateException("No usable bulk transport endpoint");
+                    }
                     try {
-                        long bytes = BluetoothL2capBulkTransport.send(
-                                session.device,
-                                bluetooth.psm,
-                                token,
-                                file);
+                        long bytes = MultipathFileTransfer.send(bulkContext, file, tcpEndpoints, 4);
                         if (listener != null) listener.onComplete(session, bytes);
-                        return;
-                    } catch (Exception bluetoothError) {
-                        // Fall through to the existing adaptive local-network
-                        // multipath scheduler instead of losing the transfer.
-                    } finally {
-                        java.util.Arrays.fill(token, (byte) 0);
+                    } catch (Exception tcpError) {
+                        if (l2capFailure != null) {
+                            tcpError.addSuppressed(l2capFailure);
+                        }
+                        throw tcpError;
                     }
-                }
-
-                long bytes = MultipathFileTransfer.send(
-                        bulkContext, file, endpoints, 4);
-                if (listener != null) listener.onComplete(session, bytes);
                 } catch (Exception error) {
                     if (listener != null) listener.onError(session, error);
                 }
             });
         } catch (RejectedExecutionException saturated) {
             if (listener != null) {
-                listener.onError(
-                        session,
-                        new IllegalStateException(
-                                "Bulk-transfer queue is full; retry after an active transfer finishes",
-                                saturated));
+                listener.onError(session, new IllegalStateException(
+                        "Bulk-transfer queue is full; retry after an active transfer finishes",
+                        saturated));
             }
         }
     }
 
-    /**
-     * Restarts the RFCOMM session for a peer after an explicit local identity-pin
-     * reset. The normal retry/backoff path is retained.
-     */
     public void reconnect(String address) {
         if (closed || address == null || address.isEmpty()) return;
+        retryAttempts.remove(address);
         DeviceSession current = sessions.get(address);
         if (current != null) {
-            closeSession(
-                    current,
-                    new java.io.IOException(
-                            "Peer identity pin was reset; reconnecting"));
+            closeSession(current, new IOException("Peer identity pin was reset; reconnecting"));
             return;
         }
-
         BluetoothDevice device = knownDevices.get(address);
-        if (device != null
-                && connecting.putIfAbsent(address, Boolean.TRUE) == null) {
+        if (device != null && connecting.putIfAbsent(address, Boolean.TRUE) == null) {
             transport.connect(device);
         }
     }
@@ -265,21 +316,14 @@ public final class MultiDeviceManager implements AutoCloseable {
         if (session == null) {
             throw new IllegalStateException("Device not connected: " + address);
         }
-        session.connection.send(frame);
-        session.lastTxMs = System.currentTimeMillis();
+        session.sendFrame(frame);
     }
 
     public void broadcast(Frame frame) {
         for (DeviceSession session : sessions.values()) {
+            if (!session.authenticated) continue;
             try {
-                Frame perSession = new Frame(
-                        frame.version,
-                        frame.type,
-                        session.nextSequence(),
-                        frame.timestampMs,
-                        frame.payload);
-                session.connection.send(perSession);
-                session.lastTxMs = System.currentTimeMillis();
+                session.sendSequenced(frame.version, frame.type, frame.timestampMs, frame.payload);
             } catch (Exception e) {
                 closeSession(session, e);
             }
@@ -289,125 +333,95 @@ public final class MultiDeviceManager implements AutoCloseable {
     @SuppressLint("MissingPermission")
     private void attach(BluetoothDevice device, BluetoothSocket socket, boolean incoming) {
         final String address = device.getAddress();
-        knownDevices.put(address, device);
-        connecting.remove(address);
+        if (!incoming) {
+            connecting.remove(address);
+        }
 
         if (incoming && device.getBondState() != BluetoothDevice.BOND_BONDED) {
-            try { socket.close(); } catch (Exception ignored) {}
-            notifyConnectError(
-                    device,
-                    new SecurityException("Unpaired incoming Bluetooth device rejected"));
+            closeAndForget(address, socket);
+            notifyConnectError(device, new SecurityException("Unpaired incoming Bluetooth device rejected"));
             return;
         }
 
-        if (sessions.size() >= MAX_CLASSIC_PEERS
-                && !sessions.containsKey(address)) {
-            try { socket.close(); } catch (Exception ignored) {}
-            retryLater(device);
-            return;
-        }
-
-        DeviceSession old = sessions.get(address);
-        if (old != null) {
-            if (old.socket == socket) {
+        final DeviceSession[] sessionHolder = new DeviceSession[1];
+        final FramedConnection[] connHolder = new FramedConnection[1];
+        synchronized (admissionLock) {
+            if (closed) {
+                closeAndForget(address, socket);
                 return;
             }
-            long ageMs = System.currentTimeMillis() - old.lastRxMs;
-            if (old.socket != null && old.socket.isConnected() && ageMs < DEAD_AFTER_MS) {
-                // Keep the healthy active session alive instead of ping-ponging.
-                try { socket.close(); } catch (Exception ignored) {}
+            if (sessions.size() >= MAX_CLASSIC_PEERS && !sessions.containsKey(address)) {
+                closeAndForget(address, socket);
+                retryLater(device);
                 return;
             }
-            sessions.remove(address, old);
-            try { old.connection.close(); } catch (Exception ignored) {}
+            DeviceSession old = sessions.get(address);
+            if (old != null) {
+                if (old.socket == socket) {
+                    return;
+                }
+                long ageMs = System.currentTimeMillis() - old.lastRxMs;
+                if (old.socket != null && old.socket.isConnected() && ageMs < DEAD_AFTER_MS) {
+                    closeQuietly(socket);
+                    return;
+                }
+                sessions.remove(address, old);
+                try { old.connection.close(); } catch (Exception ignored) {}
+                transport.forgetSocket(address, old.socket);
+            }
+
+            try {
+                connHolder[0] = new FramedConnection(
+                        socket.getInputStream(),
+                        socket.getOutputStream(),
+                        new FramedConnection.Listener() {
+                            @Override public void onFrame(Frame frame) {
+                                DeviceSession current = sessions.get(address);
+                                if (current == null || current != sessionHolder[0]) return;
+                                if (frame.sequence <= 0 || frame.sequence <= current.lastRxSequence) {
+                                    // Allow non-authenticated handshake frames only at strictly advancing seq >= 0
+                                    if (!Protocol.HELLO.equals(frame.type)
+                                            && !Protocol.AUTH.equals(frame.type)
+                                            && !Protocol.AUTH_OK.equals(frame.type)) {
+                                        return;
+                                    }
+                                    if (frame.sequence < current.lastRxSequence) return;
+                                }
+                                if (frame.sequence > current.lastRxSequence) {
+                                    current.lastRxSequence = frame.sequence;
+                                }
+                                current.lastRxMs = System.currentTimeMillis();
+                                notifyFrame(current, frame);
+                            }
+
+                            @Override public void onClosed(Exception error) {
+                                DeviceSession current = sessionHolder[0];
+                                if (current != null && sessions.remove(address, current)) {
+                                    BluetoothL2capBulkTransport.forgetPeer(address);
+                                    transport.forgetSocket(address, socket);
+                                    current.state = DeviceSession.State.RECONNECTING;
+                                    notifyDisconnected(current, error);
+                                    retryLater(device);
+                                }
+                            }
+                        });
+
+                DeviceSession session = new DeviceSession(device, socket, connHolder[0]);
+                sessionHolder[0] = session;
+                knownDevices.put(address, device);
+                sessions.put(address, session);
+                retryAttempts.remove(address);
+            } catch (Exception e) {
+                closeAndForget(address, socket);
+                retryLater(device);
+                notifyConnectError(device, e);
+                return;
+            }
         }
 
+        DeviceSession session = sessionHolder[0];
         try {
-            final FramedConnection[] holder = new FramedConnection[1];
-            final DeviceSession[] sessionHolder = new DeviceSession[1];
-            holder[0] = new FramedConnection(
-                    socket.getInputStream(),
-                    socket.getOutputStream(),
-                    new FramedConnection.Listener() {
-                        @Override public void onFrame(Frame frame) {
-                            DeviceSession current = sessions.get(address);
-                            if (current == null) return;
-
-                            if (frame.sequence < current.lastRxSequence) return;
-                            if (frame.sequence > current.lastRxSequence) {
-                                current.lastRxSequence = frame.sequence;
-                            }
-                            current.lastRxMs = System.currentTimeMillis();
-
-                            if (Protocol.CAPABILITIES.equals(frame.type)) {
-                                current.bulkEndpoints.clear();
-                                org.json.JSONArray endpoints =
-                                        frame.payload.optJSONArray("bulkEndpoints");
-                                if (endpoints != null) {
-                                    int accepted = 0;
-                                    for (int i = 0;
-                                            i < endpoints.length()
-                                                    && accepted < MAX_BULK_ENDPOINTS_PER_PEER;
-                                            i++) {
-                                        org.json.JSONObject item =
-                                                endpoints.optJSONObject(i);
-                                        if (item == null) continue;
-                                        try {
-                                            BulkEndpointInfo endpoint =
-                                                    BulkEndpointInfo.fromJson(item);
-                                            if (endpoint.host == null
-                                                    || endpoint.host.isEmpty()
-                                                    || endpoint.port < 1
-                                                    || endpoint.tokenBase64 == null
-                                                    || endpoint.tokenBase64.isEmpty()) {
-                                                continue;
-                                            }
-                                            current.bulkEndpoints.add(endpoint);
-                                            accepted++;
-                                        } catch (Exception ignored) {
-                                            // Ignore one malformed endpoint.
-                                        }
-                                    }
-                                }
-                            }
-
-                            if (Protocol.PONG.equals(frame.type)) {
-                                long sent = frame.payload.optLong("t0", 0);
-                                if (sent == current.lastPingSentNs && sent != 0) {
-                                    long rttNanos = System.nanoTime() - sent;
-                                    long rttMs = rttNanos / 1_000_000L;
-                                    if (rttMs >= 0 && rttMs < 300_000) {
-                                        current.metrics.observe(rttMs);
-                                        BluetoothL2capBulkTransport.observeRtt(
-                                                address, rttNanos);
-                                    }
-                                }
-                            }
-
-                            notifyFrame(current, frame);
-                        }
-
-                        @Override public void onClosed(Exception error) {
-                            DeviceSession current = sessionHolder[0];
-                            if (current != null
-                                    && sessions.remove(address, current)) {
-                                BluetoothL2capBulkTransport.forgetPeer(address);
-                                transport.forgetSocket(address, socket);
-                                current.state =
-                                        DeviceSession.State.RECONNECTING;
-                                notifyDisconnected(current, error);
-                                retryLater(device);
-                            }
-                        }
-                    });
-
-            DeviceSession session =
-                    new DeviceSession(device, socket, holder[0]);
-            sessionHolder[0] = session;
-            sessions.put(address, session);
-            retryAttempts.remove(address);
-            holder[0].startReader();
-
+            connHolder[0].startReader();
             JSONObject hello = new JSONObject()
                     .put("role", "peer")
                     .put("bluetooth", bluetoothCapabilities.toJson())
@@ -415,56 +429,51 @@ public final class MultiDeviceManager implements AutoCloseable {
                     .put("device", safeName(device));
 
             if (bulkContext != null) {
-                hello.put(
-                        "identityKey",
-                        SessionAuthenticator.publicKeyBase64(bulkContext));
-                hello.put(
-                        "authNonce",
-                        java.util.Base64.getEncoder()
-                                .encodeToString(session.localAuthNonce));
+                hello.put("identityKey", SessionAuthenticator.publicKeyBase64(bulkContext));
+                hello.put("authNonce", java.util.Base64.getEncoder().encodeToString(session.localAuthNonce));
             }
-
-            holder[0].send(new Frame(
-                    Protocol.VERSION,
-                    Protocol.HELLO,
-                    session.nextSequence(),
-                    System.currentTimeMillis(),
-                    hello));
-
+            session.sendSequenced(Protocol.VERSION, Protocol.HELLO, System.currentTimeMillis(), hello);
             notifyConnected(session);
         } catch (Exception e) {
-            try { socket.close(); } catch (Exception ignored) {}
-            transport.forgetSocket(address, socket);
-            connecting.remove(address);
-            retryLater(device);
+            if (sessions.remove(address, session)) {
+                try { connHolder[0].close(); } catch (Exception ignored) {}
+                closeAndForget(address, socket);
+                retryLater(device);
+            } else {
+                closeAndForget(address, socket);
+            }
             notifyConnectError(device, e);
+        }
+    }
+
+    private void closeAndForget(String address, BluetoothSocket socket) {
+        closeQuietly(socket);
+        transport.forgetSocket(address, socket);
+    }
+
+    private static void closeQuietly(BluetoothSocket socket) {
+        if (socket != null) {
+            try { socket.close(); } catch (IOException ignored) {}
         }
     }
 
     private void healthTick() {
         if (closed) return;
         long now = System.currentTimeMillis();
-
         for (DeviceSession session : sessions.values()) {
             if (now - session.lastRxMs > DEAD_AFTER_MS) {
-                closeSession(
-                        session,
-                        new java.io.IOException("Peer heartbeat timeout"));
+                closeSession(session, new IOException("Peer heartbeat timeout"));
                 continue;
             }
-
             if (!session.authenticated) continue;
-
             try {
                 long t0 = System.nanoTime();
                 session.lastPingSentNs = t0;
-                session.connection.send(new Frame(
+                session.sendSequenced(
                         Protocol.VERSION,
                         Protocol.PING,
-                        session.nextSequence(),
                         now,
-                        new JSONObject().put("t0", t0)));
-                session.lastTxMs = now;
+                        new JSONObject().put("t0", t0));
             } catch (Exception e) {
                 closeSession(session, e);
             }
@@ -487,19 +496,19 @@ public final class MultiDeviceManager implements AutoCloseable {
         if (closed || device == null) return;
         String address = device.getAddress();
         int attempt = retryAttempts.merge(address, 1, Integer::sum);
-        if (attempt > MAX_RETRY_ATTEMPTS) {
-            // Stop hammering the Bluetooth radio so manual pairing/connections stay reliable.
-            return;
-        }
+        if (attempt > MAX_RETRY_ATTEMPTS) return;
         long delay = Math.min(30L, 3L << Math.min(attempt - 1, 4));
-
-        scheduler.schedule(() -> {
-            if (!closed
-                    && !sessions.containsKey(address)
-                    && connecting.putIfAbsent(address, Boolean.TRUE) == null) {
-                transport.connect(device);
-            }
-        }, delay, TimeUnit.SECONDS);
+        try {
+            scheduler.schedule(() -> {
+                if (!closed
+                        && !sessions.containsKey(address)
+                        && connecting.putIfAbsent(address, Boolean.TRUE) == null) {
+                    transport.connect(device);
+                }
+            }, delay, TimeUnit.SECONDS);
+        } catch (RejectedExecutionException ignored) {
+            // Manager closed concurrently.
+        }
     }
 
     private void notifyConnected(DeviceSession session) {
@@ -538,11 +547,18 @@ public final class MultiDeviceManager implements AutoCloseable {
 
     @Override
     public void close() {
-        closed = true;
+        synchronized (admissionLock) {
+            closed = true;
+        }
         scheduler.shutdownNow();
         bulkExecutor.shutdownNow();
-        transport.close();
+        for (DeviceSession session : sessions.values()) {
+            BluetoothL2capBulkTransport.forgetPeer(session.address());
+            session.state = DeviceSession.State.CLOSED;
+            try { session.connection.close(); } catch (Exception ignored) {}
+        }
         sessions.clear();
+        transport.close();
         knownDevices.clear();
         retryAttempts.clear();
         connecting.clear();

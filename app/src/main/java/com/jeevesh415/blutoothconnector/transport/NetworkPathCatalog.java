@@ -41,7 +41,7 @@ public final class NetworkPathCatalog {
          */
         public boolean canRouteTo(String host) {
             if (host == null || host.isEmpty()) return false;
-            if (linkProperties == null) return true;
+            if (linkProperties == null) return false;
             try {
                 InetAddress address = InetAddress.getByName(host);
                 for (RouteInfo route : linkProperties.getRoutes()) {

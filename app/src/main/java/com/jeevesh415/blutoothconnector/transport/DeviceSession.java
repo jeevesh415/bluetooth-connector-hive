@@ -3,6 +3,8 @@ package com.jeevesh415.blutoothconnector.transport;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothSocket;
 
+import com.jeevesh415.blutoothconnector.protocol.ControlReplayGuard;
+import com.jeevesh415.blutoothconnector.protocol.Frame;
 import com.jeevesh415.blutoothconnector.security.SessionAuthenticator;
 
 import java.security.SecureRandom;
@@ -22,6 +24,7 @@ public final class DeviceSession {
     public final List<BulkEndpointInfo> bulkEndpoints = new CopyOnWriteArrayList<>();
 
     private final AtomicLong txSequence = new AtomicLong(0);
+    public final Object txLock = new Object();
     public final Object commandLock = new Object();
 
     public final byte[] localAuthNonce =
@@ -41,11 +44,10 @@ public final class DeviceSession {
     public volatile long lastRxSequence = Long.MIN_VALUE;
     public volatile int reconnectAttempt;
     /** Rejects replayed or out-of-order authenticated control frames. */
-    public final com.jeevesh415.blutoothconnector.protocol.ControlReplayGuard replayGuard =
-            new com.jeevesh415.blutoothconnector.protocol.ControlReplayGuard();
+    public final ControlReplayGuard replayGuard = new ControlReplayGuard();
 
     public DeviceSession(BluetoothDevice device, BluetoothSocket socket,
-                          FramedConnection connection) {
+                         FramedConnection connection) {
         this.device = device;
         this.socket = socket;
         this.connection = connection;
@@ -56,6 +58,28 @@ public final class DeviceSession {
 
     public long nextSequence() {
         return txSequence.incrementAndGet();
+    }
+
+    /** Sends a frame while keeping sequence allocation and socket write ordered together. */
+    public void sendFrame(Frame frame) throws Exception {
+        synchronized (txLock) {
+            connection.send(frame);
+            lastTxMs = System.currentTimeMillis();
+        }
+    }
+
+    /** Allocates a fresh sequence number and sends the frame atomically on the TX lane. */
+    public long sendSequenced(
+            int version,
+            String type,
+            long timestampMs,
+            org.json.JSONObject payload) throws Exception {
+        synchronized (txLock) {
+            long seq = nextSequence();
+            connection.send(new Frame(version, type, seq, timestampMs, payload));
+            lastTxMs = System.currentTimeMillis();
+            return seq;
+        }
     }
 
     public String address() { return device.getAddress(); }

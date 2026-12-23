@@ -139,7 +139,24 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
                     @Override public void onRemoveStream(MediaStream stream) {}
 
                     @Override public void onDataChannel(DataChannel channel) {
-                        controlChannel = channel;
+                        if (channel == null || !"control".equals(channel.label())) {
+                            if (channel != null) {
+                                try { channel.close(); channel.dispose(); } catch (Exception ignored) {}
+                            }
+                            return;
+                        }
+                        DataChannel previous;
+                        synchronized (LowLatencyRtcEngine.this) {
+                            if (closed.get()) {
+                                try { channel.close(); channel.dispose(); } catch (Exception ignored) {}
+                                return;
+                            }
+                            previous = controlChannel;
+                            controlChannel = channel;
+                        }
+                        if (previous != null && previous != channel) {
+                            try { previous.unregisterObserver(); previous.close(); previous.dispose(); } catch (Exception ignored) {}
+                        }
                         channel.registerObserver(controlObserver());
                         listener.onState("control-channel:" + channel.state());
                     }
@@ -166,8 +183,6 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
                     @Override public void onStandardizedIceConnectionChange(
                             PeerConnection.IceConnectionState state) {}
 
-
-
                     @Override public void onRenegotiationNeeded() {}
 
                     @Override public void onTrack(RtpTransceiver transceiver) {
@@ -181,7 +196,6 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
 
                     @Override public void onIceCandidatesRemoved(
                             IceCandidate[] candidates) {}
-
                 });
 
         if (peer == null) {
@@ -194,8 +208,6 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
     private DataChannel.Observer controlObserver() {
         return new DataChannel.Observer() {
             @Override public void onBufferedAmountChange(long amount) {
-                // A prior send may have been rejected because the native
-                // DataChannel buffer was full. Retry queued commands when it drains.
                 flushPendingControl();
             }
 
@@ -205,6 +217,11 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
 
             @Override public void onMessage(DataChannel.Buffer buffer) {
                 try {
+                    if (buffer == null || buffer.binary || buffer.data == null) return;
+                    if (buffer.data.remaining() > 8192) {
+                        listener.onError(new IllegalArgumentException("Incoming control message too large"));
+                        return;
+                    }
                     java.nio.ByteBuffer data = buffer.data;
                     byte[] bytes = new byte[data.remaining()];
                     data.get(bytes);
@@ -222,22 +239,18 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
     }
 
     public synchronized void addMicrophone() {
-        if (audioTrack != null) return;
+        if (closed.get() || audioTrack != null) return;
         MediaConstraints constraints = new MediaConstraints();
         audioSource = factory.createAudioSource(constraints);
         audioTrack = factory.createAudioTrack("mic", audioSource);
         peer.addTrack(audioTrack);
     }
 
-    /**
-     * Capture the Android display through the user-authorized MediaProjection token.
-     * Hardware encoding is selected by WebRTC's encoder factory when available.
-     */
     public synchronized void startScreen(Intent projectionData,
                                           int width,
                                           int height,
                                           int fps) {
-        if (screenCapturer != null) return;
+        if (closed.get() || screenCapturer != null || cameraCapturer != null) return;
         if (projectionData == null) throw new IllegalArgumentException("projectionData");
 
         videoSource = factory.createVideoSource(true);
@@ -269,7 +282,7 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
      * Mutually exclusive with screen capture on the single outgoing video track.
      */
     public synchronized void startCamera(boolean preferBack, int width, int height, int fps) {
-        if (cameraCapturer != null || screenCapturer != null) return;
+        if (closed.get() || cameraCapturer != null || screenCapturer != null) return;
         Camera2Enumerator enumerator = new Camera2Enumerator(context);
         String chosen = null;
         for (String name : enumerator.getDeviceNames()) {
@@ -306,19 +319,14 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
     }
 
     public synchronized void switchCamera() {
-        if (cameraCapturer != null) {
+        if (!closed.get() && cameraCapturer != null) {
             cameraCapturer.switchCamera(null);
         }
     }
 
     public synchronized void createControlChannel() {
-        if (controlChannel != null) return;
+        if (closed.get() || controlChannel != null) return;
         DataChannel.Init init = new DataChannel.Init();
-        // ControlReplayGuard enforces strictly increasing sequence numbers.
-        // An unordered/partially reliable channel can reorder or drop taps and
-        // swipes, making that strict guard reject legitimate user actions.
-        // Keep command delivery ordered and reliable; latency-sensitive media
-        // remains on SRTP rather than this command channel.
         init.ordered = true;
         controlChannel = peer.createDataChannel("control", init);
         controlChannel.registerObserver(controlObserver());
@@ -327,6 +335,9 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
 
     public synchronized void sendControl(String message) {
         if (closed.get() || message == null) return;
+        if (message.length() > 8192) {
+            throw new IllegalArgumentException("Control message too large");
+        }
         byte[] bytes = message.getBytes(java.nio.charset.StandardCharsets.UTF_8);
         if (bytes.length > 8192) {
             throw new IllegalArgumentException("Control message too large");
@@ -356,7 +367,8 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
     }
 
     private synchronized void flushPendingControl() {
-        if (controlChannel == null
+        if (closed.get()
+                || controlChannel == null
                 || controlChannel.state() != DataChannel.State.OPEN) return;
 
         while (!pendingControl.isEmpty()) {
@@ -372,20 +384,22 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
     }
 
     public synchronized void createOffer() {
+        if (closed.get()) return;
         peer.createOffer(new SdpObserverAdapter() {
             @Override public void onCreateSuccess(SessionDescription description) {
+                if (closed.get()) return;
                 peer.setLocalDescription(new SdpObserverAdapter() {
                     @Override public void onSetSuccess() {
                         signalLocalDescription(
                                 () -> listener.onLocalOffer(description.description));
                     }
                     @Override public void onSetFailure(String error) {
-                        listener.onError(new IllegalStateException(error));
+                        if (!closed.get()) listener.onError(new IllegalStateException(error));
                     }
                 }, description);
             }
             @Override public void onCreateFailure(String error) {
-                listener.onError(new IllegalStateException(error));
+                if (!closed.get()) listener.onError(new IllegalStateException(error));
             }
         }, new MediaConstraints());
     }
@@ -395,26 +409,28 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
         if (closed.get()) return;
         peer.setRemoteDescription(new SdpObserverAdapter() {
             @Override public void onSetSuccess() {
+                if (closed.get()) return;
                 markRemoteDescriptionApplied();
                 peer.createAnswer(new SdpObserverAdapter() {
                     @Override public void onCreateSuccess(SessionDescription description) {
+                        if (closed.get()) return;
                         peer.setLocalDescription(new SdpObserverAdapter() {
                             @Override public void onSetSuccess() {
                                 signalLocalDescription(
                                         () -> listener.onLocalAnswer(description.description));
                             }
                             @Override public void onSetFailure(String error) {
-                                listener.onError(new IllegalStateException(error));
+                                if (!closed.get()) listener.onError(new IllegalStateException(error));
                             }
                         }, description);
                     }
                     @Override public void onCreateFailure(String error) {
-                        listener.onError(new IllegalStateException(error));
+                        if (!closed.get()) listener.onError(new IllegalStateException(error));
                     }
                 }, new MediaConstraints());
             }
             @Override public void onSetFailure(String error) {
-                listener.onError(new IllegalStateException(error));
+                if (!closed.get()) listener.onError(new IllegalStateException(error));
             }
         }, new SessionDescription(SessionDescription.Type.OFFER, sdp));
     }
@@ -424,18 +440,23 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
         if (closed.get()) return;
         peer.setRemoteDescription(new SdpObserverAdapter() {
             @Override public void onSetSuccess() {
+                if (closed.get()) return;
                 markRemoteDescriptionApplied();
                 listener.onState("remote-answer-applied");
             }
             @Override public void onSetFailure(String error) {
-                listener.onError(new IllegalStateException(error));
+                if (!closed.get()) listener.onError(new IllegalStateException(error));
             }
         }, new SessionDescription(SessionDescription.Type.ANSWER, sdp));
     }
 
     public synchronized void addIce(String sdpMid, int sdpMLineIndex, String candidate) {
         if (closed.get()) return;
+        if (sdpMid == null || sdpMid.isEmpty() || sdpMLineIndex < 0) {
+            throw new IllegalArgumentException("Invalid ICE candidate media line");
+        }
         if (candidate == null
+                || candidate.length() > MAX_ICE_CANDIDATE_BYTES
                 || candidate.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
                         > MAX_ICE_CANDIDATE_BYTES) {
             throw new IllegalArgumentException("Invalid or oversized ICE candidate");
@@ -453,9 +474,6 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
     private void signalLocalDescription(Runnable signalDescription) {
         synchronized (this) {
             if (closed.get()) return;
-            // The SDP must be sent before its trickle candidates on the ordered
-            // Bluetooth signaling stream, otherwise the remote end has no SID
-            // or peer connection yet when the candidate arrives.
             signalDescription.run();
             localDescriptionSignaled = true;
             for (IceCandidate candidate : pendingLocalIce.drain()) {
@@ -467,6 +485,7 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
     private void emitLocalIceCandidate(IceCandidate candidate) {
         String value = candidate == null ? null : candidate.sdp;
         if (value == null
+                || value.length() > MAX_ICE_CANDIDATE_BYTES
                 || value.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
                         > MAX_ICE_CANDIDATE_BYTES) {
             listener.onError(new IllegalArgumentException("Invalid local ICE candidate"));
@@ -489,52 +508,84 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
     }
 
     private static void validateSdp(String sdp) {
-        if (sdp == null || sdp.isEmpty()
-                || sdp.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
-                        > MAX_SDP_BYTES) {
-            throw new IllegalArgumentException("Missing or oversized SDP");
+        if (sdp == null
+                || !sdp.startsWith("v=0")
+                || sdp.length() > MAX_SDP_BYTES
+                || sdp.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_SDP_BYTES) {
+            throw new IllegalArgumentException("Invalid or oversized SDP");
         }
     }
 
     private synchronized void releaseScreenCaptureAfterProjectionStop() {
-        screenCapturer = null;
-        if (surfaceTextureHelper != null) {
-            surfaceTextureHelper.dispose();
-            surfaceTextureHelper = null;
+        if (closed.get()) return;
+        if (screenCapturer != null) {
+            try { screenCapturer.stopCapture(); } catch (Exception ignored) {}
+            try { screenCapturer.dispose(); } catch (Exception ignored) {}
+            screenCapturer = null;
         }
         if (videoTrack != null) {
-            videoTrack.dispose();
+            try { videoTrack.dispose(); } catch (Exception ignored) {}
             videoTrack = null;
         }
         if (videoSource != null) {
-            videoSource.dispose();
+            try { videoSource.dispose(); } catch (Exception ignored) {}
             videoSource = null;
+        }
+        if (surfaceTextureHelper != null) {
+            try { surfaceTextureHelper.dispose(); } catch (Exception ignored) {}
+            surfaceTextureHelper = null;
         }
     }
 
     @Override public synchronized void close() {
         if (!closed.compareAndSet(false, true)) return;
-        try {
-            if (screenCapturer != null) screenCapturer.stopCapture();
-        } catch (Exception ignored) {}
-        try {
-            if (cameraCapturer != null) {
-                cameraCapturer.stopCapture();
-                cameraCapturer.dispose();
-                cameraCapturer = null;
-            }
-        } catch (Exception ignored) {}
+        if (screenCapturer != null) {
+            try { screenCapturer.stopCapture(); } catch (Exception ignored) {}
+            try { screenCapturer.dispose(); } catch (Exception ignored) {}
+            screenCapturer = null;
+        }
+        if (cameraCapturer != null) {
+            try { cameraCapturer.stopCapture(); } catch (Exception ignored) {}
+            try { cameraCapturer.dispose(); } catch (Exception ignored) {}
+            cameraCapturer = null;
+        }
         pendingControl.clear();
         pendingLocalIce.clear();
         pendingRemoteIce.clear();
-        if (surfaceTextureHelper != null) surfaceTextureHelper.dispose();
-        if (peer != null) peer.close();
-        if (videoTrack != null) videoTrack.dispose();
-        if (audioTrack != null) audioTrack.dispose();
-        if (videoSource != null) videoSource.dispose();
-        if (audioSource != null) audioSource.dispose();
-        if (factory != null) factory.dispose();
-        eglBase.release();
+        if (controlChannel != null) {
+            try { controlChannel.unregisterObserver(); } catch (Exception ignored) {}
+            try { controlChannel.close(); } catch (Exception ignored) {}
+            try { controlChannel.dispose(); } catch (Exception ignored) {}
+            controlChannel = null;
+        }
+        if (peer != null) {
+            try { peer.close(); } catch (Exception ignored) {}
+            try { peer.dispose(); } catch (Exception ignored) {}
+        }
+        if (videoTrack != null) {
+            try { videoTrack.dispose(); } catch (Exception ignored) {}
+            videoTrack = null;
+        }
+        if (audioTrack != null) {
+            try { audioTrack.dispose(); } catch (Exception ignored) {}
+            audioTrack = null;
+        }
+        if (videoSource != null) {
+            try { videoSource.dispose(); } catch (Exception ignored) {}
+            videoSource = null;
+        }
+        if (audioSource != null) {
+            try { audioSource.dispose(); } catch (Exception ignored) {}
+            audioSource = null;
+        }
+        if (surfaceTextureHelper != null) {
+            try { surfaceTextureHelper.dispose(); } catch (Exception ignored) {}
+            surfaceTextureHelper = null;
+        }
+        if (factory != null) {
+            try { factory.dispose(); } catch (Exception ignored) {}
+        }
+        try { eglBase.release(); } catch (Exception ignored) {}
     }
 
     private abstract static class SdpObserverAdapter implements org.webrtc.SdpObserver {

@@ -1,82 +1,133 @@
 //! Lightweight desktop Hive node agent.
 //!
 //! Speaks the `hive-core` binary framed protocol (magic `HV`, version 1, IEEE 802.3 CRC32,
-//! 64-wide sliding-window replay guard, optional RFC 2104 HMAC-SHA256 authentication) and can
-//! broadcast a compact `HIVE1` UDP discovery beacon so Phone A finds it automatically.
+//! 64-wide per-connection sliding-window replay guard, optional RFC 2104 HMAC-SHA256
+//! authentication) and can broadcast a compact `HIVE1` UDP discovery beacon so Phone A
+//! finds it automatically.
 //!
 //! Usage:
-//!   hive-agent [bind_addr] [--key <secret>] [--beacon] [--name <device-name>]
+//!   hive-agent [bind_addr] [--key <secret> | --key-file <path>] [--beacon]
+//!              [--allow-loopback-beacon] [--name <device-name>]
 //! Environment:
 //!   HIVE_SESSION_KEY  Shared session key enabling mandatory HMAC-SHA256 framing.
 
+use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use hive_core::discovery::{DiscoveryBeacon, NodeKind, DISCOVERY_PORT};
+use hive_core::discovery::{DiscoveryBeacon, NodeKind, DISCOVERY_PORT, MAX_NAME_LEN};
 use hive_core::protocol::{
-    CodecError, Frame, FrameKind, ReplayGuard, AUTH_TAG_LEN, HEADER_LEN, MAX_PAYLOAD_LEN,
+    validate_header, CodecError, Frame, FrameKind, ReplayGuard, AUTH_TAG_LEN, HEADER_LEN,
+    MAX_UNAUTH_PAYLOAD_LEN,
 };
 
 const DEFAULT_BIND: &str = "127.0.0.1:47821";
 const BEACON_INTERVAL: Duration = Duration::from_secs(2);
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CLIENTS: usize = 32;
 
 struct Config {
     bind_addr: String,
     session_key: Option<Vec<u8>>,
     enable_beacon: bool,
+    allow_loopback_beacon: bool,
     node_name: String,
 }
 
-fn parse_args() -> Config {
-    let mut bind_addr = DEFAULT_BIND.to_string();
-    let mut session_key = std::env::var("HIVE_SESSION_KEY")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(|s| s.into_bytes());
+fn validate_node_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("node name must not be empty".to_string());
+    }
+    if name.len() > MAX_NAME_LEN {
+        return Err(format!("node name exceeds {MAX_NAME_LEN} UTF-8 bytes"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err("node name must not contain control characters".to_string());
+    }
+    Ok(())
+}
+
+fn parse_args_from<I>(args: I) -> Result<Config, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut bind_addr: Option<String> = None;
+    let mut session_key = std::env::var("HIVE_SESSION_KEY").ok().and_then(|s| {
+        if s.is_empty() {
+            None
+        } else {
+            Some(s.into_bytes())
+        }
+    });
+    if matches!(std::env::var("HIVE_SESSION_KEY"), Ok(ref s) if s.is_empty()) {
+        return Err("HIVE_SESSION_KEY is set but empty".to_string());
+    }
     let mut enable_beacon = false;
+    let mut allow_loopback_beacon = false;
     let mut node_name = format!("hive-{}-{}", std::env::consts::OS, std::env::consts::ARCH);
 
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--key" => {
-                if let Some(k) = args.next() {
-                    if !k.is_empty() {
-                        session_key = Some(k.into_bytes());
-                    }
+                let k = iter.next().ok_or("missing value for --key")?;
+                if k.is_empty() {
+                    return Err("--key must not be empty".to_string());
                 }
+                eprintln!("[hive-agent] warning: passing secrets via --key exposes them in process listings; prefer HIVE_SESSION_KEY or --key-file.");
+                session_key = Some(k.into_bytes());
+            }
+            "--key-file" => {
+                let path = iter.next().ok_or("missing value for --key-file")?;
+                let content = fs::read_to_string(&path)
+                    .map_err(|e| format!("failed to read --key-file '{path}': {e}"))?;
+                let trimmed = content.trim_end_matches(&['\r', '\n'][..]);
+                if trimmed.is_empty() {
+                    return Err("--key-file is empty".to_string());
+                }
+                session_key = Some(trimmed.as_bytes().to_vec());
             }
             "--beacon" => enable_beacon = true,
+            "--allow-loopback-beacon" => allow_loopback_beacon = true,
             "--name" => {
-                if let Some(n) = args.next() {
-                    if !n.is_empty() {
-                        node_name = n;
-                    }
-                }
+                let n = iter.next().ok_or("missing value for --name")?;
+                validate_node_name(&n)?;
+                node_name = n;
             }
-            other if !other.starts_with('-') => bind_addr = other.to_string(),
-            _ => {}
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag: {other}"));
+            }
+            other => {
+                if bind_addr.is_some() {
+                    return Err(format!("unexpected extra positional argument: {other}"));
+                }
+                bind_addr = Some(other.to_string());
+            }
         }
     }
 
-    Config {
-        bind_addr,
+    validate_node_name(&node_name)?;
+    Ok(Config {
+        bind_addr: bind_addr.unwrap_or_else(|| DEFAULT_BIND.to_string()),
         session_key,
         enable_beacon,
+        allow_loopback_beacon,
         node_name,
-    }
+    })
 }
 
 fn read_frame<R: Read>(reader: &mut R, auth_key: Option<&[u8]>) -> io::Result<Result<Frame, CodecError>> {
     let mut header = [0u8; HEADER_LEN];
     reader.read_exact(&mut header)?;
-    let len = u32::from_be_bytes([header[12], header[13], header[14], header[15]]) as usize;
-    if len > MAX_PAYLOAD_LEN {
-        return Ok(Err(CodecError::PayloadTooLarge(len)));
-    }
+    // Validate magic, version, kind, and bounded length BEFORE allocating payload memory.
+    let (_kind, _seq, len, _crc) = match validate_header(&header, MAX_UNAUTH_PAYLOAD_LEN) {
+        Ok(parsed) => parsed,
+        Err(err) => return Ok(Err(err)),
+    };
     let tag_len = if auth_key.is_some() { AUTH_TAG_LEN } else { 0 };
     let mut full = Vec::with_capacity(HEADER_LEN + len + tag_len);
     full.extend_from_slice(&header);
@@ -101,51 +152,95 @@ fn write_frame<W: Write>(writer: &mut W, frame: &Frame, auth_key: Option<&[u8]>)
 
 fn handle_frame(frame: Frame, replay: &mut ReplayGuard, next_seq: &mut u64) -> Option<Frame> {
     if !replay.accept(frame.seq) {
-        *next_seq += 1;
+        let resp_seq = next_seq.saturating_add(1);
+        *next_seq = resp_seq;
         return Some(Frame {
             kind: FrameKind::Error,
-            seq: *next_seq,
+            seq: resp_seq,
             payload: b"replay_or_invalid_seq".to_vec(),
         });
     }
 
-    *next_seq += 1;
-    let resp_seq = *next_seq;
-    match frame.kind {
-        FrameKind::Hello => Some(Frame {
-            kind: FrameKind::Capability,
-            seq: resp_seq,
-            payload: format!(
+    let reply = match frame.kind {
+        FrameKind::Hello => Some((
+            FrameKind::Capability,
+            format!(
                 "{{\"node\":\"desktop\",\"os\":\"{}\",\"arch\":\"{}\",\"caps\":[\"heartbeat\",\"capability\",\"control.dryrun\"]}}",
                 std::env::consts::OS,
                 std::env::consts::ARCH
             )
             .into_bytes(),
-        }),
-        FrameKind::Heartbeat => Some(Frame {
-            kind: FrameKind::Heartbeat,
-            seq: resp_seq,
-            payload: frame.payload,
-        }),
-        FrameKind::Capability => Some(Frame {
-            kind: FrameKind::Capability,
-            seq: resp_seq,
-            payload: b"[\"heartbeat\",\"capability\",\"control.dryrun\"]".to_vec(),
-        }),
+        )),
+        FrameKind::Heartbeat => Some((FrameKind::Heartbeat, frame.payload)),
+        FrameKind::Capability => Some((
+            FrameKind::Capability,
+            b"[\"heartbeat\",\"capability\",\"control.dryrun\"]".to_vec(),
+        )),
         FrameKind::Control => {
             let mut body = b"ack:".to_vec();
             body.extend_from_slice(&frame.payload);
-            Some(Frame {
-                kind: FrameKind::Control,
-                seq: resp_seq,
-                payload: body,
-            })
+            Some((FrameKind::Control, body))
         }
         _ => None,
+    };
+
+    reply.map(|(kind, payload)| {
+        let resp_seq = next_seq.saturating_add(1);
+        *next_seq = resp_seq;
+        Frame {
+            kind,
+            seq: resp_seq,
+            payload,
+        }
+    })
+}
+
+fn is_fatal_codec_error(err: CodecError) -> bool {
+    matches!(
+        err,
+        CodecError::BadMagic
+            | CodecError::UnsupportedVersion(_)
+            | CodecError::UnknownKind(_)
+            | CodecError::PayloadTooLarge(_)
+            | CodecError::AuthenticationFailed
+    )
+}
+
+struct ClientSlot {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_client(active: &Arc<AtomicUsize>) -> Option<ClientSlot> {
+    let mut current = active.load(Ordering::Acquire);
+    loop {
+        if current >= MAX_CLIENTS {
+            return None;
+        }
+        match active.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                return Some(ClientSlot {
+                    active: Arc::clone(active),
+                })
+            }
+            Err(observed) => current = observed,
+        }
     }
 }
 
 fn handle_client(mut stream: TcpStream, auth_key: Option<Arc<Vec<u8>>>) {
+    let _ = stream.set_read_timeout(Some(CLIENT_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
     let peer = stream
         .peer_addr()
         .map(|a| a.to_string())
@@ -165,13 +260,22 @@ fn handle_client(mut stream: TcpStream, auth_key: Option<Arc<Vec<u8>>>) {
                 }
             }
             Ok(Err(codec_err)) => {
-                next_seq += 1;
+                if is_fatal_codec_error(codec_err) {
+                    // Never act as a signing oracle or leave stream desynced after header/auth errors.
+                    eprintln!("[hive-agent] closing {peer} on fatal codec error: {codec_err:?}");
+                    break;
+                }
+                let resp_seq = next_seq.saturating_add(1);
+                next_seq = resp_seq;
                 let err_frame = Frame {
                     kind: FrameKind::Error,
-                    seq: next_seq,
+                    seq: resp_seq,
                     payload: format!("codec:{codec_err:?}").into_bytes(),
                 };
-                let _ = write_frame(&mut stream, &err_frame, key_ref);
+                if let Err(err) = write_frame(&mut stream, &err_frame, key_ref) {
+                    eprintln!("[hive-agent] write error for {peer}: {err}");
+                    break;
+                }
             }
             Err(io_err) if io_err.kind() == io::ErrorKind::UnexpectedEof => break,
             Err(io_err) => {
@@ -218,14 +322,26 @@ fn spawn_beacon_broadcaster(tcp_port: u16, node_name: String) {
 }
 
 fn main() -> io::Result<()> {
-    let cfg = parse_args();
+    let cfg = parse_args_from(std::env::args().skip(1))
+        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
     let listener = TcpListener::bind(&cfg.bind_addr)?;
-    let tcp_port = listener.local_addr()?.port();
+    let local_addr = listener.local_addr()?;
+    let tcp_port = local_addr.port();
+    let is_loopback = matches!(local_addr.ip(), IpAddr::V4(v4) if v4.is_loopback())
+        || matches!(local_addr.ip(), IpAddr::V6(v6) if v6.is_loopback());
+    if cfg.enable_beacon && is_loopback && !cfg.allow_loopback_beacon {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to broadcast UDP discovery beacon while bound to loopback; bind to 0.0.0.0:<port> or pass --allow-loopback-beacon",
+        ));
+    }
+
     let auth_key = cfg.session_key.map(Arc::new);
+    let active_clients = Arc::new(AtomicUsize::new(0));
 
     println!(
-        "hive-agent listening on {} (protocol v1, auth={}, beacon={})",
-        cfg.bind_addr,
+        "hive-agent listening on {} (protocol v1, auth={}, beacon={}, replay=per-connection, max_clients={MAX_CLIENTS})",
+        local_addr,
         if auth_key.is_some() { "hmac-sha256" } else { "off" },
         if cfg.enable_beacon { "on" } else { "off" }
     );
@@ -237,8 +353,15 @@ fn main() -> io::Result<()> {
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
+                let Some(slot) = try_acquire_client(&active_clients) else {
+                    eprintln!("[hive-agent] max clients ({MAX_CLIENTS}) reached; dropping connection");
+                    continue;
+                };
                 let key = auth_key.clone();
-                thread::spawn(move || handle_client(stream, key));
+                thread::spawn(move || {
+                    let _slot = slot;
+                    handle_client(stream, key);
+                });
             }
             Err(err) => {
                 eprintln!("[hive-agent] accept error: {err}");
@@ -251,6 +374,24 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_args_rejects_bad_flags_and_names() {
+        assert!(parse_args_from(["--unknown".to_string()]).is_err());
+        assert!(parse_args_from(["--key".to_string()]).is_err());
+        assert!(parse_args_from(["--key".to_string(), "".to_string()]).is_err());
+        assert!(parse_args_from(["--name".to_string(), "bad\nname".to_string()]).is_err());
+        assert!(parse_args_from(["127.0.0.1:1".to_string(), "127.0.0.1:2".to_string()]).is_err());
+        let ok = parse_args_from([
+            "0.0.0.0:47821".to_string(),
+            "--beacon".to_string(),
+            "--name".to_string(),
+            "devbox".to_string(),
+        ])
+        .unwrap();
+        assert!(ok.enable_beacon);
+        assert_eq!(ok.node_name, "devbox");
+    }
 
     #[test]
     fn loopback_hello_heartbeat_and_replay_rejection() {
@@ -309,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn loopback_hmac_signed_frames_accept_valid_and_reject_wrong_key() {
+    fn loopback_hmac_signed_frames_accept_valid_and_close_on_wrong_key() {
         let key = Arc::new(b"shared-hive-secret-key".to_vec());
         let server_key = key.clone();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -334,7 +475,7 @@ mod tests {
         assert_eq!(reply.kind, FrameKind::Control);
         assert_eq!(reply.payload, b"ack:tap:0.5,0.5");
 
-        // Wrong key must trigger Error(codec:AuthenticationFailed).
+        // Wrong key must cause the server to close immediately (no signed error oracle).
         write_frame(
             &mut client,
             &Frame {
@@ -345,11 +486,31 @@ mod tests {
             Some(b"wrong-key"),
         )
         .unwrap();
-        let err = read_frame(&mut client, Some(&key)).unwrap().unwrap();
-        assert_eq!(err.kind, FrameKind::Error);
-        assert!(String::from_utf8_lossy(&err.payload).contains("AuthenticationFailed"));
+        let res = read_frame(&mut client, Some(&key));
+        assert!(matches!(res, Err(ref e) if e.kind() == io::ErrorKind::UnexpectedEof));
 
         drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn invalid_header_closes_immediately_without_allocating_payload() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_client(stream, None);
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        let mut bad = [0u8; HEADER_LEN];
+        bad[0..2].copy_from_slice(b"NO");
+        bad[12..16].copy_from_slice(&u32::MAX.to_be_bytes());
+        client.write_all(&bad).unwrap();
+        client.flush().unwrap();
+
+        let res = read_frame(&mut client, None);
+        assert!(matches!(res, Err(ref e) if e.kind() == io::ErrorKind::UnexpectedEof));
         server.join().unwrap();
     }
 

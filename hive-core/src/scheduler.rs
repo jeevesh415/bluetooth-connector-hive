@@ -1,14 +1,11 @@
-//! Adaptive multi-path Hive scheduler.
-//!
-//! Automatically selects and stripes traffic across whatever peer links the OS exposes
-//! (Bluetooth, Wi-Fi Direct, Local-Only Hotspot, Wi-Fi Aware, LAN TCP) so the user
-//! never has to pick a transport manually.
+//! Adaptive multi-path Hive scheduler (bounded paths, total_cmp sorting, safe observations).
 
 use std::collections::{HashMap, VecDeque};
 
 use crate::math::{optimal_inflight_window, spectral_high_freq_ratio, RttEstimator};
 
 const HISTORY_LEN: usize = 32;
+pub const MAX_TRACKED_PATHS: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LinkKind {
@@ -22,7 +19,6 @@ pub enum LinkKind {
 }
 
 impl LinkKind {
-    /// Prior bandwidth bias (in bytes/sec) before enough observations arrive.
     pub fn prior_rate_bps(self) -> f64 {
         match self {
             LinkKind::BluetoothControl => 150_000.0,
@@ -64,8 +60,13 @@ impl PathState {
         }
     }
 
-    pub fn observe(&mut self, bytes_per_sec: f64, rtt_ms: f64) {
-        if bytes_per_sec.is_finite() && bytes_per_sec > 0.0 {
+    pub fn observe(&mut self, bytes_per_sec: f64, rtt_ms: f64) -> bool {
+        let valid_rate = bytes_per_sec.is_finite() && bytes_per_sec > 0.0;
+        let valid_rtt = rtt_ms.is_finite() && rtt_ms >= 0.0;
+        if !valid_rate && !valid_rtt {
+            return false;
+        }
+        if valid_rate {
             self.ewma_rate_bps = if self.ewma_rate_bps == 0.0 {
                 bytes_per_sec
             } else {
@@ -73,13 +74,14 @@ impl PathState {
             };
             push_bounded(&mut self.rate_history, bytes_per_sec);
         }
-        if rtt_ms.is_finite() && rtt_ms >= 0.0 {
+        if valid_rtt {
             self.rtt.observe(rtt_ms);
             push_bounded(&mut self.rtt_history, rtt_ms);
         }
         self.failure_ewma *= 0.70;
         self.observations = self.observations.saturating_add(1);
         self.active = true;
+        true
     }
 
     pub fn observe_failure(&mut self) {
@@ -93,7 +95,7 @@ impl PathState {
     }
 
     pub fn effective_rate_bps(&self) -> f64 {
-        if self.ewma_rate_bps > 0.0 {
+        if self.ewma_rate_bps > 0.0 && self.ewma_rate_bps.is_finite() {
             self.ewma_rate_bps
         } else {
             self.kind.prior_rate_bps()
@@ -112,15 +114,15 @@ impl PathState {
         let instability_penalty = 0.8 * self.instability();
         let failure_penalty = 2.0 * self.failure_ewma;
 
-        // UCB1 exploration bonus so newly available high-speed paths get sampled.
         let exploration = if self.observations == 0 {
             0.5
         } else {
-            let total = (total_observations.max(2)) as f64;
+            let total = total_observations.max(self.observations).max(2) as f64;
             0.25 * (total.ln() / self.observations as f64).sqrt()
         };
 
-        rate_score - 0.35 * latency_penalty - instability_penalty - failure_penalty + exploration
+        let u = rate_score - 0.35 * latency_penalty - instability_penalty - failure_penalty + exploration;
+        if u.is_finite() { u } else { 0.0 }
     }
 
     pub fn recommended_window(&self, chunk_bytes: usize, min_w: usize, max_w: usize) -> usize {
@@ -153,15 +155,27 @@ impl HiveScheduler {
         Self::default()
     }
 
-    pub fn upsert_path(&mut self, id: &str, kind: LinkKind) -> &mut PathState {
-        self.paths
+    pub fn upsert_path(&mut self, id: &str, kind: LinkKind) -> Option<&mut PathState> {
+        if id.is_empty() {
+            return None;
+        }
+        if !self.paths.contains_key(id) && self.paths.len() >= MAX_TRACKED_PATHS {
+            return None;
+        }
+        let state = self
+            .paths
             .entry(id.to_string())
-            .or_insert_with(|| PathState::new(id.to_string(), kind))
+            .or_insert_with(|| PathState::new(id.to_string(), kind));
+        state.kind = kind;
+        Some(state)
     }
 
     pub fn observe(&mut self, id: &str, kind: LinkKind, bytes_per_sec: f64, rtt_ms: f64) {
-        self.total_observations = self.total_observations.saturating_add(1);
-        self.upsert_path(id, kind).observe(bytes_per_sec, rtt_ms);
+        if let Some(p) = self.upsert_path(id, kind) {
+            if p.observe(bytes_per_sec, rtt_ms) {
+                self.total_observations = self.total_observations.saturating_add(1);
+            }
+        }
     }
 
     pub fn observe_failure(&mut self, id: &str) {
@@ -177,7 +191,6 @@ impl HiveScheduler {
         }
     }
 
-    /// Best single active path for low-latency control messages.
     pub fn best_control_path(&self) -> Option<&PathState> {
         self.paths
             .values()
@@ -185,11 +198,10 @@ impl HiveScheduler {
             .min_by(|a, b| {
                 let sa = a.rtt.srtt_ms() + a.rtt.rttvar_ms() + 100.0 * a.failure_ewma;
                 let sb = b.rtt.srtt_ms() + b.rtt.rttvar_ms() + 100.0 * b.failure_ewma;
-                sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+                sa.total_cmp(&sb)
             })
     }
 
-    /// Softmax multipath allocation across all active paths, ordered highest-utility first.
     pub fn allocate(&self, chunk_bytes: usize, min_window: usize, max_window: usize) -> Vec<Allocation> {
         let active: Vec<&PathState> = self.paths.values().filter(|p| p.active).collect();
         if active.is_empty() {
@@ -200,7 +212,7 @@ impl HiveScheduler {
             .into_iter()
             .map(|p| (p, p.utility(self.total_observations)))
             .collect();
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
 
         let max_u = scored[0].1;
         let weights: Vec<f64> = scored
@@ -215,7 +227,7 @@ impl HiveScheduler {
             .map(|((p, _), w)| Allocation {
                 path_id: p.id.clone(),
                 kind: p.kind,
-                fraction: if sum > 0.0 { w / sum } else { 0.0 },
+                fraction: if sum > 0.0 && sum.is_finite() { w / sum } else { 0.0 },
                 recommended_window: p.recommended_window(chunk_bytes, min_window, max_window),
             })
             .collect()
@@ -244,6 +256,18 @@ mod tests {
         assert!(alloc[0].fraction > 0.95);
         let sum: f64 = alloc.iter().map(|a| a.fraction).sum();
         assert!((sum - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn invalid_observation_does_not_decay_failures_or_hide_path_kind_update() {
+        let mut sched = HiveScheduler::new();
+        sched.observe("p0", LinkKind::BluetoothControl, 200_000.0, 30.0);
+        sched.observe_failure("p0");
+        let before = sched.paths.get("p0").unwrap().failure_ewma;
+        sched.observe("p0", LinkKind::WifiDirect, f64::NAN, -1.0);
+        let p = sched.paths.get("p0").unwrap();
+        assert_eq!(p.kind, LinkKind::WifiDirect);
+        assert!((p.failure_ewma - before).abs() < 1e-12);
     }
 
     #[test]

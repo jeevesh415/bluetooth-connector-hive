@@ -11,10 +11,9 @@ import java.util.Arrays;
 /**
  * Lightweight inertial/magnetic fusion for remote sensor telemetry.
  *
- * The estimator propagates attitude with gyroscope angular velocity and
- * adaptively corrects drift with accelerometer gravity and, when present,
- * magnetometer heading. It is deliberately self-contained so it can run on
- * Phone B without adding a native dependency.
+ * Propagates attitude with gyroscope angular velocity and adaptively corrects
+ * tilt (roll/pitch) from accelerometer gravity and yaw from tilt-compensated
+ * magnetometer heading in an East-North-Up convention.
  */
 public final class SensorFusionEngine {
     private static final double GRAVITY = 9.80665;
@@ -53,31 +52,39 @@ public final class SensorFusionEngine {
             long timestampNs,
             float[] values) {
         if (values == null || values.length < 3) return;
+        if (!Float.isFinite(values[0])
+                || !Float.isFinite(values[1])
+                || !Float.isFinite(values[2])) {
+            return;
+        }
 
         if (sensorType == Sensor.TYPE_ACCELEROMETER) {
+            if (timestampNs <= lastAccelTimestampNs && haveAccel) return;
             System.arraycopy(values, 0, accel, 0, 3);
             haveAccel = true;
             lastAccelTimestampNs = timestampNs;
-            correctAttitude();
+            correctTilt();
             return;
         }
 
         if (sensorType == Sensor.TYPE_MAGNETIC_FIELD) {
+            if (timestampNs <= lastMagTimestampNs && haveMagnet) return;
             System.arraycopy(values, 0, magnet, 0, 3);
             haveMagnet = true;
             lastMagTimestampNs = timestampNs;
-            correctAttitude();
+            correctHeading();
             return;
         }
 
         if (sensorType == Sensor.TYPE_GYROSCOPE) {
+            if (haveGyro && timestampNs <= lastGyroTimestampNs) return;
             System.arraycopy(values, 0, gyro, 0, 3);
-            haveGyro = true;
-            if (lastGyroTimestampNs > 0L) {
+            if (haveGyro && lastGyroTimestampNs > 0L) {
                 double dt = (timestampNs - lastGyroTimestampNs) / 1_000_000_000.0;
                 dt = Math.max(MIN_DT, Math.min(MAX_DT, dt));
                 propagate(values, dt);
             }
+            haveGyro = true;
             lastGyroTimestampNs = timestampNs;
         }
     }
@@ -103,13 +110,11 @@ public final class SensorFusionEngine {
         out.put("gyro", array(gyro));
         out.put("quaternion", array(q));
         out.put("eulerDeg", array(euler));
-        out.put("rollDeg", euler[0]);
-        out.put("pitchDeg", euler[1]);
-        out.put("yawDeg", euler[2]);
-        out.put("accelerationNormMps2",
-                Double.isNaN(accelNorm) ? JSONObject.NULL : accelNorm);
-        out.put("gravityErrorMps2",
-                Double.isNaN(accelNorm) ? JSONObject.NULL : accelNorm - GRAVITY);
+        out.put("rollDeg", finiteOrNull(euler[0]));
+        out.put("pitchDeg", finiteOrNull(euler[1]));
+        out.put("yawDeg", finiteOrNull(euler[2]));
+        out.put("accelerationNormMps2", finiteOrNull(accelNorm));
+        out.put("gravityErrorMps2", finiteOrNull(accelNorm - GRAVITY));
         out.put("usedAccelerometer", haveAccel);
         out.put("usedMagnetometer", haveMagnet);
         out.put("lastGyroTimestampNs", lastGyroTimestampNs);
@@ -136,64 +141,66 @@ public final class SensorFusionEngine {
             scale = Math.sin(halfTheta) / magnitude;
         }
 
-        double[] dq = {
-                dw,
-                wx * scale,
-                wy * scale,
-                wz * scale
-        };
+        double[] dq = {dw, wx * scale, wy * scale, wz * scale};
         double[] next = multiply(q, dq);
         System.arraycopy(next, 0, q, 0, 4);
         normalize(q);
     }
 
-    /**
-     * Adaptive complementary correction. During near-static conditions
-     * (|a| ~= g), gravity is trusted more. During strong acceleration, the
-     * correction weight is reduced so translational dynamics do not become a
-     * false attitude signal.
-     */
-    private void correctAttitude() {
-        if (!haveAccel) return;
-
+    private void correctTilt() {
         double ax = accel[0];
         double ay = accel[1];
         double az = accel[2];
         double norm = Math.sqrt(ax * ax + ay * ay + az * az);
         if (norm < 1.0e-6) return;
 
-        double trust = 1.0
-                - Math.min(1.0, Math.abs(norm - GRAVITY) / (0.35 * GRAVITY));
+        double trust = 1.0 - Math.min(1.0, Math.abs(norm - GRAVITY) / (0.35 * GRAVITY));
         trust = Math.max(0.0, trust);
+        if (trust == 0.0) return;
 
-        double currentYaw = toEuler(q)[2] * Math.PI / 180.0;
+        double currentYaw = Math.toRadians(toEuler(q)[2]);
         double roll = Math.atan2(ay, az);
         double pitch = Math.atan2(-ax, Math.sqrt(ay * ay + az * az));
-        double yaw = currentYaw;
 
-        if (haveMagnet) {
-            double mx = magnet[0];
-            double my = magnet[1];
-            double mz = magnet[2];
-            double mxh = mx * Math.cos(pitch) + mz * Math.sin(pitch);
-            double myh = mx * Math.sin(roll) * Math.sin(pitch)
-                    + my * Math.cos(roll)
-                    - mz * Math.sin(roll) * Math.cos(pitch);
-            if (Math.hypot(mxh, myh) > 1.0e-6) {
-                yaw = Math.atan2(-myh, mxh);
-            }
-        }
-
-        double[] reference = fromEuler(roll, pitch, yaw);
-        // Base correction 2%; increase to 12% when gravity is trustworthy.
-        double alpha = 0.02 + 0.10 * trust;
+        double[] reference = fromEuler(roll, pitch, currentYaw);
+        double alpha = 0.12 * trust;
         slerpInto(q, reference, alpha);
     }
 
-    private static double[] fromEuler(
-            double roll,
-            double pitch,
-            double yaw) {
+    private void correctHeading() {
+        if (!haveAccel) return;
+        double ax = accel[0];
+        double ay = accel[1];
+        double az = accel[2];
+        double aNorm = Math.sqrt(ax * ax + ay * ay + az * az);
+        if (aNorm < 1.0e-6) return;
+
+        double[] euler = toEuler(q);
+        double roll = Math.toRadians(euler[0]);
+        double pitch = Math.toRadians(euler[1]);
+
+        double mx = magnet[0];
+        double my = magnet[1];
+        double mz = magnet[2];
+        double cr = Math.cos(roll);
+        double sr = Math.sin(roll);
+        double cp = Math.cos(pitch);
+        double sp = Math.sin(pitch);
+
+        // Rotate body-frame magnetic vector into horizontal frame via R_y(pitch) * R_x(roll) * m.
+        double m1x = mx;
+        double m1y = cr * my - sr * mz;
+        double m1z = sr * my + cr * mz;
+        double mxh = cp * m1x + sp * m1z;
+        double myh = m1y;
+        if (Math.hypot(mxh, myh) <= 1.0e-6) return;
+
+        double yaw = Math.atan2(mxh, myh);
+        double[] reference = fromEuler(roll, pitch, yaw);
+        slerpInto(q, reference, 0.06);
+    }
+
+    private static double[] fromEuler(double roll, double pitch, double yaw) {
         double cr = Math.cos(roll * 0.5);
         double sr = Math.sin(roll * 0.5);
         double cp = Math.cos(pitch * 0.5);
@@ -247,7 +254,7 @@ public final class SensorFusionEngine {
         double norm = Math.sqrt(
                 value[0] * value[0] + value[1] * value[1]
                         + value[2] * value[2] + value[3] * value[3]);
-        if (norm < 1.0e-12) {
+        if (!Double.isFinite(norm) || norm < 1.0e-12) {
             value[0] = 1.0;
             value[1] = value[2] = value[3] = 0.0;
             return;
@@ -255,10 +262,7 @@ public final class SensorFusionEngine {
         for (int i = 0; i < 4; i++) value[i] /= norm;
     }
 
-    private static void slerpInto(
-            double[] target,
-            double[] reference,
-            double alpha) {
+    private static void slerpInto(double[] target, double[] reference, double alpha) {
         double dot = target[0] * reference[0]
                 + target[1] * reference[1]
                 + target[2] * reference[2]
@@ -288,15 +292,19 @@ public final class SensorFusionEngine {
         normalize(target);
     }
 
+    private static Object finiteOrNull(double value) {
+        return Double.isFinite(value) ? value : JSONObject.NULL;
+    }
+
     private static JSONArray array(float[] values) throws JSONException {
         JSONArray out = new JSONArray();
-        for (float value : values) out.put(value);
+        for (float value : values) out.put(Float.isFinite(value) ? value : JSONObject.NULL);
         return out;
     }
 
     private static JSONArray array(double[] values) throws JSONException {
         JSONArray out = new JSONArray();
-        for (double value : values) out.put(value);
+        for (double value : values) out.put(Double.isFinite(value) ? value : JSONObject.NULL);
         return out;
     }
 }

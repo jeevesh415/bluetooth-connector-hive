@@ -14,8 +14,7 @@ public final class CommandRouter {
     private static final int MAX_OPERATION = 128;
 
     private final CapabilityRegistry registry;
-    private final CommandDeduplicator deduplicator =
-            new CommandDeduplicator();
+    private final CommandDeduplicator deduplicator = new CommandDeduplicator();
 
     public CommandRouter(CapabilityRegistry registry) {
         if (registry == null) throw new IllegalArgumentException("registry");
@@ -37,30 +36,31 @@ public final class CommandRouter {
         if (command == null || !Protocol.COMMAND.equals(command.type)) {
             return error(command, "NOT_COMMAND", "Frame is not a command");
         }
+        if (command.version != Protocol.VERSION) {
+            return error(command, "UNSUPPORTED_VERSION", "Unsupported protocol version");
+        }
 
-        String requestId = command.payload.optString("requestId", "");
-        String scope = namespace == null ? "default" : namespace;
+        String requestId = strictString(command.payload, "requestId");
+        String scope = (namespace == null || namespace.isEmpty()) ? "default" : namespace;
 
-        if (requestId.isEmpty()) {
+        if (requestId == null || requestId.isEmpty()) {
             return error(command, "MISSING_REQUEST_ID", "requestId is required");
         }
         if (requestId.length() > MAX_REQUEST_ID) {
             return error(command, "REQUEST_ID_TOO_LONG", "requestId is too long");
         }
 
-        String cacheKey = scope + "|" + requestId;
-        Frame previous = deduplicator.get(cacheKey);
-        if (previous != null) return previous;
-
-        String capabilityId = command.payload.optString("capability", "");
-        String operation = command.payload.optString("operation", "");
-
+        String capabilityId = strictString(command.payload, "capability");
+        String operation = strictString(command.payload, "operation");
+        if (capabilityId == null || capabilityId.isEmpty()) {
+            return error(command, "MISSING_CAPABILITY", "capability must be a non-empty string");
+        }
+        if (operation == null || operation.isEmpty()) {
+            return error(command, "MISSING_OPERATION", "operation must be a non-empty string");
+        }
         if (capabilityId.length() > MAX_CAPABILITY_ID
                 || operation.length() > MAX_OPERATION) {
-            return store(
-                    cacheKey,
-                    error(command, "FIELD_TOO_LONG",
-                            "capability or operation is too long"));
+            return error(command, "FIELD_TOO_LONG", "capability or operation is too long");
         }
 
         Capability capability = null;
@@ -70,26 +70,26 @@ public final class CommandRouter {
                 break;
             }
         }
-
         if (capability == null) {
-            return store(
-                    cacheKey,
-                    error(command, "CAPABILITY_NOT_FOUND", capabilityId));
+            return error(command, "CAPABILITY_NOT_FOUND", capabilityId);
         }
 
+        // Check authorization BEFORE consulting the dedup cache so revoking access
+        // immediately blocks replay of previously cached sensitive results.
         if (capability.requiresExplicitAuthorization()
                 && (context == null
                     || !RemoteControlAuthorization.isAuthorized(context, scope))) {
-            return store(
-                    cacheKey,
-                    error(command, "AUTHORIZATION_REQUIRED",
-                            "Peer is not explicitly authorized for this capability"));
+            return error(command, "AUTHORIZATION_REQUIRED",
+                    "Peer is not explicitly authorized for this capability");
         }
 
+        // Length-prefixed scope + requestId key prevents delimiter collisions across peers.
+        String cacheKey = scope.length() + ":" + scope + ":" + requestId.length() + ":" + requestId;
+        Frame previous = deduplicator.get(cacheKey);
+        if (previous != null) return previous;
+
         if (!capability.canHandle(command)) {
-            return store(
-                    cacheKey,
-                    error(command, "OPERATION_NOT_SUPPORTED", operation));
+            return error(command, "OPERATION_NOT_SUPPORTED", operation);
         }
 
         try {
@@ -104,27 +104,29 @@ public final class CommandRouter {
                             .put("status", "ok")
                             .put("result", result.payload)
                             .put("type", result.type));
-            return store(cacheKey, normalized);
+            // Cache only terminal successful results (never auth rejections or transient errors).
+            deduplicator.put(cacheKey, normalized);
+            return normalized;
         } catch (Exception error) {
-            return store(
-                    cacheKey,
-                    error(command, "CAPABILITY_ERROR",
-                            error.getMessage() == null
-                                    ? error.getClass().getSimpleName()
-                                    : error.getMessage()));
+            return error(command, "CAPABILITY_ERROR", error.getClass().getSimpleName());
         }
     }
 
-    private Frame store(String cacheKey, Frame result) {
-        deduplicator.put(cacheKey, result);
-        return result;
+    private static String strictString(JSONObject payload, String key) {
+        if (payload == null || !payload.has(key) || payload.isNull(key)) {
+            return null;
+        }
+        Object val = payload.opt(key);
+        return val instanceof String ? (String) val : null;
     }
 
     private Frame error(Frame command, String code, String message)
             throws Exception {
-        String requestId = command == null
-                ? ""
-                : command.payload.optString("requestId", "");
+        String requestId = "";
+        if (command != null && command.payload != null) {
+            Object raw = command.payload.opt("requestId");
+            if (raw instanceof String) requestId = (String) raw;
+        }
         long sequence = command == null ? 0 : command.sequence;
 
         return new Frame(

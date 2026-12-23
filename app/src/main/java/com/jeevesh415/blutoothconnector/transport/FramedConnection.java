@@ -19,7 +19,9 @@ public final class FramedConnection implements AutoCloseable {
     private final DataInputStream input;
     private final DataOutputStream output;
     private final Listener listener;
+    private final Object txLock = new Object();
     private volatile boolean running;
+    private volatile boolean closed;
 
     public FramedConnection(InputStream input, OutputStream output, Listener listener) {
         if (input == null || output == null || listener == null) {
@@ -31,12 +33,12 @@ public final class FramedConnection implements AutoCloseable {
     }
 
     public synchronized void startReader() {
-        if (running) return;
+        if (running || closed) return;
         running = true;
         Thread reader = new Thread(() -> {
             Exception failure = null;
             try {
-                while (running) {
+                while (running && !closed) {
                     int length = input.readInt();
                     if (length <= 0 || length > Protocol.MAX_FRAME_BYTES) {
                         throw new IOException("Invalid frame length: " + length);
@@ -65,8 +67,9 @@ public final class FramedConnection implements AutoCloseable {
         reader.start();
     }
 
-    public synchronized void send(Frame frame) throws Exception {
+    public void send(Frame frame) throws Exception {
         if (frame == null) throw new IllegalArgumentException("frame");
+        if (closed) throw new IOException("Connection closed");
         if (frame.version != Protocol.VERSION) {
             throw new IOException("Unsupported protocol version: " + frame.version);
         }
@@ -74,20 +77,34 @@ public final class FramedConnection implements AutoCloseable {
         if (bytes.length <= 0 || bytes.length > Protocol.MAX_FRAME_BYTES) {
             throw new IOException("Frame too large");
         }
-        output.writeInt(bytes.length);
-        output.write(bytes);
-        output.flush();
+        synchronized (txLock) {
+            if (closed) throw new IOException("Connection closed");
+            output.writeInt(bytes.length);
+            output.write(bytes);
+            output.flush();
+        }
     }
 
     public boolean isRunning() {
-        return running;
+        return running && !closed;
     }
 
     @Override
-    public synchronized void close() throws IOException {
-        if (!running && input == null) return;
+    public void close() throws IOException {
+        if (closed) return;
+        closed = true;
         running = false;
-        input.close();
-        output.close();
+        IOException first = null;
+        try {
+            input.close();
+        } catch (IOException e) {
+            first = e;
+        }
+        try {
+            output.close();
+        } catch (IOException e) {
+            if (first == null) first = e;
+        }
+        if (first != null) throw first;
     }
 }

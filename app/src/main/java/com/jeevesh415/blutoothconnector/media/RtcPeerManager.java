@@ -35,6 +35,8 @@ public final class RtcPeerManager implements AutoCloseable {
 
     private final Context context;
     private volatile Listener listener;
+    private final java.util.concurrent.atomic.AtomicBoolean closed =
+            new java.util.concurrent.atomic.AtomicBoolean();
     private final Map<String, LowLatencyRtcEngine> engines =
             new ConcurrentHashMap<>();
     private final Map<String, org.webrtc.VideoTrack> lastRemoteVideos =
@@ -53,43 +55,68 @@ public final class RtcPeerManager implements AutoCloseable {
     }
 
     public void setListener(Listener listener) {
-        if (listener == null) return;
         this.listener = listener;
+        if (listener == null) return;
         for (Map.Entry<String, org.webrtc.VideoTrack> entry : lastRemoteVideos.entrySet()) {
+            if (!engines.containsKey(entry.getKey())) continue;
             try {
                 listener.onRemoteVideo(entry.getKey(), entry.getValue());
             } catch (Exception ignored) {}
         }
     }
 
+    public void clearListener(Listener expected) {
+        if (this.listener == expected) {
+            this.listener = null;
+        }
+    }
+
+    private void notifyState(String peer, String state) {
+        Listener l = listener;
+        if (l != null) {
+            try { l.onState(peer, state); } catch (Exception ignored) {}
+        }
+    }
+
+    private void notifyError(String peer, Exception error) {
+        Listener l = listener;
+        if (l != null) {
+            try { l.onError(peer, error); } catch (Exception ignored) {}
+        }
+    }
+
     public void sendControl(String peerAddress, JSONObject command) {
+        if (closed.get()) throw new IllegalStateException("RTC manager closed");
         if (command == null) throw new IllegalArgumentException("command");
         LowLatencyRtcEngine engine = engines.get(peerAddress);
         if (engine == null) throw new IllegalStateException("RTC session not found");
 
-        AtomicLong sequence = outboundControl.computeIfAbsent(
-                peerAddress, ignored -> new AtomicLong());
         String sessionId = sessionIds.get(peerAddress);
         if (sessionId == null) {
             throw new IllegalStateException("RTC session has no session identifier");
         }
-        long seq = sequence.incrementAndGet();
+        AtomicLong sequence = outboundControl.computeIfAbsent(
+                peerAddress, ignored -> new AtomicLong());
 
-        final String text;
-        try {
-            JSONObject envelope = new JSONObject()
-                    .put("v", CONTROL_VERSION)
-                    .put("sid", sessionId)
-                    .put("seq", seq)
-                    .put("command", command);
-            text = envelope.toString();
-        } catch (org.json.JSONException error) {
-            throw new IllegalStateException("Could not encode control message", error);
+        synchronized (engine) {
+            long seq = sequence.incrementAndGet();
+            final String text;
+            try {
+                JSONObject envelope = new JSONObject()
+                        .put("v", CONTROL_VERSION)
+                        .put("sid", sessionId)
+                        .put("seq", seq)
+                        .put("command", command);
+                text = envelope.toString();
+            } catch (org.json.JSONException error) {
+                throw new IllegalStateException("Could not encode control message", error);
+            }
+            if (text.length() > MAX_CONTROL_BYTES
+                    || text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_CONTROL_BYTES) {
+                throw new IllegalArgumentException("Control message too large");
+            }
+            engine.sendControl(text);
         }
-        if (text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_CONTROL_BYTES) {
-            throw new IllegalArgumentException("Control message too large");
-        }
-        engine.sendControl(text);
     }
 
     public void startPublisher(DeviceSession session,
@@ -311,19 +338,19 @@ public final class RtcPeerManager implements AutoCloseable {
                                 send(session, Protocol.RTC_STOP,
                                         new JSONObject().put("sid", sessionId));
                             } catch (org.json.JSONException error) {
-                                listener.onError(peer, error);
+                                notifyError(peer, error);
                             }
-                            stop(peer);
+                            stop(peer, sessionId);
                         } else if ("peer:FAILED".equals(state)
                                 || "peer:CLOSED".equals(state)
                                 || "ice:FAILED".equals(state)) {
-                            stop(peer);
+                            stop(peer, sessionId);
                         }
                     }
 
                     @Override public void onError(Exception error) {
                         if (!isCurrentSession(peer, sessionId)) return;
-                        listener.onError(peer, error);
+                        notifyError(peer, error);
                     }
                 });
 
@@ -333,48 +360,43 @@ public final class RtcPeerManager implements AutoCloseable {
     }
 
     private boolean isCurrentSession(String peer, String sessionId) {
-        return sessionId != null && sessionId.equals(sessionIds.get(peer));
+        return !closed.get() && sessionId != null && sessionId.equals(sessionIds.get(peer));
     }
 
     private void send(DeviceSession session, String type, JSONObject payload) {
         try {
-            session.connection.send(new Frame(
-                    Protocol.VERSION,
-                    type,
-                    session.nextSequence(),
-                    System.currentTimeMillis(),
-                    payload));
+            session.sendSequenced(Protocol.VERSION, type, System.currentTimeMillis(), payload);
         } catch (Exception error) {
-            listener.onError(session.address(), error);
+            notifyError(session.address(), error);
         }
     }
 
-    /**
-     * Request the remote peer to terminate this RTC session, then close the
-     * local engine. Used by the viewer lifecycle so projection resources do
-     * not remain active after the UI is closed.
-     */
     public void requestStop(DeviceSession session) {
         if (session == null) return;
         String peer = session.address();
         String sid = sessionIds.get(peer);
         if (sid != null) {
             try {
-                send(
-                        session,
-                        Protocol.RTC_STOP,
-                        new JSONObject().put("sid", sid));
+                send(session, Protocol.RTC_STOP, new JSONObject().put("sid", sid));
             } catch (Exception error) {
-                listener.onError(peer, error);
+                notifyError(peer, error);
             }
         }
-        stop(peer);
+        stop(peer, sid);
     }
 
     public void stop(String peerAddress) {
-        // Invalidate callback routing before closing native resources. WebRTC
-        // may synchronously emit CLOSED while close() is running.
-        sessionIds.remove(peerAddress);
+        stop(peerAddress, null);
+    }
+
+    public void stop(String peerAddress, String expectedSessionId) {
+        if (peerAddress == null) return;
+        if (expectedSessionId != null && !sessionIds.remove(peerAddress, expectedSessionId)) {
+            return;
+        }
+        if (expectedSessionId == null) {
+            sessionIds.remove(peerAddress);
+        }
         inboundControl.remove(peerAddress);
         outboundControl.remove(peerAddress);
         lastRemoteVideos.remove(peerAddress);
@@ -385,7 +407,7 @@ public final class RtcPeerManager implements AutoCloseable {
     }
 
     @Override public void close() {
-        // Invalidate every session first so late native callbacks are ignored.
+        closed.set(true);
         sessionIds.clear();
         inboundControl.clear();
         outboundControl.clear();

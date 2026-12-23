@@ -1,13 +1,34 @@
-//! Compact binary framing, IEEE 802.3 CRC32 integrity check, optional HMAC-SHA256 authentication,
-//! and sliding-window replay guard.
+//! Compact binary framing, table-driven IEEE 802.3 CRC32, optional HMAC-SHA256 authentication,
+//! and 64-wide sliding-window replay guard.
 
-use crate::crypto::{ct_eq, hmac_sha256};
+use crate::crypto::{ct_eq_32, hmac_sha256};
 
 pub const MAGIC: [u8; 2] = *b"HV";
 pub const VERSION: u8 = 1;
 pub const HEADER_LEN: usize = 20;
 pub const AUTH_TAG_LEN: usize = 32;
-pub const MAX_PAYLOAD_LEN: usize = 4 * 1024 * 1024; // 4 MiB safety cap per frame.
+pub const MAX_UNAUTH_PAYLOAD_LEN: usize = 64 * 1024; // 64 KiB cap before authentication.
+pub const MAX_PAYLOAD_LEN: usize = 4 * 1024 * 1024; // 4 MiB cap per authenticated frame.
+
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -48,12 +69,34 @@ pub struct Frame {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodecError {
     Truncated,
+    TrailingBytes,
     BadMagic,
     UnsupportedVersion(u8),
     UnknownKind(u8),
     PayloadTooLarge(usize),
     ChecksumMismatch,
     AuthenticationFailed,
+}
+
+/// Validate a 20-byte frame header *before* allocating payload memory.
+pub fn validate_header(
+    header: &[u8; HEADER_LEN],
+    max_payload: usize,
+) -> Result<(FrameKind, u64, usize, u32), CodecError> {
+    if header[0..2] != MAGIC {
+        return Err(CodecError::BadMagic);
+    }
+    if header[2] != VERSION {
+        return Err(CodecError::UnsupportedVersion(header[2]));
+    }
+    let kind = FrameKind::from_u8(header[3]).ok_or(CodecError::UnknownKind(header[3]))?;
+    let seq = u64::from_be_bytes(header[4..12].try_into().unwrap());
+    let len = u32::from_be_bytes(header[12..16].try_into().unwrap()) as usize;
+    if len > max_payload {
+        return Err(CodecError::PayloadTooLarge(len));
+    }
+    let expected_crc = u32::from_be_bytes(header[16..20].try_into().unwrap());
+    Ok((kind, seq, len, expected_crc))
 }
 
 impl Frame {
@@ -81,27 +124,21 @@ impl Frame {
         Ok(encoded)
     }
 
+    /// Strictly decode a single canonical frame (rejects trailing bytes).
     pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
         if buf.len() < HEADER_LEN {
             return Err(CodecError::Truncated);
         }
-        if buf[0..2] != MAGIC {
-            return Err(CodecError::BadMagic);
-        }
-        if buf[2] != VERSION {
-            return Err(CodecError::UnsupportedVersion(buf[2]));
-        }
-        let kind = FrameKind::from_u8(buf[3]).ok_or(CodecError::UnknownKind(buf[3]))?;
-        let seq = u64::from_be_bytes(buf[4..12].try_into().unwrap());
-        let len = u32::from_be_bytes(buf[12..16].try_into().unwrap()) as usize;
-        if len > MAX_PAYLOAD_LEN {
-            return Err(CodecError::PayloadTooLarge(len));
-        }
-        if buf.len() < HEADER_LEN + len {
+        let header: &[u8; HEADER_LEN] = buf[..HEADER_LEN].try_into().unwrap();
+        let (kind, seq, len, expected_crc) = validate_header(header, MAX_PAYLOAD_LEN)?;
+        let expected_total = HEADER_LEN + len;
+        if buf.len() < expected_total {
             return Err(CodecError::Truncated);
         }
-        let expected_crc = u32::from_be_bytes(buf[16..20].try_into().unwrap());
-        let payload = &buf[HEADER_LEN..HEADER_LEN + len];
+        if buf.len() > expected_total {
+            return Err(CodecError::TrailingBytes);
+        }
+        let payload = &buf[HEADER_LEN..expected_total];
         let actual_crc = crc32_pair(&buf[..16], payload);
         if actual_crc != expected_crc {
             return Err(CodecError::ChecksumMismatch);
@@ -113,16 +150,19 @@ impl Frame {
         })
     }
 
-    /// Verify the trailing 32-byte HMAC-SHA256 tag in constant time before decoding.
+    /// Bound buffer size, verify trailing 32-byte HMAC-SHA256 tag in constant time, and decode strictly.
     pub fn decode_verified(buf: &[u8], key: &[u8]) -> Result<Self, CodecError> {
         if buf.len() < HEADER_LEN + AUTH_TAG_LEN {
             return Err(CodecError::Truncated);
         }
+        if buf.len() > HEADER_LEN + MAX_PAYLOAD_LEN + AUTH_TAG_LEN {
+            return Err(CodecError::PayloadTooLarge(buf.len()));
+        }
         let body_len = buf.len() - AUTH_TAG_LEN;
         let body = &buf[..body_len];
-        let provided_tag = &buf[body_len..];
+        let provided_tag: &[u8; AUTH_TAG_LEN] = buf[body_len..].try_into().unwrap();
         let expected_tag = hmac_sha256(key, body);
-        if !ct_eq(provided_tag, &expected_tag) {
+        if !ct_eq_32(provided_tag, &expected_tag) {
             return Err(CodecError::AuthenticationFailed);
         }
         Self::decode(body)
@@ -130,9 +170,6 @@ impl Frame {
 }
 
 /// 64-sequence sliding-window replay guard (RFC 6479-style).
-///
-/// Rejects sequence `0`, duplicates, and packets older than `max_seen - 63`, while
-/// permitting bounded out-of-order arrival across multipath links.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ReplayGuard {
     max_seq: u64,
@@ -181,15 +218,12 @@ impl ReplayGuard {
     }
 }
 
-/// Pure-Rust IEEE 802.3 CRC32 (polynomial 0xEDB88320).
+/// Fast table-driven IEEE 802.3 CRC32 (polynomial 0xEDB88320).
 pub fn crc32_pair(a: &[u8], b: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &byte in a.iter().chain(b.iter()) {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        let idx = ((crc ^ byte as u32) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLE[idx];
     }
     !crc
 }
@@ -199,7 +233,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frame_roundtrip_and_tamper_detection() {
+    fn frame_roundtrip_tamper_and_trailing_bytes() {
         let frame = Frame {
             kind: FrameKind::Control,
             seq: 42,
@@ -207,8 +241,34 @@ mod tests {
         };
         let mut encoded = frame.encode().unwrap();
         assert_eq!(Frame::decode(&encoded).unwrap(), frame);
+        let mut with_trailing = encoded.clone();
+        with_trailing.push(0x00);
+        assert_eq!(Frame::decode(&with_trailing), Err(CodecError::TrailingBytes));
         encoded[HEADER_LEN + 2] ^= 0xFF;
         assert_eq!(Frame::decode(&encoded), Err(CodecError::ChecksumMismatch));
+    }
+
+    #[test]
+    fn signed_frame_rejects_wrong_key_and_trailing_bytes() {
+        let frame = Frame {
+            kind: FrameKind::Control,
+            seq: 7,
+            payload: b"ping".to_vec(),
+        };
+        let signed = frame.encode_signed(b"good-key").unwrap();
+        assert_eq!(Frame::decode_verified(&signed, b"good-key").unwrap(), frame);
+        assert_eq!(
+            Frame::decode_verified(&signed, b"bad-key"),
+            Err(CodecError::AuthenticationFailed)
+        );
+        let mut bad_body = frame.encode().unwrap();
+        bad_body.push(0xAA);
+        let tag = hmac_sha256(b"good-key", &bad_body);
+        bad_body.extend_from_slice(&tag);
+        assert_eq!(
+            Frame::decode_verified(&bad_body, b"good-key"),
+            Err(CodecError::TrailingBytes)
+        );
     }
 
     #[test]
@@ -220,7 +280,7 @@ mod tests {
         assert!(g.accept(8));
         assert!(!g.accept(8));
         assert!(g.accept(100));
-        assert!(!g.accept(20)); // older than 100 - 63
+        assert!(!g.accept(20));
         assert!(g.accept(99));
     }
 }

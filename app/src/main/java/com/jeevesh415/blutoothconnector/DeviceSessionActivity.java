@@ -8,6 +8,7 @@ import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
@@ -24,6 +25,7 @@ import android.widget.TextView;
 
 import com.jeevesh415.blutoothconnector.control.BulkTransferAuthorization;
 import com.jeevesh415.blutoothconnector.control.RemoteControlAuthorization;
+import com.jeevesh415.blutoothconnector.hive.ControllerAccessGate;
 import com.jeevesh415.blutoothconnector.protocol.Frame;
 import com.jeevesh415.blutoothconnector.protocol.Protocol;
 import com.jeevesh415.blutoothconnector.protocol.ReliableCommandClient;
@@ -35,13 +37,17 @@ import com.jeevesh415.blutoothconnector.transport.WifiAwarePathManager;
 import org.json.JSONObject;
 
 import java.io.File;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 public final class DeviceSessionActivity extends Activity {
     private static final int REQUEST_STREAM_AUDIO = 401;
     private static final int REQUEST_SCREEN_CAPTURE = 402;
     private static final int REQUEST_FILE = 403;
-    private static final int REQUEST_WIFI = 404;
+    private static final int REQUEST_WIFI_PERMS = 404;
+    private static final String STATE_SELECTED_PEER = "selected_peer";
+    private static final String STATE_PENDING_STREAM = "pending_stream_peer";
 
     private final int bg = Color.parseColor("#08111F");
     private final int panel = Color.parseColor("#101D30");
@@ -52,33 +58,40 @@ public final class DeviceSessionActivity extends Activity {
     private final int textPrimary = Color.parseColor("#F4F8FF");
     private final int textSecondary = Color.parseColor("#9DB0C8");
 
-    private ConnectionService service;
-    private MultiDeviceManager peers;
+    private volatile ConnectionService service;
+    private volatile MultiDeviceManager peers;
     private ServiceConnection connection;
+    private boolean serviceBound;
     private TextView status;
     private TextView peerInfo;
     private LinearLayout peerList;
     private DeviceSession selected;
+    private String savedSelectedAddress;
     private String pendingStreamPeer;
-    private final java.util.Map<String, ReliableCommandClient> activeClients =
-            new java.util.concurrent.ConcurrentHashMap<>();
+    private boolean pendingWifiAware;
+    private final Map<String, ReliableCommandClient> activeClients = new ConcurrentHashMap<>();
+
     private final MultiDeviceManager.Listener peerListener =
             new MultiDeviceManager.Listener() {
                 @Override public void onConnected(DeviceSession session) {
-                    runOnUiThread(() -> rebuildPeerList());
+                    ReliableCommandClient old = activeClients.remove(session.address());
+                    if (old != null) old.close();
+                    runOnUiThread(() -> {
+                        if (!isFinishing() && !isDestroyed()) rebuildPeerList();
+                    });
                 }
 
                 @Override public void onFrame(DeviceSession session, Frame frame) {
                     ReliableCommandClient client = activeClients.get(session.address());
-                    if (client != null) {
-                        client.accept(frame);
-                    }
+                    if (client != null) client.accept(frame);
                 }
 
                 @Override public void onDisconnected(DeviceSession session, Exception error) {
                     ReliableCommandClient old = activeClients.remove(session.address());
                     if (old != null) old.close();
-                    runOnUiThread(() -> rebuildPeerList());
+                    runOnUiThread(() -> {
+                        if (!isFinishing() && !isDestroyed()) rebuildPeerList();
+                    });
                 }
 
                 @Override public void onConnectError(
@@ -87,8 +100,23 @@ public final class DeviceSessionActivity extends Activity {
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        if (!ControllerAccessGate.isControllerUnlocked(this)) {
+            finish();
+            return;
+        }
+        if (state != null) {
+            savedSelectedAddress = state.getString(STATE_SELECTED_PEER);
+            pendingStreamPeer = state.getString(STATE_PENDING_STREAM);
+        }
         buildUi();
         bindService();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        if (selected != null) outState.putString(STATE_SELECTED_PEER, selected.address());
+        else if (savedSelectedAddress != null) outState.putString(STATE_SELECTED_PEER, savedSelectedAddress);
+        if (pendingStreamPeer != null) outState.putString(STATE_PENDING_STREAM, pendingStreamPeer);
     }
 
     private int dp(int value) {
@@ -106,7 +134,6 @@ public final class DeviceSessionActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(18), dp(20), dp(18), dp(28));
 
-        // --- TOP BAR ---
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
@@ -116,9 +143,8 @@ public final class DeviceSessionActivity extends Activity {
         backBtn.setTextSize(26);
         backBtn.setTextColor(textPrimary);
         backBtn.setPadding(0, 0, 0, 0);
-        android.graphics.drawable.GradientDrawable backBg =
-                new android.graphics.drawable.GradientDrawable();
-        backBg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+        GradientDrawable backBg = new GradientDrawable();
+        backBg.setShape(GradientDrawable.OVAL);
         backBg.setColor(panel2);
         backBg.setStroke(dp(1), border);
         backBtn.setBackground(backBg);
@@ -146,7 +172,6 @@ public final class DeviceSessionActivity extends Activity {
         peerList.setOrientation(LinearLayout.VERTICAL);
         root.addView(peerList);
 
-        // --- 3x3 AIRDROID ICON GRID ---
         addSection(root, "REMOTE");
         root.addView(tileRow(
                 iconTile("🖥️", "Screen", blueFill, accent, textPrimary, v -> openViewer()),
@@ -163,7 +188,6 @@ public final class DeviceSessionActivity extends Activity {
                 iconTile("⚡", "Wi-Fi", panel2, border, accent, v -> startWifiDirect()),
                 iconTile("📶", "Aware", panel2, border, textPrimary, v -> startWifiAware())));
 
-        // --- SECURITY 2x2 ---
         addSection(root, "PERMISSIONS");
         root.addView(twoTileRow(
                 compactTile("✅", "Allow Touch", panel, border, green, v -> authorize(true)),
@@ -171,11 +195,18 @@ public final class DeviceSessionActivity extends Activity {
         addGap(root, dp(8));
         root.addView(twoTileRow(
                 compactTile("✅", "Allow Files", panel, border, green, v -> authorizeBulk(true)),
-                compactTile("🔄", "Reset Pin", panel, border, red, v -> forgetPeerIdentityPin())));
+                compactTile("🚫", "Block Files", panel, border, textSecondary, v -> authorizeBulk(false))));
         addGap(root, dp(8));
         root.addView(twoTileRow(
                 compactTile("♿", "Accessibility", panel, border, textPrimary, v -> openAccessibility()),
-                compactTile("🛡️", "Admin", panel, border, textPrimary, v -> openDeviceAdmin())));
+                compactTile("🔄", "Reset Pin", panel, border, red, v -> forgetPeerIdentityPin())));
+        addGap(root, dp(8));
+        root.addView(twoTileRow(
+                compactTile("🛡️", "Device Admin", panel, border, textPrimary, v -> openDeviceAdmin()),
+                compactTile("🔒", "Lock Phone A", panel, border, textSecondary, v -> {
+                    ControllerAccessGate.lock(this);
+                    finish();
+                })));
 
         addGap(root, dp(14));
         status = text("● Ready", 12, textSecondary);
@@ -218,8 +249,7 @@ public final class DeviceSessionActivity extends Activity {
         tile.setOrientation(LinearLayout.VERTICAL);
         tile.setGravity(Gravity.CENTER);
         tile.setPadding(dp(8), dp(12), dp(8), dp(12));
-        android.graphics.drawable.GradientDrawable shape =
-                new android.graphics.drawable.GradientDrawable();
+        GradientDrawable shape = new GradientDrawable();
         shape.setColor(bgColor);
         shape.setCornerRadius(dp(20));
         shape.setStroke(dp(1), strokeColor);
@@ -248,8 +278,7 @@ public final class DeviceSessionActivity extends Activity {
         tile.setOrientation(LinearLayout.HORIZONTAL);
         tile.setGravity(Gravity.CENTER);
         tile.setPadding(dp(10), dp(6), dp(10), dp(6));
-        android.graphics.drawable.GradientDrawable shape =
-                new android.graphics.drawable.GradientDrawable();
+        GradientDrawable shape = new GradientDrawable();
         shape.setColor(bgColor);
         shape.setCornerRadius(dp(15));
         shape.setStroke(dp(1), strokeColor);
@@ -274,47 +303,10 @@ public final class DeviceSessionActivity extends Activity {
         return t;
     }
 
-    private LinearLayout card() {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(20, 18, 20, 18);
-        android.graphics.drawable.GradientDrawable bgShape =
-                new android.graphics.drawable.GradientDrawable();
-        bgShape.setColor(panel);
-        bgShape.setCornerRadius(22f);
-        card.setBackground(bgShape);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-        lp.bottomMargin = 8;
-        card.setLayoutParams(lp);
-        return card;
-    }
-
-    private Button addButton(LinearLayout root, String label, int background,
-            int foreground, View.OnClickListener listener) {
-        Button b = new Button(this);
-        b.setText(label);
-        b.setTextSize(13);
-        b.setTextColor(foreground);
-        b.setAllCaps(false);
-        b.setGravity(Gravity.CENTER_VERTICAL);
-        b.setPadding(18, 2, 18, 2);
-        android.graphics.drawable.GradientDrawable shape =
-                new android.graphics.drawable.GradientDrawable();
-        shape.setColor(background == Color.TRANSPARENT ? panel : background);
-        shape.setCornerRadius(19f);
-        b.setBackground(shape);
-        b.setOnClickListener(listener);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, 56);
-        lp.bottomMargin = 8;
-        b.setLayoutParams(lp);
-        root.addView(b);
-        return b;
-    }
-
     private void addSection(LinearLayout root, String label) {
         TextView s = text(label, 11, accent);
         s.setTypeface(null, Typeface.BOLD);
-        s.setPadding(4, 16, 4, 7);
+        s.setPadding(dp(4), dp(16), dp(4), dp(7));
         root.addView(s);
     }
 
@@ -326,7 +318,7 @@ public final class DeviceSessionActivity extends Activity {
         connection = new ServiceConnection() {
             @Override public void onServiceConnected(ComponentName name, IBinder binder) {
                 service = ((ConnectionService.LocalBinder) binder).service();
-                peers = service.peers();
+                peers = service == null ? null : service.peers();
                 if (peers != null) peers.addListener(peerListener);
                 rebuildPeerList();
             }
@@ -337,7 +329,7 @@ public final class DeviceSessionActivity extends Activity {
                 service = null;
                 peers = null;
                 selected = null;
-                peerInfo.setText("Disconnected");
+                if (peerInfo != null) peerInfo.setText("Disconnected");
             }
         };
 
@@ -345,53 +337,63 @@ public final class DeviceSessionActivity extends Activity {
         try {
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent);
             else startService(intent);
-            bindService(intent, connection, BIND_AUTO_CREATE);
+            serviceBound = bindService(intent, connection, BIND_AUTO_CREATE);
         } catch (Exception e) {
             peerInfo.setText("Connection service unavailable");
         }
     }
 
     private void rebuildPeerList() {
+        if (peerList == null) return;
         peerList.removeAllViews();
-        if (peers == null || peers.sessions().isEmpty()) {
+        MultiDeviceManager localPeers = peers;
+        if (localPeers == null || localPeers.sessions().isEmpty()) {
             selected = null;
             peerInfo.setText("No connected peer");
             status.setText("Connect a device first.");
-            TextView empty = text("No active device sessions.", 13, textSecondary);
-            peerList.addView(empty);
+            peerList.addView(text("No active device sessions.", 13, textSecondary));
             return;
         }
 
-        for (DeviceSession session : peers.sessions()) {
+        if (selected == null && savedSelectedAddress != null) {
+            selected = localPeers.session(savedSelectedAddress);
+        }
+
+        for (DeviceSession session : localPeers.sessions()) {
             Button peer = new Button(this);
             peer.setText("●  " + safeName(session.device) + "\n    " + session.address());
             peer.setAllCaps(false);
             peer.setGravity(Gravity.CENTER_VERTICAL);
             peer.setTextColor(textPrimary);
             peer.setTextSize(13);
-            peer.setPadding(16, 4, 16, 4);
-            android.graphics.drawable.GradientDrawable shape =
-                    new android.graphics.drawable.GradientDrawable();
+            peer.setPadding(dp(16), dp(6), dp(16), dp(6));
+            GradientDrawable shape = new GradientDrawable();
             shape.setColor(panel2);
-            shape.setCornerRadius(18f);
+            shape.setCornerRadius(dp(16));
+            boolean isSel = selected != null && session.address().equals(selected.address());
+            shape.setStroke(dp(1), isSel ? accent : Color.parseColor("#243B5C"));
             peer.setBackground(shape);
             peer.setOnClickListener(v -> {
                 selected = session;
-                showSelected();
+                savedSelectedAddress = session.address();
                 rebuildPeerList();
             });
-            peerList.addView(peer, new LinearLayout.LayoutParams(-1, 62));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(64));
+            lp.bottomMargin = dp(8);
+            peerList.addView(peer, lp);
         }
 
         if (selected == null || !containsSelected()) {
-            selected = peers.sessions().iterator().next();
+            selected = localPeers.sessions().iterator().next();
+            savedSelectedAddress = selected.address();
         }
         showSelected();
     }
 
     private boolean containsSelected() {
-        if (selected == null || peers == null) return false;
-        for (DeviceSession s : peers.sessions()) {
+        MultiDeviceManager localPeers = peers;
+        if (selected == null || localPeers == null) return false;
+        for (DeviceSession s : localPeers.sessions()) {
             if (selected.address().equals(s.address())) return true;
         }
         return false;
@@ -399,20 +401,21 @@ public final class DeviceSessionActivity extends Activity {
 
     private void showSelected() {
         if (selected == null) return;
-        peerInfo.setText(
-                "●  " + safeName(selected.device)
-                        + "\n" + selected.address()
-                        + "\nRTT EWMA  " + selected.metrics.ewmaMs() + " ms"
-                        + "   •   p95  " + selected.metrics.p95Ms() + " ms");
+        peerInfo.setText(String.format(Locale.US,
+                "●  %s\n%s\nRTT %.1f ms • p95 %d ms",
+                safeName(selected.device),
+                selected.address(),
+                selected.metrics.ewmaMs(),
+                selected.metrics.p95Ms()));
         peerInfo.setTextColor(green);
-        status.setText("Unified session ready. Selected device can be controlled from this dashboard.");
-        status.setTextColor(textSecondary);
     }
 
     private DeviceSession selectedSession() {
+        MultiDeviceManager localPeers = peers;
         if (selected != null && containsSelected()) return selected;
-        if (peers == null || peers.sessions().isEmpty()) return null;
-        selected = peers.sessions().iterator().next();
+        if (localPeers == null || localPeers.sessions().isEmpty()) return null;
+        selected = localPeers.sessions().iterator().next();
+        savedSelectedAddress = selected.address();
         return selected;
     }
 
@@ -432,38 +435,61 @@ public final class DeviceSessionActivity extends Activity {
     }
 
     private void openViewer() {
-        if (selectedSession() == null) {
+        DeviceSession session = selectedSession();
+        if (session == null) {
             status.setText("No connected device.");
             return;
         }
         startActivity(new Intent(this, RtcViewerActivity.class)
-                .putExtra("peer_address", selected.address()));
+                .putExtra("peer_address", session.address()));
     }
 
     private void stopStream() {
+        ConnectionService localService = service;
         DeviceSession session = selectedSession();
-        if (session == null) { status.setText("No connected device."); return; }
-        try {
-            service.rtc().requestStop(session);
-            status.setText("Remote stream stop requested.");
-        } catch (Exception e) {
-            status.setText("Could not stop remote stream: " + e.getMessage());
+        if (localService == null || session == null) {
+            status.setText("No connected device.");
+            return;
         }
+        Thread t = new Thread(() -> {
+            try {
+                localService.rtc().requestStop(session);
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        status.setText("Remote stream stop requested.");
+                    }
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        status.setText("Could not stop stream: " + e.getMessage());
+                    }
+                });
+            }
+        }, "rtc-stop-req");
+        t.setDaemon(true);
+        t.start();
     }
 
     private ReliableCommandClient clientFor(DeviceSession session) {
         return activeClients.computeIfAbsent(
                 session.address(),
                 ignored -> new ReliableCommandClient(
-                        frame -> session.connection.send(frame),
-                        session.metrics::adaptiveTimeoutMs));
+                        session::sendFrame,
+                        session.metrics::adaptiveTimeoutMs,
+                        session::nextSequence));
     }
 
     private void closeActiveClients() {
-        for (ReliableCommandClient client : activeClients.values()) {
-            client.close();
-        }
+        for (ReliableCommandClient client : activeClients.values()) client.close();
         activeClients.clear();
+    }
+
+    private String frameErrorMessage(Frame frame) {
+        if (frame == null || !Protocol.ERROR.equals(frame.type)) return null;
+        String msg = frame.payload.optString("message", "");
+        String code = frame.payload.optString("code", "ERROR");
+        return msg.isEmpty() ? code : msg;
     }
 
     private void toggleRemoteTorch() {
@@ -474,8 +500,14 @@ public final class DeviceSessionActivity extends Activity {
             clientFor(session)
                     .execute(session.nextSequence(), "device.torch", "toggle", null)
                     .whenComplete((frame, error) -> runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
                         if (error != null) {
                             status.setText("Torch failed: " + error.getMessage());
+                            return;
+                        }
+                        String protoErr = frameErrorMessage(frame);
+                        if (protoErr != null) {
+                            status.setText("Torch denied: " + protoErr);
                             return;
                         }
                         JSONObject result = frame.payload.optJSONObject("result");
@@ -488,16 +520,23 @@ public final class DeviceSessionActivity extends Activity {
     }
 
     private void queryDevice() {
+        ConnectionService localService = service;
         DeviceSession session = selectedSession();
-        if (session == null) { status.setText("No connected device."); return; }
+        if (localService == null || session == null) { status.setText("No connected device."); return; }
         try {
-            service.refreshCapabilities();
+            localService.refreshCapabilities();
             status.setText("Querying device…");
             clientFor(session)
                     .execute(session.nextSequence(), "device.info", "get", null)
                     .whenComplete((frame, error) -> runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
                         if (error != null) {
                             status.setText("Device query failed: " + error.getMessage());
+                            return;
+                        }
+                        String protoErr = frameErrorMessage(frame);
+                        if (protoErr != null) {
+                            status.setText("Query error: " + protoErr);
                             return;
                         }
                         JSONObject result = frame.payload.optJSONObject("result");
@@ -518,6 +557,7 @@ public final class DeviceSessionActivity extends Activity {
     private void launchApp() {
         DeviceSession session = selectedSession();
         if (session == null) { status.setText("No connected device."); return; }
+        if (isFinishing() || isDestroyed()) return;
 
         EditText input = new EditText(this);
         input.setHint("package.name");
@@ -530,12 +570,18 @@ public final class DeviceSessionActivity extends Activity {
                 .setPositiveButton("Launch", (d, w) -> {
                     try {
                         clientFor(session).execute(session.nextSequence(), "app.control", "launch",
-                                new JSONObject().put("packageName",
-                                        input.getText().toString().trim()))
-                                .whenComplete((frame, error) -> runOnUiThread(() ->
-                                        status.setText(error == null
-                                                ? "App launched."
-                                                : "Launch failed: " + error.getMessage())));
+                                new JSONObject().put("packageName", input.getText().toString().trim()))
+                                .whenComplete((frame, error) -> runOnUiThread(() -> {
+                                    if (isFinishing() || isDestroyed()) return;
+                                    if (error != null) {
+                                        status.setText("Launch failed: " + error.getMessage());
+                                        return;
+                                    }
+                                    String protoErr = frameErrorMessage(frame);
+                                    status.setText(protoErr == null
+                                            ? "App launched."
+                                            : "Launch failed: " + protoErr);
+                                }));
                     } catch (Exception e) {
                         status.setText("Launch failed.");
                     }
@@ -553,10 +599,24 @@ public final class DeviceSessionActivity extends Activity {
         startActivityForResult(intent, REQUEST_FILE);
     }
 
+    private boolean ensureWifiPermission(boolean aware) {
+        String perm = Build.VERSION.SDK_INT >= 33
+                ? Manifest.permission.NEARBY_WIFI_DEVICES
+                : Manifest.permission.ACCESS_FINE_LOCATION;
+        if (checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED) {
+            return true;
+        }
+        pendingWifiAware = aware;
+        requestPermissions(new String[]{perm}, REQUEST_WIFI_PERMS);
+        return false;
+    }
+
     private void startWifiDirect() {
-        if (service == null) { status.setText("Connection service unavailable."); return; }
+        ConnectionService localService = service;
+        if (localService == null) { status.setText("Connection service unavailable."); return; }
+        if (!ensureWifiPermission(false)) return;
         try {
-            service.startWifiDirect();
+            localService.startWifiDirect();
             status.setText("Wi-Fi Direct discovery started.");
         } catch (Exception e) {
             status.setText("Wi-Fi Direct could not start: " + e.getMessage());
@@ -564,6 +624,8 @@ public final class DeviceSessionActivity extends Activity {
     }
 
     private void startWifiAware() {
+        ConnectionService localService = service;
+        if (localService == null) { status.setText("Connection service unavailable."); return; }
         if (Build.VERSION.SDK_INT < 31) {
             status.setText("Wi-Fi Aware requires Android 12+.");
             return;
@@ -572,8 +634,9 @@ public final class DeviceSessionActivity extends Activity {
             status.setText("Wi-Fi Aware is not available on this device.");
             return;
         }
+        if (!ensureWifiPermission(true)) return;
         try {
-            service.startWifiAware();
+            localService.startWifiAware();
             status.setText("Wi-Fi Aware transport starting.");
         } catch (SecurityException e) {
             status.setText("Wi-Fi Aware permission is required.");
@@ -591,8 +654,7 @@ public final class DeviceSessionActivity extends Activity {
         pendingStreamPeer = session.address();
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},
-                    REQUEST_STREAM_AUDIO);
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQUEST_STREAM_AUDIO);
             return;
         }
         requestScreenCapture();
@@ -602,30 +664,46 @@ public final class DeviceSessionActivity extends Activity {
         MediaProjectionManager manager =
                 (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
         if (manager == null) {
+            pendingStreamPeer = null;
             status.setText("MediaProjection is unavailable.");
             return;
         }
-        startActivityForResult(manager.createScreenCaptureIntent(),
-                REQUEST_SCREEN_CAPTURE);
+        startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_SCREEN_CAPTURE);
         status.setText("Approve Android's screen-capture prompt.");
+    }
+
+    @Override public void onRequestPermissionsResult(
+            int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        if (requestCode == REQUEST_STREAM_AUDIO) {
+            if (granted && pendingStreamPeer != null) {
+                requestScreenCapture();
+            } else {
+                pendingStreamPeer = null;
+                status.setText("Microphone permission is required for screen sharing.");
+            }
+        } else if (requestCode == REQUEST_WIFI_PERMS) {
+            if (granted) {
+                if (pendingWifiAware) startWifiAware();
+                else startWifiDirect();
+            } else {
+                status.setText("Wi-Fi discovery permission denied.");
+            }
+        }
     }
 
     private void authorizeBulk(boolean allow) {
         DeviceSession session = selectedSession();
-        if (session == null) {
-            status.setText("No connected device.");
-            return;
-        }
+        if (session == null) { status.setText("No connected device."); return; }
         try {
-            if (allow) {
-                BulkTransferAuthorization.authorize(this, session.address());
-            } else {
-                BulkTransferAuthorization.revoke(this, session.address());
-            }
-            if (service != null) service.refreshCapabilitiesAndRotateBulkToken();
+            if (allow) BulkTransferAuthorization.authorize(this, session.address());
+            else BulkTransferAuthorization.revoke(this, session.address());
+            ConnectionService localService = service;
+            if (localService != null) localService.refreshCapabilitiesAndRotateBulkToken();
             status.setText(allow
                     ? "File transfer authorized for this peer."
-                    : "File transfer revoked for this peer.");
+                    : "File transfer blocked for this peer.");
         } catch (Exception error) {
             status.setText("File-transfer authorization failed: " + error.getMessage());
         }
@@ -637,45 +715,37 @@ public final class DeviceSessionActivity extends Activity {
         try {
             if (allow) RemoteControlAuthorization.authorize(this, session.address());
             else RemoteControlAuthorization.revoke(this, session.address());
-            service.refreshCapabilities();
+            ConnectionService localService = service;
+            if (localService != null) localService.refreshCapabilities();
             status.setText(allow
                     ? "Remote control authorized for this device."
-                    : "Remote control revoked for this device.");
+                    : "Remote control blocked for this device.");
         } catch (Exception e) {
             status.setText("Authorization change failed.");
         }
     }
 
     private void forgetPeerIdentityPin() {
+        MultiDeviceManager localPeers = peers;
         DeviceSession session = selectedSession();
-        if (session == null || peers == null) {
+        if (session == null || localPeers == null) {
             status.setText("Select a connected peer first.");
             return;
         }
+        if (isFinishing() || isDestroyed()) return;
 
         final String address = session.address();
         new android.app.AlertDialog.Builder(this)
                 .setTitle("Forget trusted peer identity?")
-                .setMessage(
-                        "This removes only this phone's stored application-key pin "
-                                + "for " + address + " and reconnects. Use it only "
-                                + "after deliberately reinstalling the selected peer's "
-                                + "app or verifying an identity reset. The next session "
-                                + "will trust the key the peer presents. Do not use this "
-                                + "to dismiss an unexpected identity-change warning.")
+                .setMessage("Removes stored identity pin and revokes authorizations for " + address + " and reconnects.")
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Forget and reconnect", (dialog, which) -> {
                     try {
-                        SessionAuthenticator.forgetPeer(
-                                getApplicationContext(), address);
-                        peers.reconnect(address);
-                        status.setText(
-                                "Peer pin cleared. Reconnect scheduled; verify the "
-                                        + "selected device before using remote-control features.");
+                        SessionAuthenticator.forgetPeer(getApplicationContext(), address);
+                        localPeers.reconnect(address);
+                        status.setText("Peer pin cleared. Re-authorize after reconnecting.");
                     } catch (Exception error) {
-                        status.setText(
-                                "Could not reset peer identity pin: "
-                                        + error.getMessage());
+                        status.setText("Could not reset peer identity pin: " + error.getMessage());
                     }
                 })
                 .show();
@@ -691,8 +761,7 @@ public final class DeviceSessionActivity extends Activity {
 
     private void openDeviceAdmin() {
         try {
-            Intent intent = new Intent(
-                    android.app.admin.DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN);
+            Intent intent = new Intent(android.app.admin.DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN);
             intent.putExtra(
                     android.app.admin.DevicePolicyManager.EXTRA_DEVICE_ADMIN,
                     new ComponentName(this,
@@ -703,17 +772,19 @@ public final class DeviceSessionActivity extends Activity {
         }
     }
 
-
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
 
         if (requestCode == REQUEST_SCREEN_CAPTURE) {
-            if (resultCode != RESULT_OK || data == null || pendingStreamPeer == null) {
+            final String targetPeer = pendingStreamPeer;
+            pendingStreamPeer = null; // Clear immediately to prevent consent loop on resume/back.
+            ConnectionService localService = service;
+            if (resultCode != RESULT_OK || data == null || targetPeer == null || localService == null) {
                 status.setText("Screen capture was not granted.");
                 return;
             }
             try {
-                service.startScreenShare(pendingStreamPeer, resultCode, data);
+                localService.startScreenShare(targetPeer, resultCode, data);
                 status.setText("Screen + microphone streaming started.");
             } catch (Exception e) {
                 status.setText("Could not start stream: " + e.getMessage());
@@ -724,37 +795,46 @@ public final class DeviceSessionActivity extends Activity {
         if (requestCode != REQUEST_FILE || resultCode != RESULT_OK
                 || data == null || data.getData() == null) return;
 
+        MultiDeviceManager localPeers = peers;
+        DeviceSession session = selectedSession();
+        if (localPeers == null || session == null) {
+            status.setText("Selected device disconnected.");
+            return;
+        }
+
+        File staged = null;
         try {
-            File staged = stageUri(data.getData());
-            DeviceSession session = selectedSession();
-            if (session == null) {
-                status.setText("Selected device disconnected.");
-                return;
-            }
-            peers.transferFile(session.address(), staged,
+            staged = stageUri(data.getData());
+            final File fileToSend = staged;
+            localPeers.transferFile(session.address(), fileToSend,
                     new MultiDeviceManager.TransferListener() {
                         @Override public void onComplete(DeviceSession peer, long bytes) {
+                            fileToSend.delete();
                             runOnUiThread(() -> {
-                                status.setText("Transfer complete • " + bytes + " bytes");
-                                staged.delete();
+                                if (!isFinishing() && !isDestroyed()) {
+                                    status.setText("Transfer complete • " + bytes + " bytes");
+                                }
                             });
                         }
 
                         @Override public void onError(DeviceSession peer, Exception error) {
+                            fileToSend.delete();
                             runOnUiThread(() -> {
-                                status.setText("Transfer failed: " + error.getMessage());
-                                staged.delete();
+                                if (!isFinishing() && !isDestroyed()) {
+                                    status.setText("Transfer failed: " + error.getMessage());
+                                }
                             });
                         }
                     });
-            status.setText("Sending " + staged.getName() + "…");
+            status.setText("Sending " + fileToSend.getName() + "…");
         } catch (Exception e) {
+            if (staged != null) staged.delete();
             status.setText("Could not stage file: " + e.getMessage());
         }
     }
 
     private File stageUri(Uri uri) throws Exception {
-        String name = "upload-" + System.currentTimeMillis() + ".bin";
+        String safeSuffix = ".bin";
         android.database.Cursor cursor = getContentResolver().query(
                 uri, new String[]{"_display_name"}, null, null, null);
         if (cursor != null) {
@@ -762,14 +842,18 @@ public final class DeviceSessionActivity extends Activity {
                 if (cursor.moveToFirst()) {
                     String display = cursor.getString(0);
                     if (display != null && !display.isEmpty()) {
-                        name = display.replaceAll("[^a-zA-Z0-9._-]", "_");
+                        String cleaned = display.replaceAll("[^a-zA-Z0-9._-]", "_");
+                        int dot = cleaned.lastIndexOf('.');
+                        if (dot > 0 && dot < cleaned.length() - 1 && cleaned.length() - dot <= 16) {
+                            safeSuffix = cleaned.substring(dot);
+                        }
                     }
                 }
             } finally {
                 cursor.close();
             }
         }
-        File target = new File(getCacheDir(), name);
+        File target = File.createTempFile("hive-send-", safeSuffix, getCacheDir());
         try (java.io.InputStream in = getContentResolver().openInputStream(uri);
              java.io.OutputStream out = new java.io.BufferedOutputStream(
                      new java.io.FileOutputStream(target), 1024 * 1024)) {
@@ -777,25 +861,28 @@ public final class DeviceSessionActivity extends Activity {
             byte[] buffer = new byte[1024 * 1024];
             int n;
             while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+        } catch (Exception error) {
+            target.delete();
+            throw error;
         }
         return target;
     }
 
     @Override protected void onResume() {
         super.onResume();
-        if (peers != null) rebuildPeerList();
-        if (pendingStreamPeer != null
-                && checkSelfPermission(Manifest.permission.RECORD_AUDIO)
-                    == PackageManager.PERMISSION_GRANTED) {
-            requestScreenCapture();
+        if (!ControllerAccessGate.isControllerUnlocked(this)) {
+            finish();
+            return;
         }
+        if (peers != null) rebuildPeerList();
     }
 
     @Override protected void onDestroy() {
         if (peers != null) peers.removeListener(peerListener);
         closeActiveClients();
-        if (connection != null) {
+        if (serviceBound && connection != null) {
             try { unbindService(connection); } catch (Exception ignored) {}
+            serviceBound = false;
         }
         service = null;
         peers = null;

@@ -12,7 +12,9 @@ public final class DeviceInfoCapability implements Capability {
     @Override public String version() { return "1.0"; }
 
     @Override public boolean canHandle(Frame command) {
-        return Protocol.COMMAND.equals(command.type)
+        return command != null
+                && Protocol.COMMAND.equals(command.type)
+                && id().equals(command.payload.optString("capability", ""))
                 && "get".equals(command.payload.optString("operation", ""));
     }
 

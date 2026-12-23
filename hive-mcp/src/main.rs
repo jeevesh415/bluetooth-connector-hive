@@ -5,23 +5,38 @@
 //! nodes, and send authenticated control commands from natural-language user requests.
 //!
 //! Auth boundary:
-//! - Set `HIVE_MCP_BEARER_TOKEN` (OAuth 2.0 / personal bearer token) to require `auth_token`
-//!   on mutating `hive_send_control` calls, verified in constant time with `hive_core::crypto::ct_eq`.
+//! - Set `HIVE_MCP_BEARER_TOKEN` to require `auth_token` on live agent calls (`hive_ping_agent`
+//!   and `hive_send_control`), verified in constant time with `hive_core::crypto::ct_eq`.
+//! - By default, live agent calls are restricted to loopback addresses (`127.0.0.1`, `::1`,
+//!   `localhost`) to prevent SSRF / HMAC-oracle abuse. Set `HIVE_MCP_ALLOWED_HOSTS` (comma-separated
+//!   host:port entries) to explicitly permit LAN targets.
 //! - Set `HIVE_SESSION_KEY` to sign `hive-agent` TCP frames with HMAC-SHA256.
 
 mod json;
 
 use std::io::{self, BufRead, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use hive_core::crypto::ct_eq;
 use hive_core::math::{optimal_inflight_window, recommended_fec_parity, KalmanMotion1D};
-use hive_core::protocol::{Frame, FrameKind, AUTH_TAG_LEN, HEADER_LEN, MAX_PAYLOAD_LEN};
+use hive_core::protocol::{
+    validate_header, Frame, FrameKind, AUTH_TAG_LEN, HEADER_LEN, MAX_UNAUTH_PAYLOAD_LEN,
+};
 use json::{quote_str, Json};
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const DEFAULT_AGENT_ADDR: &str = "127.0.0.1:47821";
+const MAX_LINE_BYTES: usize = 1024 * 1024; // 1 MiB cap per JSON-RPC message.
+const MAX_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_DATA_SHARDS: u64 = 256;
+
+static NEXT_AGENT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_agent_seq() -> u64 {
+    NEXT_AGENT_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 fn rpc_result(id: &Json, result_json: &str) -> String {
     format!(
@@ -51,16 +66,54 @@ fn tools_list_json() -> &'static str {
       {"name":"hive_list_capabilities","description":"List available Hive capabilities across Phone A/B and desktop nodes.","inputSchema":{"type":"object","properties":{}}},
       {"name":"hive_optimal_transfer_plan","description":"Compute optimal BDP in-flight chunk window and adaptive FEC parity shards for a wireless link.","inputSchema":{"type":"object","properties":{"throughput_bps":{"type":"number"},"rtt_ms":{"type":"number"},"chunk_bytes":{"type":"integer"},"data_shards":{"type":"integer"},"loss_rate":{"type":"number"}},"required":["throughput_bps","rtt_ms"]}},
       {"name":"hive_predict_pointer","description":"Predict latency-compensated pointer position using the 2-state KalmanMotion1D filter.","inputSchema":{"type":"object","properties":{"samples":{"type":"array","items":{"type":"object","properties":{"pos":{"type":"number"},"t_sec":{"type":"number"}},"required":["pos","t_sec"]}},"lookahead_sec":{"type":"number"}},"required":["samples","lookahead_sec"]}},
-      {"name":"hive_ping_agent","description":"Ping a live hive-agent node over the Hive binary protocol and measure round-trip time.","inputSchema":{"type":"object","properties":{"addr":{"type":"string"},"payload":{"type":"string"}}}},
-      {"name":"hive_send_control","description":"Send a control command to a hive-agent node (requires matching auth_token when HIVE_MCP_BEARER_TOKEN is set).","inputSchema":{"type":"object","properties":{"addr":{"type":"string"},"command":{"type":"string"},"auth_token":{"type":"string"}},"required":["command"]}}
+      {"name":"hive_ping_agent","description":"Ping a live hive-agent node over the Hive binary protocol and measure round-trip time (loopback or HIVE_MCP_ALLOWED_HOSTS; requires auth_token when HIVE_MCP_BEARER_TOKEN is set).","inputSchema":{"type":"object","properties":{"addr":{"type":"string"},"payload":{"type":"string"},"auth_token":{"type":"string"}}}},
+      {"name":"hive_send_control","description":"Send a control command to a hive-agent node (loopback or HIVE_MCP_ALLOWED_HOSTS; requires auth_token when HIVE_MCP_BEARER_TOKEN is set).","inputSchema":{"type":"object","properties":{"addr":{"type":"string"},"command":{"type":"string"},"auth_token":{"type":"string"}},"required":["command"]}}
     ]}"#
+}
+
+fn is_allowed_agent_addr(addr: &str) -> Result<(), String> {
+    if let Ok(sock) = addr.parse::<SocketAddr>() {
+        if sock.ip().is_loopback() {
+            return Ok(());
+        }
+    } else if addr.starts_with("localhost:") {
+        return Ok(());
+    }
+    if let Ok(allowlist) = std::env::var("HIVE_MCP_ALLOWED_HOSTS") {
+        if allowlist
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(|entry| entry == addr)
+        {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "target address '{addr}' is not loopback or in HIVE_MCP_ALLOWED_HOSTS"
+    ))
+}
+
+fn check_bearer(args: &Json, mcp_bearer: Option<&[u8]>) -> Result<(), String> {
+    if let Some(required_token) = mcp_bearer {
+        let provided = args
+            .get("auth_token")
+            .and_then(Json::as_str)
+            .unwrap_or("");
+        if !ct_eq(provided.as_bytes(), required_token) {
+            return Err("Unauthorized: invalid or missing auth_token.".to_string());
+        }
+    }
+    Ok(())
 }
 
 fn exchange_agent_frame(
     addr: &str,
     frame: &Frame,
     session_key: Option<&[u8]>,
+    expected_kind: FrameKind,
 ) -> Result<(Frame, f64), String> {
+    is_allowed_agent_addr(addr)?;
     let start = Instant::now();
     let mut stream = TcpStream::connect(addr)
         .map_err(|e| format!("connect failed ({addr}): {e}"))?;
@@ -78,10 +131,8 @@ fn exchange_agent_frame(
 
     let mut header = [0u8; HEADER_LEN];
     stream.read_exact(&mut header).map_err(|e| format!("read header error: {e}"))?;
-    let len = u32::from_be_bytes([header[12], header[13], header[14], header[15]]) as usize;
-    if len > MAX_PAYLOAD_LEN {
-        return Err(format!("payload too large: {len}"));
-    }
+    let (_kind, _seq, len, _crc) = validate_header(&header, MAX_UNAUTH_PAYLOAD_LEN)
+        .map_err(|e| format!("invalid response header: {e:?}"))?;
     let tag_len = if session_key.is_some() { AUTH_TAG_LEN } else { 0 };
     let mut full = Vec::with_capacity(HEADER_LEN + len + tag_len);
     full.extend_from_slice(&header);
@@ -94,6 +145,19 @@ fn exchange_agent_frame(
         None => Frame::decode(&full),
     }
     .map_err(|e| format!("decode error: {e:?}"))?;
+
+    if reply.seq == 0 {
+        return Err("agent returned invalid zero sequence number".to_string());
+    }
+    if reply.kind == FrameKind::Error {
+        return Err(format!("agent error: {}", String::from_utf8_lossy(&reply.payload)));
+    }
+    if reply.kind != expected_kind {
+        return Err(format!(
+            "unexpected reply kind: {:?} (expected {expected_kind:?})",
+            reply.kind
+        ));
+    }
 
     Ok((reply, start.elapsed().as_secs_f64() * 1000.0))
 }
@@ -116,26 +180,41 @@ fn call_tool(
             )
         }
         "hive_list_capabilities" => tool_text(
-            r#"{"android":["screen_share_webrtc","touch_motion_control_accessibility","device_state","app_launch","sensors_fusion","wifi_direct_aware_bulk","access_code_gate","camera_webrtc_ready"],"desktop_hive_agent":["hello_capabilities","heartbeat","control_dryrun","udp_auto_discovery_beacon","hmac_sha256_auth"]}"#,
+            r#"{"android":["screen_share_webrtc","touch_motion_control_accessibility","flashlight_torch","device_state","app_launch","sensors_fusion","wifi_direct_aware_bulk","access_code_gate","camera_webrtc_ready"],"desktop_hive_agent":["hello_capabilities","heartbeat","control_dryrun","udp_auto_discovery_beacon","hmac_sha256_auth"]}"#,
             false,
         ),
         "hive_optimal_transfer_plan" => {
             let bps = args.get("throughput_bps").and_then(Json::as_f64).unwrap_or(0.0);
             let rtt = args.get("rtt_ms").and_then(Json::as_f64).unwrap_or(0.0);
-            let chunk = args.get("chunk_bytes").and_then(Json::as_u64).unwrap_or(1_048_576) as usize;
-            let shards = args.get("data_shards").and_then(Json::as_u64).unwrap_or(16) as usize;
+            let chunk = args
+                .get("chunk_bytes")
+                .and_then(Json::as_u64)
+                .unwrap_or(1_048_576)
+                .clamp(1, MAX_CHUNK_BYTES) as usize;
+            let shards = args
+                .get("data_shards")
+                .and_then(Json::as_u64)
+                .unwrap_or(16)
+                .clamp(1, MAX_DATA_SHARDS) as usize;
             let loss = args.get("loss_rate").and_then(Json::as_f64).unwrap_or(0.0);
+            if !bps.is_finite() || !rtt.is_finite() || !loss.is_finite() {
+                return tool_text("Numeric parameters must be finite.", true);
+            }
+            let clamped_loss = loss.clamp(0.0, 0.99);
             let window = optimal_inflight_window(bps, rtt, chunk, 1, 64);
-            let parity = recommended_fec_parity(shards, loss);
+            let parity = recommended_fec_parity(shards, clamped_loss);
             tool_text(
                 &format!(
-                    "{{\"optimal_inflight_chunks\":{window},\"chunk_bytes\":{chunk},\"data_shards\":{shards},\"recommended_fec_parity_shards\":{parity},\"loss_rate\":{loss:.4}}}"
+                    "{{\"optimal_inflight_chunks\":{window},\"chunk_bytes\":{chunk},\"data_shards\":{shards},\"recommended_fec_parity_shards\":{parity},\"loss_rate\":{clamped_loss:.4}}}"
                 ),
                 false,
             )
         }
         "hive_predict_pointer" => {
             let lookahead = args.get("lookahead_sec").and_then(Json::as_f64).unwrap_or(0.03);
+            if !lookahead.is_finite() {
+                return tool_text("lookahead_sec must be finite.", true);
+            }
             let mut kf = KalmanMotion1D::default();
             if let Some(Json::Arr(samples)) = args.get("samples") {
                 for s in samples {
@@ -147,25 +226,29 @@ fn call_tool(
                     }
                 }
             }
+            let pos = kf.position();
+            let vel = kf.velocity();
+            let pred = kf.predict(lookahead);
+            if !pos.is_finite() || !vel.is_finite() || !pred.is_finite() {
+                return tool_text("Kalman prediction produced non-finite output.", true);
+            }
             tool_text(
-                &format!(
-                    "{{\"position\":{:.6},\"velocity\":{:.6},\"predicted\":{:.6}}}",
-                    kf.position(),
-                    kf.velocity(),
-                    kf.predict(lookahead)
-                ),
+                &format!("{{\"position\":{pos:.6},\"velocity\":{vel:.6},\"predicted\":{pred:.6}}}"),
                 false,
             )
         }
         "hive_ping_agent" => {
+            if let Err(msg) = check_bearer(args, mcp_bearer) {
+                return tool_text(&msg, true);
+            }
             let addr = args.get("addr").and_then(Json::as_str).unwrap_or(DEFAULT_AGENT_ADDR);
             let payload = args.get("payload").and_then(Json::as_str).unwrap_or("mcp-ping");
             let frame = Frame {
                 kind: FrameKind::Heartbeat,
-                seq: 1,
+                seq: next_agent_seq(),
                 payload: payload.as_bytes().to_vec(),
             };
-            match exchange_agent_frame(addr, &frame, session_key) {
+            match exchange_agent_frame(addr, &frame, session_key, FrameKind::Heartbeat) {
                 Ok((reply, rtt_ms)) => tool_text(
                     &format!(
                         "{{\"addr\":{},\"rtt_ms\":{rtt_ms:.2},\"echo\":{}}}",
@@ -178,14 +261,8 @@ fn call_tool(
             }
         }
         "hive_send_control" => {
-            if let Some(required_token) = mcp_bearer {
-                let provided = args
-                    .get("auth_token")
-                    .and_then(Json::as_str)
-                    .unwrap_or("");
-                if !ct_eq(provided.as_bytes(), required_token) {
-                    return tool_text("Unauthorized: invalid or missing auth_token.", true);
-                }
+            if let Err(msg) = check_bearer(args, mcp_bearer) {
+                return tool_text(&msg, true);
             }
             let addr = args.get("addr").and_then(Json::as_str).unwrap_or(DEFAULT_AGENT_ADDR);
             let command = match args.get("command").and_then(Json::as_str) {
@@ -194,10 +271,10 @@ fn call_tool(
             };
             let frame = Frame {
                 kind: FrameKind::Control,
-                seq: 1,
+                seq: next_agent_seq(),
                 payload: command.as_bytes().to_vec(),
             };
-            match exchange_agent_frame(addr, &frame, session_key) {
+            match exchange_agent_frame(addr, &frame, session_key, FrameKind::Control) {
                 Ok((reply, rtt_ms)) => tool_text(
                     &format!(
                         "{{\"addr\":{},\"rtt_ms\":{rtt_ms:.2},\"reply\":{}}}",
@@ -218,6 +295,9 @@ pub fn handle_rpc_line(
     session_key: Option<&[u8]>,
     mcp_bearer: Option<&[u8]>,
 ) -> Option<String> {
+    if line.len() > MAX_LINE_BYTES {
+        return Some(rpc_error(&Json::Null, -32600, "Request exceeds 1 MiB limit"));
+    }
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
@@ -227,7 +307,17 @@ pub fn handle_rpc_line(
         Err(err) => return Some(rpc_error(&Json::Null, -32700, &format!("Parse error: {err}"))),
     };
     let id = msg.get("id").cloned();
-    let method = msg.get("method").and_then(Json::as_str).unwrap_or("");
+    if msg.get("jsonrpc").and_then(Json::as_str) != Some("2.0") {
+        let err_id = id.unwrap_or(Json::Null);
+        return Some(rpc_error(&err_id, -32600, "Invalid Request: jsonrpc must be \"2.0\""));
+    }
+    let method = match msg.get("method").and_then(Json::as_str) {
+        Some(m) if !m.is_empty() => m,
+        _ => {
+            let err_id = id.unwrap_or(Json::Null);
+            return Some(rpc_error(&err_id, -32600, "Invalid Request: missing string method"));
+        }
+    };
 
     // Notifications (no id) require no response.
     let id = id?;
@@ -257,20 +347,79 @@ pub fn handle_rpc_line(
     }
 }
 
+fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Option<(String, bool)>> {
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() && !truncated {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            if !truncated {
+                let take = &available[..nl];
+                if buf.len() + take.len() > limit {
+                    truncated = true;
+                } else {
+                    buf.extend_from_slice(take);
+                }
+            }
+            reader.consume(nl + 1);
+            break;
+        }
+        let len = available.len();
+        if !truncated {
+            if buf.len() + len > limit {
+                truncated = true;
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(len);
+    }
+    if truncated {
+        return Ok(Some((String::new(), true)));
+    }
+    let line = String::from_utf8(buf)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "stdin line is not valid UTF-8"))?;
+    Ok(Some((line, false)))
+}
+
 fn main() -> io::Result<()> {
-    let session_key = std::env::var("HIVE_SESSION_KEY")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(String::into_bytes);
-    let mcp_bearer = std::env::var("HIVE_MCP_BEARER_TOKEN")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(String::into_bytes);
+    let session_key = match std::env::var("HIVE_SESSION_KEY") {
+        Ok(s) if s.is_empty() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "HIVE_SESSION_KEY is set but empty",
+            ))
+        }
+        Ok(s) => Some(s.into_bytes()),
+        Err(_) => None,
+    };
+    let mcp_bearer = match std::env::var("HIVE_MCP_BEARER_TOKEN") {
+        Ok(s) if s.is_empty() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "HIVE_MCP_BEARER_TOKEN is set but empty",
+            ))
+        }
+        Ok(s) => Some(s.into_bytes()),
+        Err(_) => None,
+    };
 
     let stdin = io::stdin();
+    let mut reader = stdin.lock();
     let mut stdout = io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let line = line?;
+    while let Some((line, truncated)) = read_bounded_line(&mut reader, MAX_LINE_BYTES)? {
+        if truncated {
+            let err = rpc_error(&Json::Null, -32600, "Request exceeds 1 MiB limit");
+            writeln!(stdout, "{err}")?;
+            stdout.flush()?;
+            continue;
+        }
         if let Some(resp) = handle_rpc_line(
             &line,
             session_key.as_deref(),
@@ -309,6 +458,11 @@ mod tests {
         assert!(list.contains("hive_optimal_transfer_plan"));
         assert!(list.contains("hive_predict_pointer"));
         assert!(list.contains("hive_send_control"));
+
+        let bad_ver = handle_rpc_line(r#"{"jsonrpc":"1.0","id":9,"method":"ping"}"#, None, None).unwrap();
+        assert!(bad_ver.contains("-32600"));
+        let bad_method = handle_rpc_line(r#"{"jsonrpc":"2.0","id":10,"method":123}"#, None, None).unwrap();
+        assert!(bad_method.contains("-32600"));
     }
 
     #[test]
@@ -320,7 +474,7 @@ mod tests {
         )
         .unwrap();
         assert!(plan.contains("\\\"optimal_inflight_chunks\\\":2"));
-        assert!(plan.contains("\\\"isError\\\":false") || plan.contains("\"isError\":false"));
+        assert!(plan.contains("\"isError\":false"));
 
         let pred = handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"hive_predict_pointer","arguments":{"lookahead_sec":0.05,"samples":[{"pos":0.1,"t_sec":0.0},{"pos":0.15,"t_sec":0.1},{"pos":0.20,"t_sec":0.2}]}}}"#,
@@ -332,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_bearer_auth_blocks_unauthorized_control_and_allows_valid_loopback() {
+    fn mcp_bearer_auth_and_loopback_policy() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
@@ -360,9 +514,27 @@ mod tests {
         .unwrap();
         assert!(denied.contains("Unauthorized"));
 
+        let denied_ping = handle_rpc_line(
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"hive_ping_agent","arguments":{{"addr":"{addr}"}}}}}}"#
+            ),
+            None,
+            Some(b"secret-token"),
+        )
+        .unwrap();
+        assert!(denied_ping.contains("Unauthorized"));
+
+        let denied_ssrf = handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"hive_ping_agent","arguments":{"addr":"198.51.100.10:47821","auth_token":"secret-token"}}}"#,
+            None,
+            Some(b"secret-token"),
+        )
+        .unwrap();
+        assert!(denied_ssrf.contains("not loopback"));
+
         let allowed = handle_rpc_line(
             &format!(
-                r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"hive_send_control","arguments":{{"addr":"{addr}","command":"open-camera","auth_token":"secret-token"}}}}}}"#
+                r#"{{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{{"name":"hive_send_control","arguments":{{"addr":"{addr}","command":"open-camera","auth_token":"secret-token"}}}}}}"#
             ),
             None,
             Some(b"secret-token"),

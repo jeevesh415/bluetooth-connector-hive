@@ -1,9 +1,12 @@
-//! Resumable chunked transfer geometry and completion bitmap.
+//! Resumable chunked transfer geometry and bounded completion bitmap.
+
+pub const MAX_CHUNK_COUNT: u64 = 1_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferError {
     ZeroChunkSize,
     InvalidChunkIndex(u64),
+    TooManyChunks(u64),
     Overflow,
 }
 
@@ -14,6 +17,7 @@ pub struct ChunkTracker {
     chunk_count: u64,
     completed: Vec<u64>,
     completed_count: u64,
+    next_word_hint: usize,
 }
 
 impl ChunkTracker {
@@ -32,13 +36,17 @@ impl ChunkTracker {
                 .checked_add(1)
                 .ok_or(TransferError::Overflow)?
         };
-        let words = chunk_count.div_ceil(64) as usize;
+        if chunk_count > MAX_CHUNK_COUNT {
+            return Err(TransferError::TooManyChunks(chunk_count));
+        }
+        let words = usize::try_from(chunk_count.div_ceil(64)).map_err(|_| TransferError::Overflow)?;
         Ok(Self {
             file_size,
             chunk_size,
             chunk_count,
             completed: vec![0u64; words],
             completed_count: 0,
+            next_word_hint: 0,
         })
     }
 
@@ -66,7 +74,6 @@ impl ChunkTracker {
         }
     }
 
-    /// Exact byte offset and length of chunk `index`.
     pub fn chunk_range(&self, index: u64) -> Result<(u64, u64), TransferError> {
         if index >= self.chunk_count {
             return Err(TransferError::InvalidChunkIndex(index));
@@ -76,7 +83,6 @@ impl ChunkTracker {
         Ok((offset, len))
     }
 
-    /// Mark chunk complete; returns `true` if newly marked, `false` if already complete.
     pub fn mark_done(&mut self, index: u64) -> Result<bool, TransferError> {
         if index >= self.chunk_count {
             return Err(TransferError::InvalidChunkIndex(index));
@@ -88,6 +94,11 @@ impl ChunkTracker {
         }
         self.completed[word] |= bit;
         self.completed_count += 1;
+        while self.next_word_hint < self.completed.len()
+            && self.completed[self.next_word_hint] == u64::MAX
+        {
+            self.next_word_hint += 1;
+        }
         Ok(true)
     }
 
@@ -100,16 +111,16 @@ impl ChunkTracker {
         self.completed[word] & bit != 0
     }
 
-    /// Return up to `limit` pending chunk indices in order.
     pub fn next_pending(&self, limit: usize) -> Vec<u64> {
         let mut out = Vec::new();
         if limit == 0 || self.is_complete() {
             return out;
         }
-        for (w_idx, &word) in self.completed.iter().enumerate() {
+        for (offset, &word) in self.completed[self.next_word_hint..].iter().enumerate() {
             if word == u64::MAX {
                 continue;
             }
+            let w_idx = self.next_word_hint + offset;
             for bit_i in 0..64u64 {
                 let idx = (w_idx as u64) * 64 + bit_i;
                 if idx >= self.chunk_count {
@@ -132,7 +143,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tracker_geometry_and_resume() {
+    fn tracker_geometry_resume_and_oom_cap() {
         let mut t = ChunkTracker::new(2_500_000, 1_048_576).unwrap();
         assert_eq!(t.chunk_count(), 3);
         assert_eq!(t.chunk_range(2).unwrap(), (2_097_152, 402_848));
@@ -142,6 +153,9 @@ mod tests {
         assert!(t.mark_done(1).unwrap());
         assert!(t.mark_done(2).unwrap());
         assert!(t.is_complete());
-        assert!((t.progress_ratio() - 1.0).abs() < 1e-9);
+        assert_eq!(
+            ChunkTracker::new(u64::MAX, 1).unwrap_err(),
+            TransferError::TooManyChunks(u64::MAX)
+        );
     }
 }

@@ -31,11 +31,11 @@ Keeping large streams off RFCOMM prevents bulk serialization from blocking inter
 
 ## Bulk protocol
 
-BCL1 remains an internal legacy implementation, but the active TCP server accepts only BCL3 multipath transfers.
+The active TCP server accepts only version-3 multipath transfers (`0x42434C32` / `BCL2` header magic with version `3`, referred to as BCL3 in design notes).
 
-BCL3 authenticates every chunk with HMAC-SHA256 using the 256-bit bearer secret delivered over the secure Bluetooth control channel. The bearer secret itself is not transmitted over TCP.
+Every chunk is authenticated with HMAC-SHA256 using a domain-separated subkey derived from the 256-bit bearer secret delivered over the secure Bluetooth control channel. Encryption uses AES-256-GCM with deterministic transfer/chunk-derived IVs (`BCL3-GCM-IV`); transfers abort if the source file size or mtime changes mid-transfer to avoid nonce reuse.
 
-Each chunk then uses AES-256-GCM. The AES key is derived from the bearer secret and random transferId. Every chunk has a fresh random 96-bit GCM IV. The canonical chunk descriptor is used as authenticated associated data and is also covered by the HMAC authorization proof.
+Each chunk uses AES-256-GCM with an encryption key derived from the bearer secret and random `transferId`, and a deterministic 96-bit IV derived from `transferId` and `chunkIndex` (safe under retries as long as the source file does not mutate mid-transfer). The canonical `BCL3-DESC-1` chunk descriptor is used as authenticated associated data and is also covered by the HMAC authorization proof.
 
 Wire order:
 

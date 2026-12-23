@@ -2,9 +2,12 @@ package com.jeevesh415.blutoothconnector.security;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.util.Base64;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
+import android.util.Base64;
+
+import com.jeevesh415.blutoothconnector.control.BulkTransferAuthorization;
+import com.jeevesh415.blutoothconnector.control.RemoteControlAuthorization;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
@@ -14,8 +17,10 @@ import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
 import java.security.MessageDigest;
+import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.security.Signature;
+import java.security.interfaces.ECPublicKey;
 import java.security.spec.ECGenParameterSpec;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Locale;
@@ -32,6 +37,8 @@ public final class SessionAuthenticator {
     private static final String ALIAS = "blutooth-connector.identity.ec";
     private static final String PREFS = "session_identity_pins";
     private static final String KEY_PREFIX = "peer_";
+    private static final int SECP256R1_FIELD_BITS = 256;
+    private static final Object KEYSTORE_LOCK = new Object();
     public static final int NONCE_BYTES = 32;
     public static final int MAX_PUBLIC_KEY_BYTES = 512;
 
@@ -68,21 +75,31 @@ public final class SessionAuthenticator {
                 || encodedPublicKey.length == 0
                 || encodedPublicKey.length > MAX_PUBLIC_KEY_BYTES
                 || transcript == null
-                || signatureBytes == null) {
+                || signatureBytes == null
+                || signatureBytes.length == 0) {
             return false;
         }
 
         PublicKey key = KeyFactory.getInstance("EC")
                 .generatePublic(new X509EncodedKeySpec(encodedPublicKey));
+        if (!(key instanceof ECPublicKey)) {
+            return false;
+        }
+        ECPublicKey ecKey = (ECPublicKey) key;
+        if (ecKey.getParams() == null
+                || ecKey.getParams().getCurve().getField().getFieldSize() != SECP256R1_FIELD_BITS) {
+            return false;
+        }
         Signature signature = Signature.getInstance("SHA256withECDSA");
-        signature.initVerify(key);
+        signature.initVerify(ecKey);
         signature.update(transcript);
         return signature.verify(signatureBytes);
     }
 
     /**
-     * Canonical symmetric transcript. Sorting by public-key bytes means both
-     * peers produce the same transcript without relying on a local adapter MAC.
+     * Canonical symmetric transcript. Rejects identical keys or nonces to block
+     * self-reflection attacks, then sorts by public-key bytes so both peers
+     * derive the identical transcript without relying on local adapter MACs.
      */
     public static byte[] transcript(
             byte[] publicKeyA,
@@ -93,15 +110,18 @@ public final class SessionAuthenticator {
         validateBlob(publicKeyB, "publicKeyB");
         validateNonce(nonceA);
         validateNonce(nonceB);
+        if (MessageDigest.isEqual(publicKeyA, publicKeyB)) {
+            throw new SecurityException("Peer public key matches local identity key");
+        }
+        if (MessageDigest.isEqual(nonceA, nonceB)) {
+            throw new SecurityException("Peer nonce matches local session nonce");
+        }
 
-        boolean first =
-                compare(publicKeyA, publicKeyB) <= 0;
+        boolean first = compare(publicKeyA, publicKeyB) < 0;
 
         try {
-            ByteArrayOutputStream bytes =
-                    new ByteArrayOutputStream(256);
-            DataOutputStream out =
-                    new DataOutputStream(bytes);
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream(256);
+            DataOutputStream out = new DataOutputStream(bytes);
             out.writeUTF("BCL-AUTH-1");
             if (first) {
                 writeTuple(out, publicKeyA, nonceA);
@@ -113,9 +133,7 @@ public final class SessionAuthenticator {
             out.flush();
             return bytes.toByteArray();
         } catch (java.io.IOException error) {
-            throw new IllegalStateException(
-                    "Unable to encode transcript",
-                    error);
+            throw new IllegalStateException("Unable to encode transcript", error);
         }
     }
 
@@ -139,20 +157,19 @@ public final class SessionAuthenticator {
         out.write(nonce);
     }
 
-    public static byte[] pinnedPeer(
-            Context context, String peerAddress) {
+    public static byte[] pinnedPeer(Context context, String peerAddress) {
         if (context == null || !validAddress(peerAddress)) return null;
         String value = prefs(context)
-                .getString(
-                        KEY_PREFIX + fingerprint(peerAddress),
-                        null);
+                .getString(KEY_PREFIX + fingerprint(peerAddress), null);
         if (value == null) return null;
         try {
-            byte[] key =
-                    Base64.decode(value, Base64.DEFAULT);
-            return key.length == 0 ? null : key;
+            byte[] key = Base64.decode(value, Base64.DEFAULT);
+            if (key.length == 0 || key.length > MAX_PUBLIC_KEY_BYTES) {
+                throw new SecurityException("Corrupted peer identity pin");
+            }
+            return key;
         } catch (IllegalArgumentException error) {
-            return null;
+            throw new SecurityException("Corrupted peer identity pin", error);
         }
     }
 
@@ -165,9 +182,6 @@ public final class SessionAuthenticator {
         }
         validateBlob(publicKey, "publicKey");
 
-        // Check-and-set under one process-wide lock closes the first-contact
-        // race where two simultaneous sessions could otherwise overwrite the
-        // TOFU pin after each independently observed "no existing pin".
         byte[] existing = pinnedPeer(context, peerAddress);
         requireConsistentPin(existing, publicKey);
         if (existing != null) return;
@@ -175,23 +189,19 @@ public final class SessionAuthenticator {
         boolean saved = prefs(context).edit()
                 .putString(
                         KEY_PREFIX + fingerprint(peerAddress),
-                        Base64.encodeToString(
-                                publicKey,
-                                Base64.NO_WRAP))
+                        Base64.encodeToString(publicKey, Base64.NO_WRAP))
                 .commit();
         if (!saved) {
-            throw new IllegalStateException(
-                    "Unable to persist peer identity pin");
+            throw new IllegalStateException("Unable to persist peer identity pin");
         }
     }
 
     /**
-     * Removes one locally stored trust-on-first-use pin. This is intended for an
-     * explicit user recovery action after a peer app identity was deliberately
-     * reset; callers should warn that the next key will be trusted on first use.
+     * Removes one locally stored trust-on-first-use pin and revokes control/bulk
+     * authorizations granted to that peer address so a reset identity must be
+     * explicitly re-authorized.
      */
-    public static synchronized void forgetPeer(
-            Context context, String peerAddress) {
+    public static synchronized void forgetPeer(Context context, String peerAddress) {
         if (context == null || !validAddress(peerAddress)) {
             throw new IllegalArgumentException("Invalid peer address");
         }
@@ -199,9 +209,10 @@ public final class SessionAuthenticator {
                 .remove(KEY_PREFIX + fingerprint(peerAddress))
                 .commit();
         if (!saved) {
-            throw new IllegalStateException(
-                    "Unable to remove peer identity pin");
+            throw new IllegalStateException("Unable to remove peer identity pin");
         }
+        RemoteControlAuthorization.revoke(context, peerAddress);
+        BulkTransferAuthorization.revoke(context, peerAddress);
     }
 
     static void requireConsistentPin(
@@ -209,23 +220,17 @@ public final class SessionAuthenticator {
             byte[] candidatePublicKey) {
         validateBlob(candidatePublicKey, "candidatePublicKey");
         if (pinnedPublicKey != null
-                && !MessageDigest.isEqual(
-                        pinnedPublicKey, candidatePublicKey)) {
-            throw new SecurityException(
-                    "Peer application identity changed");
+                && !MessageDigest.isEqual(pinnedPublicKey, candidatePublicKey)) {
+            throw new SecurityException("Peer application identity changed");
         }
     }
 
     public static String publicKeyFingerprint(byte[] publicKey) {
         validateBlob(publicKey, "publicKey");
         try {
-            return hex(
-                    MessageDigest.getInstance("SHA-256")
-                            .digest(publicKey));
+            return hex(MessageDigest.getInstance("SHA-256").digest(publicKey));
         } catch (Exception error) {
-            throw new IllegalStateException(
-                    "SHA-256 unavailable",
-                    error);
+            throw new IllegalStateException("SHA-256 unavailable", error);
         }
     }
 
@@ -233,57 +238,46 @@ public final class SessionAuthenticator {
         if (context == null) {
             throw new IllegalArgumentException("context");
         }
+        synchronized (KEYSTORE_LOCK) {
+            KeyStore store = KeyStore.getInstance(KEYSTORE);
+            store.load(null);
+            if (store.containsAlias(ALIAS)) {
+                java.security.cert.Certificate cert = store.getCertificate(ALIAS);
+                java.security.Key key = store.getKey(ALIAS, null);
+                if (cert != null && cert.getPublicKey() != null && key instanceof PrivateKey) {
+                    return new KeyPair(cert.getPublicKey(), (PrivateKey) key);
+                }
+                store.deleteEntry(ALIAS);
+            }
 
-        KeyStore store = KeyStore.getInstance(KEYSTORE);
-        store.load(null);
-        if (store.containsAlias(ALIAS)) {
-            return new KeyPair(
-                    store.getCertificate(ALIAS).getPublicKey(),
-                    (java.security.PrivateKey)
-                            store.getKey(ALIAS, null));
+            KeyPairGenerator generator = KeyPairGenerator.getInstance("EC", KEYSTORE);
+            generator.initialize(
+                    new KeyGenParameterSpec.Builder(
+                            ALIAS,
+                            KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_VERIFY)
+                            .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
+                            .setDigests(KeyProperties.DIGEST_SHA256)
+                            .build());
+            return generator.generateKeyPair();
         }
-
-        KeyPairGenerator generator =
-                KeyPairGenerator.getInstance("EC", KEYSTORE);
-        generator.initialize(
-                new KeyGenParameterSpec.Builder(
-                        ALIAS,
-                        KeyProperties.PURPOSE_SIGN
-                                | KeyProperties.PURPOSE_VERIFY)
-                        .setAlgorithmParameterSpec(
-                                new ECGenParameterSpec("secp256r1"))
-                        .setDigests(KeyProperties.DIGEST_SHA256)
-                        .build());
-        return generator.generateKeyPair();
     }
 
     private static SharedPreferences prefs(Context context) {
         return context.getApplicationContext()
-                .getSharedPreferences(
-                        PREFS,
-                        Context.MODE_PRIVATE);
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
     private static String fingerprint(String address) {
         try {
-            return hex(
-                    MessageDigest.getInstance("SHA-256")
-                            .digest(
-                                    address.trim()
-                                            .toUpperCase(Locale.US)
-                                            .getBytes(
-                                                    StandardCharsets.UTF_8)));
+            return hex(MessageDigest.getInstance("SHA-256")
+                    .digest(address.trim().toUpperCase(Locale.US).getBytes(StandardCharsets.UTF_8)));
         } catch (Exception error) {
-            throw new IllegalStateException(
-                    "SHA-256 unavailable",
-                    error);
+            throw new IllegalStateException("SHA-256 unavailable", error);
         }
     }
 
     private static boolean validAddress(String address) {
-        return address != null
-                && address.matches(
-                        "(?i)[0-9A-F]{2}(:[0-9A-F]{2}){5}");
+        return address != null && address.matches("(?i)[0-9A-F]{2}(:[0-9A-F]{2}){5}");
     }
 
     private static void validateNonce(byte[] nonce) {
@@ -292,25 +286,19 @@ public final class SessionAuthenticator {
         }
     }
 
-    private static void validateBlob(
-            byte[] value,
-            String name) {
-        if (value == null
-                || value.length == 0
-                || value.length > MAX_PUBLIC_KEY_BYTES) {
+    private static void validateBlob(byte[] value, String name) {
+        if (value == null || value.length == 0 || value.length > MAX_PUBLIC_KEY_BYTES) {
             throw new IllegalArgumentException(name);
         }
     }
 
     private static String hex(byte[] bytes) {
         char[] chars = new char[bytes.length * 2];
-        final char[] alphabet =
-                "0123456789abcdef".toCharArray();
+        final char[] alphabet = "0123456789abcdef".toCharArray();
         for (int i = 0; i < bytes.length; i++) {
             int value = bytes[i] & 0xff;
             chars[i * 2] = alphabet[value >>> 4];
-            chars[i * 2 + 1] =
-                    alphabet[value & 0x0f];
+            chars[i * 2 + 1] = alphabet[value & 0x0f];
         }
         return new String(chars);
     }

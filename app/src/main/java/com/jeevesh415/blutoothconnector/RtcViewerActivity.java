@@ -12,6 +12,7 @@ import android.os.IBinder;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.FrameLayout;
@@ -29,39 +30,46 @@ import org.webrtc.SurfaceViewRenderer;
 import org.webrtc.VideoSink;
 import org.webrtc.VideoTrack;
 
+import java.util.concurrent.atomic.AtomicLong;
+
 /**
  * Full-screen remote viewer/controller.
- *
- * The remote screen remains the primary surface. A restrained video-call style
- * overlay exposes the peer, live-stream state and explicit control actions
- * without hiding the screen being controlled.
  */
 public final class RtcViewerActivity extends Activity {
     private static final int ACCENT = 0xFF58D6FF;
     private static final int LIVE = 0xFF5BE38A;
     private static final int DANGER = 0xFFFF6B6B;
 
-    private SurfaceViewRenderer renderer;
+    private final Object renderLock = new Object();
+    private volatile boolean released;
+    private volatile SurfaceViewRenderer renderer;
     private TextView status;
     private TextView connectionBadge;
     private TextView liveDot;
     private CheckBox controlToggle;
     private ServiceConnection connection;
-    private ConnectionService service;
-    private MultiDeviceManager peers;
-    private String peerAddress;
+    private boolean serviceBound;
+    private volatile ConnectionService service;
+    private volatile MultiDeviceManager peers;
+    private volatile String peerAddress;
+    private RtcPeerManager.Listener rtcListener;
     private float downX;
     private float downY;
     private long downAt;
+    private int touchSlop;
 
     private EglBase eglBase;
     private VideoTrack activeTrack;
     private VideoSink activeSink;
-    private volatile int remoteWidth = 1280;
-    private volatile int remoteHeight = 720;
+    private final AtomicLong remoteDims = new AtomicLong((1280L << 32) | 720L);
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        touchSlop = ViewConfiguration.get(this).getScaledTouchSlop();
+        String requestedPeer = getIntent().getStringExtra("peer_address");
+        if (requestedPeer != null && !requestedPeer.isEmpty()) {
+            peerAddress = requestedPeer;
+        }
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
@@ -69,7 +77,6 @@ public final class RtcViewerActivity extends Activity {
         renderer = new SurfaceViewRenderer(this);
         root.addView(renderer, new FrameLayout.LayoutParams(-1, -1));
 
-        // Small peer card, similar to a video-call participant indicator.
         LinearLayout peerCard = new LinearLayout(this);
         peerCard.setOrientation(LinearLayout.VERTICAL);
         peerCard.setPadding(dp(16), dp(12), dp(16), dp(12));
@@ -82,8 +89,7 @@ public final class RtcViewerActivity extends Activity {
         connectionBadge = label("Connecting…", 13, Color.WHITE);
         peerCard.addView(connectionBadge);
 
-        LinearLayout.LayoutParams peerParams =
-                new LinearLayout.LayoutParams(-2, -2);
+        LinearLayout.LayoutParams peerParams = new LinearLayout.LayoutParams(-2, -2);
         peerParams.topMargin = dp(4);
         peerCard.addView(label("SCREEN + CONTROL", 10, ACCENT), peerParams);
 
@@ -92,18 +98,16 @@ public final class RtcViewerActivity extends Activity {
         peerCardParams.setMargins(dp(16), dp(24), dp(16), 0);
         root.addView(peerCard, peerCardParams);
 
-        // Live status pill.
         LinearLayout livePill = new LinearLayout(this);
         livePill.setGravity(Gravity.CENTER_VERTICAL);
         livePill.setPadding(dp(12), dp(7), dp(12), dp(7));
         livePill.setBackground(roundBackground(0xCC101820, dp(20), 0x443B5664));
 
-        liveDot = label("●", 10, LIVE);
+        liveDot = label("●", 10, ACCENT);
         livePill.addView(liveDot);
 
         status = label("Starting secure stream…", 11, Color.WHITE);
-        LinearLayout.LayoutParams statusTextParams =
-                new LinearLayout.LayoutParams(-2, -2);
+        LinearLayout.LayoutParams statusTextParams = new LinearLayout.LayoutParams(-2, -2);
         statusTextParams.leftMargin = dp(6);
         livePill.addView(status, statusTextParams);
 
@@ -112,7 +116,6 @@ public final class RtcViewerActivity extends Activity {
         liveParams.topMargin = dp(28);
         root.addView(livePill, liveParams);
 
-        // Compact vertical action palette: easy to reach without covering the stream.
         LinearLayout palette = new LinearLayout(this);
         palette.setOrientation(LinearLayout.VERTICAL);
         palette.setGravity(Gravity.CENTER);
@@ -120,7 +123,7 @@ public final class RtcViewerActivity extends Activity {
         palette.setBackground(roundBackground(0xD9101820, dp(24), 0x55445B67));
 
         controlToggle = new CheckBox(this);
-        controlToggle.setText("CONTROL");
+        controlToggle.setText("CTRL");
         controlToggle.setTextColor(Color.WHITE);
         controlToggle.setTextSize(10);
         controlToggle.setGravity(Gravity.CENTER);
@@ -146,18 +149,17 @@ public final class RtcViewerActivity extends Activity {
         palette.addView(lock);
 
         FrameLayout.LayoutParams paletteParams =
-                new FrameLayout.LayoutParams(dp(76), -2, Gravity.END | Gravity.CENTER_VERTICAL);
+                new FrameLayout.LayoutParams(dp(84), -2, Gravity.END | Gravity.CENTER_VERTICAL);
         paletteParams.setMargins(0, 0, dp(14), 0);
         root.addView(palette, paletteParams);
 
-        // Bottom call-control rail: stream stop and exit stay visually separate from input controls.
         LinearLayout rail = new LinearLayout(this);
         rail.setGravity(Gravity.CENTER_VERTICAL);
         rail.setPadding(dp(10), dp(9), dp(10), dp(9));
         rail.setBackground(roundBackground(0xE6101820, dp(24), 0x55445B67));
 
         Button stop = actionButton("■", "Stop");
-        stop.setOnClickListener(v -> stopRemoteStream());
+        stop.setOnClickListener(v -> stopRemoteStreamAsync());
         rail.addView(stop, railParams(0, 1f));
 
         TextView hint = label("Tap or drag the live screen", 10, 0xFF9FB0B8);
@@ -188,37 +190,47 @@ public final class RtcViewerActivity extends Activity {
     private void bindConnectionService() {
         connection = new ServiceConnection() {
             @Override public void onServiceConnected(ComponentName name, IBinder binder) {
-                ConnectionService.LocalBinder local =
-                        (ConnectionService.LocalBinder) binder;
+                ConnectionService.LocalBinder local = (ConnectionService.LocalBinder) binder;
                 service = local.service();
-                peers = service.peers();
-                if (peers != null && !peers.sessions().isEmpty()) {
+                peers = service == null ? null : service.peers();
+                if (peerAddress == null && peers != null && !peers.sessions().isEmpty()) {
                     peerAddress = peers.sessions().iterator().next().address();
                 }
 
-                service.rtc().setListener(new RtcPeerManager.Listener() {
+                rtcListener = new RtcPeerManager.Listener() {
                     @Override public void onRemoteVideo(String peer, VideoTrack track) {
                         if (peerAddress == null) peerAddress = peer;
-                        if (!peer.equals(peerAddress) || renderer == null) return;
-                        runOnUiThread(() -> attachTrack(track, peer));
+                        if (peer == null || !peer.equals(peerAddress) || released) return;
+                        runOnUiThread(() -> {
+                            if (!isFinishing() && !isDestroyed()) attachTrack(track, peer);
+                        });
                     }
 
                     @Override public void onState(String peer, String state) {
-                        runOnUiThread(() -> updateState(peer, state));
+                        if (peerAddress != null && peer != null && !peer.equals(peerAddress)) return;
+                        runOnUiThread(() -> {
+                            if (!isFinishing() && !isDestroyed()) updateState(peer, state);
+                        });
                     }
 
                     @Override public void onError(String peer, Exception error) {
+                        if (peerAddress != null && peer != null && !peer.equals(peerAddress)) return;
                         runOnUiThread(() -> {
+                            if (isFinishing() || isDestroyed()) return;
                             if (connectionBadge != null) {
-                                connectionBadge.setText(peer + "  •  ERROR");
+                                connectionBadge.setText((peer == null ? "Peer" : peer) + "  •  ERROR");
                             }
                             if (liveDot != null) liveDot.setTextColor(DANGER);
                             if (status != null) {
-                                status.setText("Stream error");
+                                String msg = error == null ? null : error.getMessage();
+                                status.setText(msg == null || msg.isEmpty() ? "Stream error" : msg);
                             }
                         });
                     }
-                });
+                };
+                if (service != null) {
+                    service.rtc().setListener(rtcListener);
+                }
 
                 status.setText(
                         peerAddress == null
@@ -236,51 +248,61 @@ public final class RtcViewerActivity extends Activity {
 
         Intent intent = new Intent(this, ConnectionService.class);
         try {
-            if (android.os.Build.VERSION.SDK_INT >= 26) {
-                startForegroundService(intent);
-            } else {
-                startService(intent);
-            }
-            bindService(intent, connection, BIND_AUTO_CREATE);
+            if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(intent);
+            else startService(intent);
+            serviceBound = bindService(intent, connection, BIND_AUTO_CREATE);
         } catch (Exception error) {
             status.setText("Connection service error");
         }
     }
 
     private void updateState(String peer, String state) {
-        if (connectionBadge != null) connectionBadge.setText(peer + "  •  " + state);
-        if (status != null) status.setText(state);
+        String s = state == null ? "" : state;
+        String upper = s.toUpperCase(java.util.Locale.US);
+        if (connectionBadge != null) connectionBadge.setText((peer == null ? "Peer" : peer) + "  •  " + s);
+        if (status != null) status.setText(s);
         if (liveDot != null) {
-            liveDot.setTextColor(
-                    state != null && state.toUpperCase().contains("LIVE") ? LIVE : ACCENT);
+            if (upper.contains("FAIL") || upper.contains("CLOSE") || upper.contains("STOP") || upper.contains("DISCONNECT")) {
+                liveDot.setTextColor(DANGER);
+            } else if (upper.contains("CONNECTED") || upper.contains("LIVE")) {
+                liveDot.setTextColor(LIVE);
+            } else {
+                liveDot.setTextColor(ACCENT);
+            }
         }
     }
 
     private void attachTrack(VideoTrack track, String peer) {
-        if (renderer == null) return;
-        if (activeTrack != null && activeSink != null) {
-            try { activeTrack.removeSink(activeSink); } catch (Exception ignored) {}
+        synchronized (renderLock) {
+            if (released || renderer == null || track == null) return;
+            if (activeTrack != null && activeSink != null) {
+                try { activeTrack.removeSink(activeSink); } catch (Exception ignored) {}
+            }
+            activeTrack = track;
+            activeSink = frame -> {
+                if (frame == null) return;
+                synchronized (renderLock) {
+                    if (released || renderer == null) return;
+                    long rw = Math.max(1, frame.getRotatedWidth());
+                    long rh = Math.max(1, frame.getRotatedHeight());
+                    remoteDims.set((rw << 32) | (rh & 0xFFFFFFFFL));
+                    renderer.onFrame(frame);
+                }
+            };
+            track.addSink(activeSink);
         }
 
-        activeTrack = track;
-        activeSink = frame -> {
-            if (frame == null || renderer == null) return;
-            remoteWidth = Math.max(1, frame.getRotatedWidth());
-            remoteHeight = Math.max(1, frame.getRotatedHeight());
-            renderer.onFrame(frame);
-        };
-        track.addSink(activeSink);
-
-        connectionBadge.setText(peer + "  •  LIVE");
-        liveDot.setTextColor(LIVE);
-        status.setText("Screen live  •  control ready");
+        if (connectionBadge != null) connectionBadge.setText(peer + "  •  LIVE");
+        if (liveDot != null) liveDot.setTextColor(LIVE);
+        if (status != null) status.setText("Screen live  •  control ready");
     }
 
     private PointF mapToRemote(View view, float x, float y) {
         float viewWidth = Math.max(1, view.getWidth());
         float viewHeight = Math.max(1, view.getHeight());
-        float rw = Math.max(1, remoteWidth);
-        float rh = Math.max(1, remoteHeight);
+        long dims = remoteDims.get();
+        float rw = Math.max(1, (int) (dims >>> 32));
+        float rh = Math.max(1, (int) (dims & 0xFFFFFFFFL));
         float aspect = rw / rh;
 
         float contentWidth = viewWidth;
@@ -292,13 +314,18 @@ public final class RtcViewerActivity extends Activity {
 
         float left = (viewWidth - contentWidth) / 2f;
         float top = (viewHeight - contentHeight) / 2f;
+        if (x < left || x > left + contentWidth || y < top || y > top + contentHeight) {
+            return null; // Ignore touches inside letterbox bars.
+        }
         float nx = clamp((x - left) / Math.max(1f, contentWidth), 0f, 1f);
         float ny = clamp((y - top) / Math.max(1f, contentHeight), 0f, 1f);
         return new PointF(nx * rw, ny * rh);
     }
 
     private boolean handleTouch(View view, MotionEvent event) {
-        if (service == null || peerAddress == null) return true;
+        ConnectionService localService = service;
+        String peer = peerAddress;
+        if (localService == null || peer == null) return true;
         if (controlToggle != null && !controlToggle.isChecked()) return true;
 
         float x = clamp(event.getX(), 0, view.getWidth());
@@ -311,14 +338,14 @@ public final class RtcViewerActivity extends Activity {
                 downAt = System.currentTimeMillis();
                 return true;
             }
-
             if (event.getActionMasked() == MotionEvent.ACTION_UP) {
                 PointF start = mapToRemote(view, downX, downY);
                 PointF end = mapToRemote(view, x, y);
+                if (start == null || end == null) return true;
                 long duration = System.currentTimeMillis() - downAt;
 
                 JSONObject command;
-                if (Math.abs(x - downX) < 12 && Math.abs(y - downY) < 12) {
+                if (Math.hypot(x - downX, y - downY) < touchSlop) {
                     command = new JSONObject()
                             .put("type", "tap")
                             .put("x", end.x)
@@ -330,52 +357,68 @@ public final class RtcViewerActivity extends Activity {
                             .put("y1", start.y)
                             .put("x2", end.x)
                             .put("y2", end.y)
-                            .put("durationMs", Math.max(1, Math.min(2000, duration)));
+                            .put("durationMs", Math.max(10, Math.min(2000, duration)));
                 }
-                service.rtc().sendControl(peerAddress, command);
+                localService.rtc().sendControl(peer, command);
                 return true;
             }
         } catch (Exception error) {
-            status.setText("Control error");
+            if (status != null) status.setText("Control error");
         }
         return true;
     }
 
     private void sendGlobal(String type) {
-        if (service == null || peerAddress == null) {
-            status.setText("Peer is not connected");
+        ConnectionService localService = service;
+        String peer = peerAddress;
+        if (localService == null || peer == null) {
+            if (status != null) status.setText("Peer is not connected");
             return;
         }
         if (controlToggle != null && !controlToggle.isChecked()) {
-            status.setText("Turn CONTROL on first");
+            if (status != null) status.setText("Turn CTRL on first");
             return;
         }
         try {
-            service.rtc().sendControl(
-                    peerAddress,
-                    new JSONObject().put("type", type));
-            status.setText("Sent " + type);
+            localService.rtc().sendControl(peer, new JSONObject().put("type", type));
+            if (status != null) status.setText("Sent " + type);
         } catch (Exception error) {
-            status.setText("Control error");
+            if (status != null) status.setText("Control error");
         }
     }
 
-    private void stopRemoteStream() {
-        if (service == null || peers == null || peerAddress == null) {
+    private void stopRemoteStreamAsync() {
+        final ConnectionService localService = service;
+        final MultiDeviceManager localPeers = peers;
+        final String peer = peerAddress;
+        if (localService == null || localPeers == null || peer == null) {
             if (status != null) status.setText("No active remote stream");
             return;
         }
-        try {
-            DeviceSession session = peers.session(peerAddress);
-            if (session == null) {
-                status.setText("Peer is no longer connected");
-                return;
-            }
-            service.rtc().requestStop(session);
-            status.setText("Remote stream stopped");
-        } catch (Exception error) {
-            status.setText("Could not stop stream");
+        final DeviceSession session = localPeers.session(peer);
+        if (session == null) {
+            if (status != null) status.setText("Peer is no longer connected");
+            return;
         }
+        Thread stopThread = new Thread(() -> {
+            try {
+                localService.rtc().requestStop(session);
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        if (liveDot != null) liveDot.setTextColor(DANGER);
+                        if (status != null) status.setText("Remote stream stopped");
+                    }
+                });
+            } catch (Exception error) {
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed() && status != null) {
+                        status.setText("Could not stop stream");
+                    }
+                });
+            }
+        }, "rtc-stop");
+        stopThread.setDaemon(true);
+        stopThread.start();
     }
 
     private Button actionButton(String icon, String label) {
@@ -424,25 +467,31 @@ public final class RtcViewerActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
-        if (service != null && peers != null && peerAddress != null) {
-            try { stopRemoteStream(); } catch (Exception ignored) {}
+        if (service != null && rtcListener != null) {
+            try { service.rtc().clearListener(rtcListener); } catch (Exception ignored) {}
         }
-        if (activeTrack != null && activeSink != null) {
-            try { activeTrack.removeSink(activeSink); } catch (Exception ignored) {}
+        if (isFinishing()) {
+            stopRemoteStreamAsync();
         }
-        activeTrack = null;
-        activeSink = null;
-
-        if (renderer != null) {
-            renderer.release();
-            renderer = null;
+        synchronized (renderLock) {
+            released = true;
+            if (activeTrack != null && activeSink != null) {
+                try { activeTrack.removeSink(activeSink); } catch (Exception ignored) {}
+            }
+            activeTrack = null;
+            activeSink = null;
+            if (renderer != null) {
+                try { renderer.release(); } catch (Exception ignored) {}
+                renderer = null;
+            }
+            if (eglBase != null) {
+                try { eglBase.release(); } catch (Exception ignored) {}
+                eglBase = null;
+            }
         }
-        if (eglBase != null) {
-            eglBase.release();
-            eglBase = null;
-        }
-        if (service != null && connection != null) {
+        if (serviceBound && connection != null) {
             try { unbindService(connection); } catch (Exception ignored) {}
+            serviceBound = false;
         }
         service = null;
         peers = null;

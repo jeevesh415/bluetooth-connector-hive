@@ -32,7 +32,9 @@ public final class BluetoothCapabilityProfile {
         boolean classic = Build.VERSION.SDK_INT >= 5
                 && context.getPackageManager().hasSystemFeature(
                         PackageManager.FEATURE_BLUETOOTH);
-        boolean le = Build.VERSION.SDK_INT >= 21 && a.getBluetoothLeScanner() != null;
+        boolean le = Build.VERSION.SDK_INT >= 21
+                && context.getPackageManager().hasSystemFeature(
+                        PackageManager.FEATURE_BLUETOOTH_LE);
         boolean l2cap = Build.VERSION.SDK_INT >= 29 && le;
         boolean twoM=Build.VERSION.SDK_INT>=26 && a.isLe2MPhySupported();
         boolean coded=Build.VERSION.SDK_INT>=26 && a.isLeCodedPhySupported();

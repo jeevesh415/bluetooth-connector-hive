@@ -1,7 +1,5 @@
 package com.jeevesh415.blutoothconnector.capability;
 
-import android.content.Context;
-
 import com.jeevesh415.blutoothconnector.control.RemoteInputAccessibilityService;
 import com.jeevesh415.blutoothconnector.protocol.Frame;
 import com.jeevesh415.blutoothconnector.protocol.Protocol;
@@ -9,18 +7,18 @@ import com.jeevesh415.blutoothconnector.protocol.Protocol;
 import org.json.JSONObject;
 
 public final class RemoteControlCapability implements Capability {
-    private final Context context;
-
-    public RemoteControlCapability(Context context) {
-        this.context = context.getApplicationContext();
-    }
+    public RemoteControlCapability() {}
 
     @Override public String id() { return "remote.control"; }
-    @Override public String version() { return "2.0"; }
+    @Override public String version() { return "2.1"; }
     @Override public boolean requiresExplicitAuthorization() { return true; }
 
     @Override public boolean canHandle(Frame command) {
-        if (!Protocol.COMMAND.equals(command.type)) return false;
+        if (command == null
+                || !Protocol.COMMAND.equals(command.type)
+                || !id().equals(command.payload.optString("capability", ""))) {
+            return false;
+        }
         String operation = command.payload.optString("operation", "");
         return "input".equals(operation) || "node".equals(operation);
     }
@@ -33,15 +31,24 @@ public final class RemoteControlCapability implements Capability {
         }
 
         String operation = command.payload.optString("operation", "");
+        JSONObject args = command.payload.optJSONObject("arguments");
+        if (args == null) args = command.payload;
+
         boolean ok;
         if ("input".equals(operation)) {
-            JSONObject input = command.payload.optJSONObject("input");
-            if (input == null) throw new IllegalArgumentException("input object is required");
+            JSONObject input = args.optJSONObject("input");
+            if (input == null) input = args;
             ok = service.execute(input);
-        } else {
-            JSONObject node = command.payload.optJSONObject("node");
-            if (node == null) throw new IllegalArgumentException("node object is required");
+        } else if ("node".equals(operation)) {
+            JSONObject node = args.optJSONObject("node");
+            if (node == null) node = args;
             ok = service.executeNode(node);
+        } else {
+            throw new IllegalArgumentException("Unsupported operation: " + operation);
+        }
+
+        if (!ok) {
+            throw new IllegalStateException("Remote action rejected by accessibility service");
         }
 
         return new Frame(
@@ -49,6 +56,6 @@ public final class RemoteControlCapability implements Capability {
                 Protocol.RESULT,
                 command.sequence,
                 System.currentTimeMillis(),
-                new JSONObject().put("accepted", ok));
+                new JSONObject().put("accepted", true));
     }
 }

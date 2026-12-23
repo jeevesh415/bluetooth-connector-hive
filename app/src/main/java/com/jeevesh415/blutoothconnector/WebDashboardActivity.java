@@ -3,36 +3,46 @@ package com.jeevesh415.blutoothconnector;
 import android.app.Activity;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
-import android.content.pm.PackageManager;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
+import com.jeevesh415.blutoothconnector.hive.ControllerAccessGate;
+import com.jeevesh415.blutoothconnector.protocol.Protocol;
 import com.jeevesh415.blutoothconnector.transport.DeviceSession;
 import com.jeevesh415.blutoothconnector.transport.MultiDeviceManager;
 
-import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+
 public final class WebDashboardActivity extends Activity {
-    private WebView webView;
-    private ConnectionService service;
-    private MultiDeviceManager peers;
-    private boolean bound;
+    private volatile WebView webView;
+    private volatile ConnectionService service;
+    private volatile MultiDeviceManager peers;
+    private volatile boolean bound;
 
     private final ServiceConnection connection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder binder) {
             ConnectionService.LocalBinder local = (ConnectionService.LocalBinder) binder;
-            service = local.service();
-            peers = service == null ? null : service.peers();
-            bound = service != null && peers != null;
+            ConnectionService svc = local.service();
+            service = svc;
+            peers = svc == null ? null : svc.peers();
+            bound = svc != null && peers != null;
             pushStatus();
         }
 
@@ -46,8 +56,9 @@ public final class WebDashboardActivity extends Activity {
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
-        webView = new WebView(this);
-        WebSettings settings = webView.getSettings();
+        WebView view = new WebView(this);
+        webView = view;
+        WebSettings settings = view.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setAllowFileAccess(false);
@@ -56,21 +67,33 @@ public final class WebDashboardActivity extends Activity {
         settings.setAllowUniversalAccessFromFileURLs(false);
         settings.setJavaScriptCanOpenWindowsAutomatically(false);
         settings.setSupportMultipleWindows(false);
-        webView.setWebViewClient(new WebViewClient() {
+        view.setWebViewClient(new WebViewClient() {
             @Override
-            public boolean shouldOverrideUrlLoading(
-                    WebView view, WebResourceRequest request) {
+            public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest request) {
                 return !isTrustedDashboardAsset(request.getUrl());
             }
 
             @Override
-            public boolean shouldOverrideUrlLoading(
-                    WebView view, String url) {
+            public boolean shouldOverrideUrlLoading(WebView v, String url) {
                 return !isTrustedDashboardAsset(Uri.parse(url));
             }
+
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest request) {
+                if (!isTrustedDashboardAsset(request.getUrl())) {
+                    return new WebResourceResponse(
+                            "text/plain",
+                            "UTF-8",
+                            403,
+                            "Forbidden",
+                            null,
+                            new ByteArrayInputStream("Blocked".getBytes(StandardCharsets.UTF_8)));
+                }
+                return super.shouldInterceptRequest(v, request);
+            }
         });
-        webView.addJavascriptInterface(new Bridge(), "AndroidBridge");
-        setContentView(webView);
+        view.addJavascriptInterface(new Bridge(), "AndroidBridge");
+        setContentView(view);
 
         Intent intent = new Intent(this, ConnectionService.class);
         try {
@@ -80,12 +103,11 @@ public final class WebDashboardActivity extends Activity {
         } catch (Exception ignored) {
             pushStatus();
         }
-        webView.loadUrl("file:///android_asset/web/index.html");
+        view.loadUrl("file:///android_asset/web/index.html");
     }
 
     private static boolean isTrustedDashboardAsset(Uri uri) {
-        if (uri == null
-                || !"file".equalsIgnoreCase(uri.getScheme())) {
+        if (uri == null || !"file".equalsIgnoreCase(uri.getScheme())) {
             return false;
         }
         String authority = uri.getAuthority();
@@ -93,8 +115,7 @@ public final class WebDashboardActivity extends Activity {
             return false;
         }
         String path = uri.getPath();
-        if (path == null
-                || !path.startsWith("/android_asset/web/")) {
+        if (path == null || !path.startsWith("/android_asset/web/")) {
             return false;
         }
         for (String segment : path.split("/")) {
@@ -104,29 +125,32 @@ public final class WebDashboardActivity extends Activity {
     }
 
     private void pushStatus() {
-        if (webView == null) return;
-        // JSON quoting also escapes embedded newlines/control characters. Directly
-        // interpolating status into a single-quoted JS string breaks on multiline
-        // peer status and can become code injection if its data ever changes.
+        final WebView view = webView;
+        if (view == null) return;
         final String status = JSONObject.quote(statusText());
-        webView.post(() -> webView.evaluateJavascript(
-                "setStatus(" + status + ")", null));
+        view.post(() -> {
+            if (webView == view) {
+                view.evaluateJavascript("setStatus(" + status + ")", null);
+            }
+        });
     }
 
     private String statusText() {
-        if (!bound || peers == null) return "Connection service unavailable.";
+        MultiDeviceManager localPeers = peers;
+        if (!bound || localPeers == null) return "Connection service unavailable.";
+        List<DeviceSession> list = localPeers.sessions();
         StringBuilder out = new StringBuilder();
-        out.append("Connected peers: ").append(peers.sessions().size()).append("\n");
-        for (DeviceSession s : peers.sessions()) {
+        out.append("Connected peers: ").append(list.size()).append("\n");
+        for (DeviceSession s : list) {
             out.append("- ").append(s.address())
-                    .append("  RTT=").append(String.format(java.util.Locale.US, "%.1f", s.metrics.ewmaMs()))
+                    .append("  RTT=").append(String.format(Locale.US, "%.1f", s.metrics.ewmaMs()))
                     .append(" ms\n");
         }
         return out.toString().trim();
     }
 
-    private void ensureReady() {
-        if (!bound) pushStatus();
+    private boolean requireControllerAccess() {
+        return ControllerAccessGate.isControllerUnlocked(this);
     }
 
     public final class Bridge {
@@ -146,10 +170,11 @@ public final class WebDashboardActivity extends Activity {
             }
             try {
                 StringBuilder out = new StringBuilder("Paired devices: ");
-                java.util.Set<BluetoothDevice> devices = adapter.getBondedDevices();
+                Set<BluetoothDevice> devices = adapter.getBondedDevices();
+                if (devices == null) return "No paired devices.";
                 out.append(devices.size());
                 for (BluetoothDevice device : devices) {
-                    out.append("\\n- ").append(device.getName()).append(" [")
+                    out.append("\n- ").append(device.getName()).append(" [")
                             .append(device.getAddress()).append("]");
                 }
                 return out.toString();
@@ -160,8 +185,11 @@ public final class WebDashboardActivity extends Activity {
 
         @android.webkit.JavascriptInterface
         public String connect() {
-            ensureReady();
-            if (peers == null) return "Connection service is not ready.";
+            if (!requireControllerAccess()) {
+                return "Controller Access Code is locked. Unlock Phone A mode first.";
+            }
+            MultiDeviceManager localPeers = peers;
+            if (localPeers == null) return "Connection service is not ready.";
             BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
             if (adapter == null) return "Bluetooth unavailable.";
             if (android.os.Build.VERSION.SDK_INT >= 31
@@ -170,9 +198,10 @@ public final class WebDashboardActivity extends Activity {
                 return "Bluetooth permission is required.";
             }
             try {
-                java.util.ArrayList<BluetoothDevice> devices =
-                        new java.util.ArrayList<>(adapter.getBondedDevices());
-                peers.connectAll(devices);
+                Set<BluetoothDevice> bonded = adapter.getBondedDevices();
+                if (bonded == null || bonded.isEmpty()) return "No paired devices.";
+                ArrayList<BluetoothDevice> devices = new ArrayList<>(bonded);
+                localPeers.connectAll(devices);
                 return "Connection attempts started for " + devices.size() + " paired devices.";
             } catch (Exception e) {
                 return "Connect failed: " + e.getMessage();
@@ -181,16 +210,19 @@ public final class WebDashboardActivity extends Activity {
 
         @android.webkit.JavascriptInterface
         public String ping() {
-            ensureReady();
-            if (peers == null || peers.sessions().isEmpty()) return "No connected peers.";
+            if (!requireControllerAccess()) {
+                return "Controller Access Code is locked. Unlock Phone A mode first.";
+            }
+            MultiDeviceManager localPeers = peers;
+            if (localPeers == null || localPeers.sessions().isEmpty()) return "No connected peers.";
             try {
-                peers.broadcast(new com.jeevesh415.blutoothconnector.protocol.Frame(
-                        com.jeevesh415.blutoothconnector.protocol.Protocol.VERSION,
-                        com.jeevesh415.blutoothconnector.protocol.Protocol.PING,
+                localPeers.broadcast(new com.jeevesh415.blutoothconnector.protocol.Frame(
+                        Protocol.VERSION,
+                        Protocol.PING,
                         0,
                         System.currentTimeMillis(),
                         new JSONObject().put("source", "web-dashboard")));
-                return "PING sent to " + peers.sessions().size() + " peers.";
+                return "PING sent to " + localPeers.sessions().size() + " peers.";
             } catch (Exception e) {
                 return "PING failed: " + e.getMessage();
             }
@@ -198,20 +230,28 @@ public final class WebDashboardActivity extends Activity {
 
         @android.webkit.JavascriptInterface
         public String wifi() {
-            if (service == null) return "Connection service is not ready.";
-            service.startWifiDirect();
+            if (!requireControllerAccess()) {
+                return "Controller Access Code is locked. Unlock Phone A mode first.";
+            }
+            ConnectionService localService = service;
+            if (localService == null) return "Connection service is not ready.";
+            localService.startWifiDirect();
             return "Wi-Fi Direct discovery requested.";
         }
 
         @android.webkit.JavascriptInterface
         public String wifiPeer() {
-            if (service == null || service.wifiDirect() == null) {
+            if (!requireControllerAccess()) {
+                return "Controller Access Code is locked. Unlock Phone A mode first.";
+            }
+            ConnectionService localService = service;
+            if (localService == null || localService.wifiDirect() == null) {
                 return "Start Wi-Fi Direct discovery first.";
             }
-            java.util.List<android.net.wifi.p2p.WifiP2pDevice> candidates =
-                    service.wifiDirect().peers();
+            List<android.net.wifi.p2p.WifiP2pDevice> candidates =
+                    localService.wifiDirect().peers();
             if (candidates.isEmpty()) return "No discovered Wi-Fi Direct peers.";
-            service.wifiDirect().connect(candidates.get(0).deviceAddress);
+            localService.wifiDirect().connect(candidates.get(0).deviceAddress);
             return "Connecting to " + candidates.get(0).deviceName;
         }
     }
@@ -221,8 +261,13 @@ public final class WebDashboardActivity extends Activity {
             try { unbindService(connection); } catch (Exception ignored) {}
             bound = false;
         }
-        if (webView != null) webView.destroy();
+        WebView view = webView;
         webView = null;
+        if (view != null) {
+            try { view.removeJavascriptInterface("AndroidBridge"); } catch (Exception ignored) {}
+            try { view.stopLoading(); } catch (Exception ignored) {}
+            view.destroy();
+        }
         service = null;
         peers = null;
         super.onDestroy();

@@ -241,15 +241,15 @@ theorem hive_id_parts_fit_4_digits (raw : Nat) :
 /-! ## 6. Adaptive FEC Parity Bound (`math.rs`) -/
 
 def fecParityClamp (dataShards rawParity : Nat) : Nat :=
-  if dataShards = 0 then 0 else Nat.min dataShards (Nat.max 1 rawParity)
+  if dataShards = 0 ∨ rawParity = 0 then 0 else Nat.min dataShards rawParity
 
 theorem fec_parity_bounded (dataShards rawParity : Nat) :
     fecParityClamp dataShards rawParity ≤ dataShards := by
   unfold fecParityClamp
-  by_cases h0 : dataShards = 0
+  by_cases h0 : dataShards = 0 ∨ rawParity = 0
   · simp [h0]
   · simp [h0]
-    exact Nat.min_le_left dataShards (Nat.max 1 rawParity)
+    exact Nat.min_le_left dataShards rawParity
 
 /-! ## 7. Complete Hive Subsystem Coverage Inventory -/
 

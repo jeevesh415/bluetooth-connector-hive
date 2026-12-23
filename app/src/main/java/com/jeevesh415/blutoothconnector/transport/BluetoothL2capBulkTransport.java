@@ -168,12 +168,12 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
         return psm;
     }
 
-    public byte[] authorizationToken() {
-        byte[] value = token;
-        return value == null ? null : value.clone();
+    public synchronized byte[] authorizationToken() {
+        return token == null ? null : token.clone();
     }
 
     public synchronized void rotateAuthorizationToken() {
+        if (server == null) return;
         byte[] replacement = new byte[MultipathCrypto.TOKEN_BYTES];
         random.nextBytes(replacement);
         byte[] old = token;
@@ -182,23 +182,31 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
     }
 
     private void acceptLoop(BluetoothServerSocket expected) {
-        while (server == expected) {
-            BluetoothSocket socket = null;
-            try {
-                socket = expected.accept();
-                BluetoothSocket accepted = socket;
-                transferExecutor.execute(() -> receive(accepted));
-                socket = null; // ownership transferred to the receiver
-            } catch (RejectedExecutionException saturated) {
-                // Close excess incoming sockets instead of creating unbounded
-                // receiver threads for unauthenticated peers.
-                closeQuietly(socket);
-            } catch (Exception error) {
-                closeQuietly(socket);
-                if (server == expected && listener != null) {
-                    listener.onError(error);
+        try {
+            while (server == expected) {
+                BluetoothSocket socket = null;
+                try {
+                    socket = expected.accept();
+                    BluetoothSocket accepted = socket;
+                    transferExecutor.execute(() -> receive(accepted));
+                    socket = null;
+                } catch (RejectedExecutionException saturated) {
+                    closeQuietly(socket);
+                } catch (Exception error) {
+                    closeQuietly(socket);
+                    if (server == expected && listener != null) {
+                        listener.onError(error);
+                    }
+                    return;
                 }
-                return;
+            }
+        } finally {
+            synchronized (this) {
+                if (server == expected) {
+                    server = null;
+                    psm = -1;
+                    try { expected.close(); } catch (Exception ignored) {}
+                }
             }
         }
     }
@@ -209,6 +217,11 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
     }
 
     private void receive(BluetoothSocket socket) {
+        byte[] sessionToken = authorizationToken();
+        if (sessionToken == null) {
+            closeQuietly(socket);
+            return;
+        }
         File partial = null;
         boolean promoted = false;
         java.util.concurrent.ScheduledFuture<?> watchdog = null;
@@ -223,7 +236,7 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
             DataOutputStream out = new DataOutputStream(
                     new BufferedOutputStream(
                             new ActivityOutputStream(closeable.getOutputStream(), lastActivity),
-                            pipeBuffer));
+                            4096));
             watchdog = startWatchdog(closeable, lastActivity);
 
             if (in.readInt() != MAGIC || in.readInt() != VERSION) {
@@ -246,7 +259,7 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
             byte[] headerAuthorization = new byte[MultipathCrypto.HASH_BYTES];
             in.readFully(headerAuthorization);
             if (!MultipathCrypto.verifyTransferHeaderTag(
-                    token,
+                    sessionToken,
                     headerAuthorization,
                     transferId,
                     fileSize,
@@ -254,27 +267,23 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
                     chunkCount,
                     expectedHash,
                     name)) {
-                throw new SecurityException(
-                        "Bluetooth transfer header authorization failed");
+                throw new SecurityException("Bluetooth transfer header authorization failed");
             }
             java.util.Arrays.fill(headerAuthorization, (byte) 0);
 
             File destination = safeDestination(directory, name);
+            String shortHash = BulkTransferProtocol.hex(expectedHash).substring(0, 16);
             File candidatePartial = new File(
                     destination.getParentFile(),
-                    "." + destination.getName() + "." + transferId + ".part");
+                    ".bt-" + shortHash + "." + transferId + ".part");
 
-            // Reserve the declared size atomically before any transfer handler can
-            // pass the same aggregate-storage check. L2CAP transfers are not resumed;
-            // a duplicate transfer id must not share/delete another handler's file.
             synchronized (PARTIAL_STORAGE_LOCK) {
                 cleanupStalePartialFiles(directory);
                 if (candidatePartial.exists()) {
                     throw new IOException("Bluetooth transfer id is already active");
                 }
                 long currentPartialBytes =
-                        MultipathReceiver.reservedPartialBytes(
-                                directory, candidatePartial);
+                        MultipathReceiver.reservedPartialBytes(directory, candidatePartial);
                 if (directory.getUsableSpace() < fileSize
                         || currentPartialBytes > MAX_PARTIAL_BYTES - fileSize) {
                     throw new IOException("Insufficient Bluetooth bulk storage budget");
@@ -327,7 +336,7 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
                     }
 
                     if (!MultipathCrypto.verifyAuthorizationTag(
-                            token, authorization, transferId, fileSize, offset,
+                            sessionToken, authorization, transferId, fileSize, offset,
                             plaintextLength, expectedHash, index, chunkCount, name, iv)) {
                         throw new SecurityException("Bluetooth bulk authorization failed");
                     }
@@ -336,7 +345,7 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
                             transferId, fileSize, offset, plaintextLength,
                             expectedHash, index, chunkCount, name, iv);
                     byte[] plaintext = MultipathCrypto.decrypt(
-                            token, transferId, index, ciphertext, aad, iv);
+                            sessionToken, transferId, index, ciphertext, aad, iv);
 
                     output.seek(offset);
                     output.write(plaintext);
@@ -361,6 +370,7 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
         } catch (Exception error) {
             if (listener != null) listener.onError(error);
         } finally {
+            java.util.Arrays.fill(sessionToken, (byte) 0);
             if (watchdog != null) watchdog.cancel(false);
             if (!promoted && partial != null && partial.exists()) {
                 //noinspection ResultOfMethodCallIgnored
@@ -492,13 +502,14 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
                                     chunkCount,
                                     name,
                                     iv);
-                    byte[] ciphertext = MultipathCrypto.encrypt(
-                            token,
-                            transferId,
-                            index,
-                            java.util.Arrays.copyOf(plaintext, expected),
-                            aad,
-                            iv);
+                    byte[] chunkPlaintext = java.util.Arrays.copyOf(plaintext, expected);
+                    byte[] ciphertext;
+                    try {
+                        ciphertext = MultipathCrypto.encrypt(
+                                token, transferId, index, chunkPlaintext, aad, iv);
+                    } finally {
+                        java.util.Arrays.fill(chunkPlaintext, (byte) 0);
+                    }
 
                     out.writeInt(index);
                     out.writeInt(expected);
@@ -516,14 +527,14 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
             if (file.length() != sourceSize) {
                 throw new IOException("Source file changed during Bluetooth transfer");
             }
-            transferOptimizer.observeThroughput(
-                    sourceSize,
-                    Math.max(1L, System.nanoTime() - transferStartedNanos));
             int status = in.readInt();
             if (status != 0) {
                 throw new IOException(
                         "Bluetooth bulk receiver rejected transfer: " + status);
             }
+            transferOptimizer.observeThroughput(
+                    sourceSize,
+                    Math.max(1L, System.nanoTime() - transferStartedNanos));
             return sourceSize;
         } finally {
             if (watchdog != null) watchdog.cancel(false);
@@ -600,7 +611,7 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
             activity.set(System.nanoTime());
         }
         @Override public void write(byte[] b, int off, int len) throws IOException {
-            super.write(b, off, len);
+            out.write(b, off, len);
             activity.set(System.nanoTime());
         }
     }
@@ -650,7 +661,7 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
             byte[] data,
             int quantum) throws IOException {
         int offset = 0;
-        int writeSize = Math.max(quantum, 64 * 1024);
+        int writeSize = Math.max(4 * 1024, Math.min(quantum, 64 * 1024));
         while (offset < data.length) {
             int length = Math.min(data.length - offset, writeSize);
             out.write(data, offset, length);

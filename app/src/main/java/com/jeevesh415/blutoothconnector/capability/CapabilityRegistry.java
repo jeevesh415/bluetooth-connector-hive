@@ -9,7 +9,9 @@ public final class CapabilityRegistry {
     private final List<Capability> capabilities = new ArrayList<>();
 
     public synchronized void register(Capability capability) {
-        if (capability == null) throw new IllegalArgumentException("capability");
+        if (capability == null || capability.id() == null || capability.id().isEmpty()) {
+            throw new IllegalArgumentException("capability");
+        }
         capabilities.removeIf(c -> c.id().equals(capability.id()));
         capabilities.add(capability);
     }
@@ -19,9 +21,19 @@ public final class CapabilityRegistry {
     }
 
     public synchronized Capability resolve(Frame command) {
+        if (command == null) return null;
         for (Capability capability : capabilities) {
             if (capability.canHandle(command)) return capability;
         }
         return null;
+    }
+
+    public synchronized void closeAll() {
+        for (Capability capability : capabilities) {
+            try {
+                capability.close();
+            } catch (Exception ignored) {}
+        }
+        capabilities.clear();
     }
 }

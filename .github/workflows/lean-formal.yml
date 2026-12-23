@@ -1,15 +1,24 @@
 name: Lean Formal Verification
 
+permissions:
+  contents: read
+
+concurrency:
+  group: lean-formal-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
     paths:
       - "formal/**"
       - "lean-toolchain"
+      - "hive-core/src/**"
       - ".github/workflows/lean-formal.yml"
   pull_request:
     paths:
       - "formal/**"
       - "lean-toolchain"
+      - "hive-core/src/**"
       - ".github/workflows/lean-formal.yml"
 
 jobs:
@@ -18,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install elan
         run: |
@@ -36,9 +45,9 @@ jobs:
 
       - name: Type-check concrete refinement
         run: |
-          tail -n +2 formal/BlutoothConnectorRefinement.lean > /tmp/refinement_body.lean
-          cat formal/BlutoothConnectorFormalProof.lean /tmp/refinement_body.lean > /tmp/blutooth_all_formal.lean
-          lean /tmp/blutooth_all_formal.lean
+          tail -n +2 formal/BlutoothConnectorRefinement.lean > "$RUNNER_TEMP/refinement_body.lean"
+          cat formal/BlutoothConnectorFormalProof.lean "$RUNNER_TEMP/refinement_body.lean" > "$RUNNER_TEMP/blutooth_all_formal.lean"
+          lean "$RUNNER_TEMP/blutooth_all_formal.lean"
 
       - name: Type-check Hive Core formal proof
         run: lean formal/HiveCoreFormalProof.lean

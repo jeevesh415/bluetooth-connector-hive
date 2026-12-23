@@ -153,6 +153,7 @@ public final class WifiAwarePathManager implements AutoCloseable {
 
             @Override public void onAwareSessionTerminated() {
                 synchronized (WifiAwarePathManager.this) {
+                    started = false;
                     awareSession = null;
                     publishSession = null;
                     subscribeSession = null;
@@ -333,8 +334,12 @@ public final class WifiAwarePathManager implements AutoCloseable {
      * so neither side has to expose its token over Wi-Fi Aware discovery.
      */
     public synchronized void setPeerBulkToken(byte[] remoteToken) {
+        if (closed) return;
         if (remoteToken == null || remoteToken.length != 32) {
             throw new IllegalArgumentException("Invalid peer bulk token");
+        }
+        if (MessageDigest.isEqual(localBulkToken, remoteToken)) {
+            throw new SecurityException("Peer bulk token matches local token");
         }
         byte[] derived = derivePmk(localBulkToken, remoteToken);
         if (peerPmk != null) Arrays.fill(peerPmk, (byte) 0);
@@ -358,11 +363,14 @@ public final class WifiAwarePathManager implements AutoCloseable {
                 || tokenB == null || tokenB.length != 32) {
             throw new IllegalArgumentException("Tokens must be 32 bytes");
         }
+        if (MessageDigest.isEqual(tokenA, tokenB)) {
+            throw new IllegalArgumentException("Peer tokens must be distinct");
+        }
         try {
             MessageDigest digest =
                     MessageDigest.getInstance("SHA-256");
             digest.update("BCL-AWARE-PMK-1".getBytes(StandardCharsets.US_ASCII));
-            if (compare(tokenA, tokenB) <= 0) {
+            if (compare(tokenA, tokenB) < 0) {
                 digest.update(tokenA);
                 digest.update(tokenB);
             } else {

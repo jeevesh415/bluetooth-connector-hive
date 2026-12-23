@@ -227,26 +227,26 @@ public final class MultipathReceiver {
                     iv);
         } catch (Exception error) {
             writeResponse(out, 3, 0);
-            throw new SecurityException(
-                    "Chunk authentication/decryption failed",
-                    error);
+            throw new SecurityException("Chunk authentication/decryption failed", error);
+        } finally {
+            java.util.Arrays.fill(ciphertext, (byte) 0);
         }
 
         if (plaintext.length != length) {
+            java.util.Arrays.fill(plaintext, (byte) 0);
             writeResponse(out, 4, 0);
-            throw new java.io.IOException(
-                    "Decrypted chunk length mismatch");
+            throw new java.io.IOException("Decrypted chunk length mismatch");
         }
 
-        File finalCandidate =
-                new File(directory, safeName);
-        if (finalCandidate.isFile()
+        File finalCandidate = new File(directory, safeName);
+        if (chunkIndex == 0
+                && finalCandidate.isFile()
                 && finalCandidate.length() == fileSize) {
-            byte[] existingHash =
-                    BulkTransferProtocol.sha256(finalCandidate);
+            byte[] existingHash = BulkTransferProtocol.sha256(finalCandidate);
             if (MessageDigest.isEqual(existingHash, hash)) {
+                java.util.Arrays.fill(plaintext, (byte) 0);
                 writeResponse(out, 0, length);
-                return finalCandidate;
+                return null;
             }
         }
 

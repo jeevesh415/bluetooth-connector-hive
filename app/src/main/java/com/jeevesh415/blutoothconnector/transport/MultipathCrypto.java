@@ -33,9 +33,14 @@ public final class MultipathCrypto {
         byte[] descriptor = descriptor(
                 transferId, fileSize, offset, length, fileHash,
                 chunkIndex, chunkCount, fileName, iv);
-        Mac mac = Mac.getInstance("HmacSHA256");
-        mac.init(new SecretKeySpec(token, "HmacSHA256"));
-        return mac.doFinal(descriptor);
+        byte[] macKey = macKey(token);
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(macKey, "HmacSHA256"));
+            return mac.doFinal(descriptor);
+        } finally {
+            Arrays.fill(macKey, (byte) 0);
+        }
     }
 
     public static boolean verifyAuthorizationTag(
@@ -54,7 +59,11 @@ public final class MultipathCrypto {
         byte[] expected = authorizationTag(
                 token, transferId, fileSize, offset, length, fileHash,
                 chunkIndex, chunkCount, fileName, iv);
-        return MessageDigest.isEqual(expected, supplied);
+        try {
+            return MessageDigest.isEqual(expected, supplied);
+        } finally {
+            Arrays.fill(expected, (byte) 0);
+        }
     }
 
     /**
@@ -94,9 +103,14 @@ public final class MultipathCrypto {
         out.write(name);
         out.flush();
 
-        Mac mac = Mac.getInstance("HmacSHA256");
-        mac.init(new SecretKeySpec(token, "HmacSHA256"));
-        return mac.doFinal(bytes.toByteArray());
+        byte[] macKey = macKey(token);
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(macKey, "HmacSHA256"));
+            return mac.doFinal(bytes.toByteArray());
+        } finally {
+            Arrays.fill(macKey, (byte) 0);
+        }
     }
 
     public static boolean verifyTransferHeaderTag(
@@ -111,7 +125,11 @@ public final class MultipathCrypto {
         if (supplied == null || supplied.length != HASH_BYTES) return false;
         byte[] expected = transferHeaderTag(
                 token, transferId, fileSize, chunkSize, chunkCount, fileHash, fileName);
-        return MessageDigest.isEqual(expected, supplied);
+        try {
+            return MessageDigest.isEqual(expected, supplied);
+        } finally {
+            Arrays.fill(expected, (byte) 0);
+        }
     }
 
     public static byte[] encrypt(
@@ -128,13 +146,18 @@ public final class MultipathCrypto {
         }
         if (plaintext == null) throw new IllegalArgumentException("plaintext");
 
-        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        cipher.init(
-                Cipher.ENCRYPT_MODE,
-                new SecretKeySpec(key(token, transferId), "AES"),
-                new GCMParameterSpec(128, iv));
-        if (aad != null) cipher.updateAAD(aad);
-        return cipher.doFinal(plaintext);
+        byte[] encKey = key(token, transferId);
+        try {
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(
+                    Cipher.ENCRYPT_MODE,
+                    new SecretKeySpec(encKey, "AES"),
+                    new GCMParameterSpec(128, iv));
+            if (aad != null) cipher.updateAAD(aad);
+            return cipher.doFinal(plaintext);
+        } finally {
+            Arrays.fill(encKey, (byte) 0);
+        }
     }
 
     public static byte[] decrypt(
@@ -151,13 +174,18 @@ public final class MultipathCrypto {
         }
         if (ciphertext == null) throw new IllegalArgumentException("ciphertext");
 
-        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        cipher.init(
-                Cipher.DECRYPT_MODE,
-                new SecretKeySpec(key(token, transferId), "AES"),
-                new GCMParameterSpec(128, iv));
-        if (aad != null) cipher.updateAAD(aad);
-        return cipher.doFinal(ciphertext);
+        byte[] encKey = key(token, transferId);
+        try {
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(
+                    Cipher.DECRYPT_MODE,
+                    new SecretKeySpec(encKey, "AES"),
+                    new GCMParameterSpec(128, iv));
+            if (aad != null) cipher.updateAAD(aad);
+            return cipher.doFinal(ciphertext);
+        } finally {
+            Arrays.fill(encKey, (byte) 0);
+        }
     }
 
     public static byte[] descriptor(
@@ -174,6 +202,7 @@ public final class MultipathCrypto {
                 || fileHash == null || fileHash.length != HASH_BYTES
                 || fileName == null || fileName.isEmpty()
                 || fileSize < 1 || offset < 0 || length < 1
+                || offset > fileSize - length
                 || chunkIndex < 0 || chunkCount <= chunkIndex) {
             throw new IllegalArgumentException("Invalid transfer metadata");
         }
@@ -182,8 +211,9 @@ public final class MultipathCrypto {
         byte[] id = transferId.getBytes(StandardCharsets.UTF_8);
         byte[] name = fileName.getBytes(StandardCharsets.UTF_8);
         ByteArrayOutputStream bytes =
-                new ByteArrayOutputStream(160 + id.length + name.length);
+                new ByteArrayOutputStream(180 + id.length + name.length);
         DataOutputStream out = new DataOutputStream(bytes);
+        out.writeUTF("BCL3-DESC-1");
         out.writeInt(id.length);
         out.write(id);
         out.writeLong(fileSize);
@@ -201,8 +231,8 @@ public final class MultipathCrypto {
 
     /**
      * Derives a unique GCM IV from the transfer identity and chunk index.
-     * The transfer id is generated with UUID.randomUUID(), while the chunk
-     * index makes retries of the same chunk reuse the same nonce safely.
+     * Note: callers must abort if the source file mutates mid-transfer so the
+     * same (key, iv) pair is never reused with different plaintext on retry.
      */
     public static byte[] deterministicIv(String transferId, int chunkIndex) throws Exception {
         if (transferId == null || transferId.isEmpty()) {
@@ -223,6 +253,15 @@ public final class MultipathCrypto {
 
     private static void validateChunkIndex(int chunkIndex) {
         if (chunkIndex < 0) throw new IllegalArgumentException("chunkIndex");
+    }
+
+    private static byte[] macKey(byte[] token) throws Exception {
+        validateSecret(token);
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        digest.update("BCL3-HMAC-256".getBytes(StandardCharsets.US_ASCII));
+        digest.update((byte) 0);
+        digest.update(token);
+        return digest.digest();
     }
 
     private static byte[] key(byte[] token, String transferId) throws Exception {

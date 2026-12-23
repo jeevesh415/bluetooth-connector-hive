@@ -2,14 +2,19 @@ package com.jeevesh415.blutoothconnector.protocol;
 
 import org.json.JSONObject;
 
+import java.io.IOException;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 
 public final class ReliableCommandClient implements AutoCloseable {
@@ -25,84 +30,131 @@ public final class ReliableCommandClient implements AutoCloseable {
 
     private final Sender sender;
     private final LongSupplier timeoutSupplier;
+    private final LongSupplier sequenceSupplier;
     private final Map<String, Pending> pending = new ConcurrentHashMap<>();
-    private final ScheduledExecutorService scheduler =
-            Executors.newScheduledThreadPool(2);
+    private final Object lifecycleLock = new Object();
+    private volatile boolean closed;
+    private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2, runnable -> {
+        Thread t = new Thread(runnable, "reliable-cmd");
+        t.setDaemon(true);
+        return t;
+    });
 
     private static final class Pending {
         final CompletableFuture<Frame> future;
-        final long sequence;
         final String capability;
         final String operation;
         final JSONObject arguments;
-        int attempts;
-        ScheduledFuture<?> retryTask;
+        final AtomicInteger attempts = new AtomicInteger(0);
+        final AtomicLong lastSequence = new AtomicLong(0);
+        final AtomicReference<ScheduledFuture<?>> retryTask = new AtomicReference<>();
+        final AtomicReference<ScheduledFuture<?>> timeoutTask = new AtomicReference<>();
 
-        Pending(CompletableFuture<Frame> future, long sequence,
+        Pending(CompletableFuture<Frame> future, long initialSequence,
                 String capability, String operation, JSONObject arguments) {
             this.future = future;
-            this.sequence = sequence;
+            this.lastSequence.set(initialSequence);
             this.capability = capability;
             this.operation = operation;
             this.arguments = arguments;
         }
+
+        void cancelTasks() {
+            ScheduledFuture<?> retry = retryTask.getAndSet(null);
+            if (retry != null) retry.cancel(false);
+            ScheduledFuture<?> timeout = timeoutTask.getAndSet(null);
+            if (timeout != null) timeout.cancel(false);
+        }
     }
 
     public ReliableCommandClient(Sender sender) {
-        this(sender, () -> DEFAULT_FINAL_TIMEOUT_MS);
+        this(sender, () -> DEFAULT_FINAL_TIMEOUT_MS, null);
     }
 
     public ReliableCommandClient(Sender sender, LongSupplier timeoutSupplier) {
+        this(sender, timeoutSupplier, null);
+    }
+
+    public ReliableCommandClient(
+            Sender sender,
+            LongSupplier timeoutSupplier,
+            LongSupplier sequenceSupplier) {
         if (sender == null) throw new IllegalArgumentException("sender");
         this.sender = sender;
         this.timeoutSupplier = timeoutSupplier == null
                 ? () -> DEFAULT_FINAL_TIMEOUT_MS
                 : timeoutSupplier;
+        this.sequenceSupplier = sequenceSupplier;
     }
 
     public CompletableFuture<Frame> execute(
             long sequence, String capability, String operation, JSONObject arguments) {
         if (capability == null || capability.isEmpty()) {
-            CompletableFuture<Frame> failed = new CompletableFuture<>();
-            failed.completeExceptionally(
-                    new IllegalArgumentException("Capability is required"));
-            return failed;
+            return failedFuture(new IllegalArgumentException("Capability is required"));
         }
         if (operation == null || operation.isEmpty()) {
-            CompletableFuture<Frame> failed = new CompletableFuture<>();
-            failed.completeExceptionally(
-                    new IllegalArgumentException("Operation is required"));
-            return failed;
+            return failedFuture(new IllegalArgumentException("Operation is required"));
         }
 
         String requestId = UUID.randomUUID().toString();
         CompletableFuture<Frame> future = new CompletableFuture<>();
-        Pending state = new Pending(
-                future,
-                sequence,
-                capability,
-                operation,
-                arguments == null ? new JSONObject() : arguments);
-        pending.put(requestId, state);
+        JSONObject argsCopy = copyJson(arguments);
+        Pending state = new Pending(future, Math.max(0L, sequence), capability, operation, argsCopy);
 
-        sendAttempt(requestId, state);
-
-        scheduler.schedule(() -> {
-            Pending current = pending.remove(requestId);
-            if (current != null && !current.future.isDone()) {
-                if (current.retryTask != null) current.retryTask.cancel(false);
-                current.future.completeExceptionally(
-                        new java.io.IOException("Command timed out: " + requestId));
+        synchronized (lifecycleLock) {
+            if (closed) {
+                return failedFuture(new IOException("Command client closed"));
             }
-        }, finalTimeoutMs(), TimeUnit.MILLISECONDS);
+            pending.put(requestId, state);
+            try {
+                ScheduledFuture<?> timeout = scheduler.schedule(() -> {
+                    Pending current = pending.remove(requestId);
+                    if (current != null) {
+                        current.cancelTasks();
+                        current.future.completeExceptionally(
+                                new IOException("Command timed out: " + requestId));
+                    }
+                }, finalTimeoutMs(), TimeUnit.MILLISECONDS);
+                state.timeoutTask.set(timeout);
+            } catch (RejectedExecutionException closedErr) {
+                pending.remove(requestId);
+                return failedFuture(new IOException("Command client closed", closedErr));
+            }
+        }
 
         future.whenComplete((ok, error) -> {
             Pending current = pending.remove(requestId);
-            if (current != null && current.retryTask != null) {
-                current.retryTask.cancel(false);
+            if (current != null) {
+                current.cancelTasks();
+            } else {
+                state.cancelTasks();
             }
         });
+
+        sendAttempt(requestId, state, true);
         return future;
+    }
+
+    private static CompletableFuture<Frame> failedFuture(Throwable error) {
+        CompletableFuture<Frame> failed = new CompletableFuture<>();
+        failed.completeExceptionally(error);
+        return failed;
+    }
+
+    private static JSONObject copyJson(JSONObject src) {
+        if (src == null) return new JSONObject();
+        try {
+            return new JSONObject(src.toString());
+        } catch (Exception ignored) {
+            return src;
+        }
+    }
+
+    private long nextSequence(Pending state, boolean firstAttempt) {
+        if (sequenceSupplier != null) {
+            return Math.max(0L, sequenceSupplier.getAsLong());
+        }
+        return firstAttempt ? state.lastSequence.get() : state.lastSequence.incrementAndGet();
     }
 
     private long adaptiveTimeoutMs() {
@@ -112,9 +164,7 @@ public final class ReliableCommandClient implements AutoCloseable {
         } catch (Exception ignored) {
             adaptive = DEFAULT_FINAL_TIMEOUT_MS;
         }
-        return Math.max(
-                1000L,
-                Math.min(MAX_FINAL_TIMEOUT_MS, adaptive));
+        return Math.max(1000L, Math.min(MAX_FINAL_TIMEOUT_MS, adaptive));
     }
 
     private long finalTimeoutMs() {
@@ -124,9 +174,10 @@ public final class ReliableCommandClient implements AutoCloseable {
                 Math.min(MAX_FINAL_TIMEOUT_MS, adaptive * MAX_ATTEMPTS));
     }
 
-    private void sendAttempt(String requestId, Pending state) {
-        if (state.future.isDone()) return;
-        state.attempts++;
+    private void sendAttempt(String requestId, Pending state, boolean firstAttempt) {
+        if (closed || state.future.isDone()) return;
+        int attempt = state.attempts.incrementAndGet();
+        if (attempt > MAX_ATTEMPTS) return;
 
         try {
             JSONObject payload = new JSONObject()
@@ -135,29 +186,40 @@ public final class ReliableCommandClient implements AutoCloseable {
                     .put("operation", state.operation)
                     .put("arguments", state.arguments);
 
+            long seq = nextSequence(state, firstAttempt);
             sender.send(new Frame(
                     Protocol.VERSION,
                     Protocol.COMMAND,
-                    state.sequence,
+                    seq,
                     System.currentTimeMillis(),
                     payload));
         } catch (Exception e) {
-            if (state.attempts >= MAX_ATTEMPTS) {
-                pending.remove(requestId);
+            if (attempt >= MAX_ATTEMPTS) {
+                Pending removed = pending.remove(requestId);
+                if (removed != null) removed.cancelTasks();
                 state.future.completeExceptionally(e);
                 return;
             }
         }
 
-        if (state.attempts < MAX_ATTEMPTS && !state.future.isDone()) {
+        if (attempt < MAX_ATTEMPTS && !closed && !state.future.isDone()) {
             long delayBase = Math.max(
                     RETRY_BASE_MS,
                     Math.min(2000L, adaptiveTimeoutMs() / 4));
-            long delay = delayBase * (1L << Math.min(state.attempts - 1, 2));
-            state.retryTask = scheduler.schedule(
-                    () -> sendAttempt(requestId, state),
-                    delay,
-                    TimeUnit.MILLISECONDS);
+            long delay = delayBase * (1L << Math.min(attempt - 1, 2));
+            synchronized (lifecycleLock) {
+                if (closed || state.future.isDone()) return;
+                try {
+                    ScheduledFuture<?> retry = scheduler.schedule(
+                            () -> sendAttempt(requestId, state, false),
+                            delay,
+                            TimeUnit.MILLISECONDS);
+                    ScheduledFuture<?> prev = state.retryTask.getAndSet(retry);
+                    if (prev != null) prev.cancel(false);
+                } catch (RejectedExecutionException ignored) {
+                    // Client closed concurrently.
+                }
+            }
         }
     }
 
@@ -171,19 +233,25 @@ public final class ReliableCommandClient implements AutoCloseable {
         String requestId = frame.payload.optString("requestId", "");
         if (requestId.isEmpty()) return false;
 
-        Pending state = pending.get(requestId);
+        Pending state = pending.remove(requestId);
         if (state == null) return false;
-
+        state.cancelTasks();
         state.future.complete(frame);
         return true;
     }
 
     @Override public void close() {
-        scheduler.shutdownNow();
-        for (Pending state : pending.values()) {
-            state.future.completeExceptionally(
-                    new java.io.IOException("Command client closed"));
+        synchronized (lifecycleLock) {
+            if (closed) return;
+            closed = true;
+            scheduler.shutdownNow();
         }
-        pending.clear();
+        for (Map.Entry<String, Pending> entry : pending.entrySet()) {
+            Pending state = pending.remove(entry.getKey());
+            if (state != null) {
+                state.cancelTasks();
+                state.future.completeExceptionally(new IOException("Command client closed"));
+            }
+        }
     }
 }

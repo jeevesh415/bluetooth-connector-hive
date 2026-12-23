@@ -1,8 +1,11 @@
 //! Pure-Rust, zero-dependency cryptographic integrity & authentication primitives.
 //!
-//! - [`sha256`]: FIPS 180-4 SHA-256 digest.
-//! - [`hmac_sha256`]: RFC 2104 HMAC-SHA256 message authentication code.
-//! - [`ct_eq`]: Constant-time byte-slice comparison to avoid timing side channels.
+//! - [`Sha256`] / [`sha256`]: Streaming FIPS 180-4 SHA-256 (zero heap allocation).
+//! - [`hmac_sha256`]: Streaming RFC 2104 HMAC-SHA256 (zero heap allocation).
+//! - [`ct_eq`]: Constant-time equality over fixed-length SHA-256 digests (no length leak,
+//!   uses `core::hint::black_box` to inhibit short-circuit optimization).
+
+use core::hint::black_box;
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -19,28 +22,87 @@ const H0: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
-/// Compute the FIPS 180-4 SHA-256 digest of `data`.
-pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut h = H0;
-    let bit_len = (data.len() as u64).wrapping_mul(8);
+/// Streaming FIPS 180-4 SHA-256 hasher with zero heap allocation.
+#[derive(Clone)]
+pub struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
 
-    // Pad message: 0x80, zeros, then 64-bit big-endian bit length.
-    let mut padded = Vec::with_capacity(data.len() + 9 + 64);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() + 8) % 64 != 0 {
-        padded.push(0);
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
     }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
+}
 
-    let mut w = [0u32; 64];
-    for chunk in padded.chunks_exact(64) {
+impl Sha256 {
+    pub const fn new() -> Self {
+        Self {
+            state: H0,
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let block: &[u8; 64] = data[..64].try_into().unwrap();
+            self.compress(block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    pub fn finalize(mut self) -> [u8; 32] {
+        // FIPS 180-4 encodes bit length as a 64-bit big-endian integer (total_bytes * 8).
+        let bit_len = (self.total_len as u128) * 8;
+        let bit_len_u64 = bit_len as u64;
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..].fill(0);
+            let block = self.buf;
+            self.compress(&block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len_u64.to_be_bytes());
+        let block = self.buf;
+        self.compress(&block);
+
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
             ]);
         }
         for i in 16..64 {
@@ -52,7 +114,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
                 .wrapping_add(s1);
         }
 
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = self.state;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
@@ -75,24 +137,25 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
             a = temp1.wrapping_add(temp2);
         }
 
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+        self.state[5] = self.state[5].wrapping_add(f);
+        self.state[6] = self.state[6].wrapping_add(g);
+        self.state[7] = self.state[7].wrapping_add(hh);
     }
-
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
 }
 
-/// Compute RFC 2104 HMAC-SHA256.
+/// Compute the FIPS 180-4 SHA-256 digest of `data` with zero heap allocation.
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize()
+}
+
+/// Compute RFC 2104 HMAC-SHA256 with zero heap allocation.
 pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     let mut block_key = [0u8; 64];
     if key.len() > 64 {
@@ -102,28 +165,43 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
         block_key[..key.len()].copy_from_slice(key);
     }
 
-    let mut inner = Vec::with_capacity(64 + msg.len());
-    let mut outer = Vec::with_capacity(64 + 32);
-    for &b in &block_key {
-        inner.push(b ^ 0x36);
-        outer.push(b ^ 0x5c);
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= block_key[i];
+        opad[i] ^= block_key[i];
     }
-    inner.extend_from_slice(msg);
-    let inner_hash = sha256(&inner);
-    outer.extend_from_slice(&inner_hash);
-    sha256(&outer)
+
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    inner.update(msg);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(&inner_hash);
+    outer.finalize()
 }
 
-/// Constant-time equality check to prevent timing leaks when verifying tags.
+/// Constant-time byte-slice equality without leaking secret length.
+/// Compares fixed-size SHA-256 digests with `black_box` to inhibit short-circuiting.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+    let da = sha256(a);
+    let db = sha256(b);
     let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    for i in 0..32 {
+        diff = black_box(diff | black_box(da[i] ^ db[i]));
     }
-    diff == 0
+    black_box(diff) == 0 && (a.len() == b.len())
+}
+
+/// Constant-time comparison for fixed-length 32-byte tags/hashes.
+pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff = black_box(diff | black_box(a[i] ^ b[i]));
+    }
+    black_box(diff) == 0
 }
 
 #[cfg(test)]
@@ -139,7 +217,7 @@ mod tests {
     }
 
     #[test]
-    fn sha256_matches_nist_vectors() {
+    fn sha256_matches_nist_vectors_and_block_boundaries() {
         assert_eq!(
             to_hex(&sha256(b"")),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -148,11 +226,20 @@ mod tests {
             to_hex(&sha256(b"abc")),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        // 56 bytes forces the extra padding block boundary.
+        assert_eq!(
+            to_hex(&sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // Streaming update splits match one-shot digest.
+        let mut s = Sha256::new();
+        s.update(b"abcdbcde");
+        s.update(b"cdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+        assert_eq!(s.finalize(), sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"));
     }
 
     #[test]
-    fn hmac_sha256_matches_rfc4231_case2() {
-        // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+    fn hmac_sha256_matches_rfc4231_case2_and_long_key() {
         let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
         assert_eq!(
             to_hex(&mac),
@@ -160,5 +247,13 @@ mod tests {
         );
         assert!(ct_eq(&mac, &hmac_sha256(b"Jefe", b"what do ya want for nothing?")));
         assert!(!ct_eq(&mac, &hmac_sha256(b"Jefe", b"tampered")));
+        assert!(!ct_eq(b"short", b"much-longer-secret"));
+        // RFC 4231 Test Case 6: 131-byte key > 64-byte block size.
+        let long_key = [0xaau8; 131];
+        let mac6 = hmac_sha256(&long_key, b"Test Using Larger Than Block-Size Key - Hash Key First");
+        assert_eq!(
+            to_hex(&mac6),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
     }
 }

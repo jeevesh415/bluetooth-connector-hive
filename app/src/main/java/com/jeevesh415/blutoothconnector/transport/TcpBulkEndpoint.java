@@ -102,26 +102,33 @@ public final class TcpBulkEndpoint implements AutoCloseable {
             throw startupError;
         }
 
+        final ServerSocket expected = server;
         try {
             acceptExecutor.execute(() -> {
-                while (server != null && !server.isClosed()) {
+                int consecutiveErrors = 0;
+                while (server == expected && !expected.isClosed()) {
                     Socket socket = null;
                     try {
-                        socket = server.accept();
+                        socket = expected.accept();
+                        consecutiveErrors = 0;
                         socket.setTcpNoDelay(true);
                         Socket accepted = socket;
-                        transferExecutor.execute(
-                                () -> handle(accepted));
-                        socket = null; // ownership transferred to the handler
+                        transferExecutor.execute(() -> handle(accepted));
+                        socket = null;
                     } catch (RejectedExecutionException saturated) {
                         closeQuietly(socket);
-                        // A full bounded queue is back-pressure, not a server failure.
                     } catch (Exception error) {
                         closeQuietly(socket);
-                        if (server != null
-                                && !server.isClosed()
-                                && listener != null) {
-                            listener.onError(error);
+                        if (server == expected && !expected.isClosed()) {
+                            consecutiveErrors++;
+                            if (listener != null) listener.onError(error);
+                            if (consecutiveErrors >= 5) break;
+                            try {
+                                Thread.sleep(Math.min(2000L, 250L * consecutiveErrors));
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                break;
+                            }
                         }
                     }
                 }
@@ -151,23 +158,20 @@ public final class TcpBulkEndpoint implements AutoCloseable {
     }
 
     private void handle(Socket socket) {
+        byte[] sessionToken = authorizationToken();
+        if (sessionToken == null) {
+            closeQuietly(socket);
+            return;
+        }
         try (Socket s = socket) {
-            s.setSoTimeout(
-                    SOCKET_READ_TIMEOUT_MS);
-            s.setReceiveBufferSize(
-                    4 * 1024 * 1024);
+            s.setSoTimeout(SOCKET_READ_TIMEOUT_MS);
+            s.setReceiveBufferSize(4 * 1024 * 1024);
 
             BufferedInputStream bufferedIn =
-                    new BufferedInputStream(
-                            s.getInputStream(),
-                            1024 * 1024);
-            DataInputStream in =
-                    new DataInputStream(bufferedIn);
-            DataOutputStream out =
-                    new DataOutputStream(
-                            new BufferedOutputStream(
-                                    s.getOutputStream(),
-                                    64 * 1024));
+                    new BufferedInputStream(s.getInputStream(), 1024 * 1024);
+            DataInputStream in = new DataInputStream(bufferedIn);
+            DataOutputStream out = new DataOutputStream(
+                    new BufferedOutputStream(s.getOutputStream(), 4096));
 
             bufferedIn.mark(4);
             int magic = in.readInt();
@@ -175,13 +179,10 @@ public final class TcpBulkEndpoint implements AutoCloseable {
 
             if (magic != 0x42434C32) {
                 throw new java.io.IOException(
-                        "Unsupported bulk protocol; "
-                                + "BCL3 multipath is required");
+                        "Unsupported bulk protocol; BCL2/v3 multipath is required");
             }
 
-            File result =
-                    MultipathReceiver.receive(
-                            in, out, directory, token);
+            File result = MultipathReceiver.receive(in, out, directory, sessionToken);
             if (result != null && listener != null) {
                 listener.onTransferComplete(result);
             }
@@ -189,19 +190,21 @@ public final class TcpBulkEndpoint implements AutoCloseable {
             if (listener != null) {
                 listener.onError(error);
             }
+        } finally {
+            java.util.Arrays.fill(sessionToken, (byte) 0);
         }
     }
 
     /**
      * Returns a copy of the application bulk-transfer secret used to
-     * authenticate/encrypt BCL3 payloads. The caller must not retain it
-     * longer than required.
+     * authenticate/encrypt BCL2/v3 payloads. Callers must zero the returned array.
      */
     public synchronized byte[] authorizationToken() {
         return token == null ? null : token.clone();
     }
 
     public synchronized void rotateAuthorizationToken() {
+        if (server == null) return;
         byte[] replacement = new byte[BulkTransferProtocol.TOKEN_BYTES];
         random.nextBytes(replacement);
         byte[] old = token;
@@ -210,9 +213,7 @@ public final class TcpBulkEndpoint implements AutoCloseable {
     }
 
     public synchronized int port() {
-        return server == null
-                ? -1
-                : server.getLocalPort();
+        return server == null ? -1 : server.getLocalPort();
     }
 
     public synchronized List<Endpoint> endpoints() {
@@ -220,49 +221,36 @@ public final class TcpBulkEndpoint implements AutoCloseable {
             return Collections.emptyList();
         }
 
-        String encoded =
-                BulkTransferProtocol.encodeToken(token);
+        String encoded = BulkTransferProtocol.encodeToken(token);
         List<Endpoint> result = new ArrayList<>();
 
         try {
-            Enumeration<NetworkInterface> all =
-                    NetworkInterface.getNetworkInterfaces();
+            Enumeration<NetworkInterface> all = NetworkInterface.getNetworkInterfaces();
+            if (all == null) return result;
 
             while (all.hasMoreElements()) {
                 NetworkInterface nif = all.nextElement();
-                if (!nif.isUp()
-                        || nif.isLoopback()
-                        || nif.isVirtual()) {
+                if (!nif.isUp() || nif.isLoopback() || nif.isVirtual()) {
                     continue;
                 }
 
-                String transport =
-                        classify(nif.getName());
-
-                Enumeration<InetAddress> addresses =
-                        nif.getInetAddresses();
+                String transport = classify(nif.getName());
+                Enumeration<InetAddress> addresses = nif.getInetAddresses();
 
                 while (addresses.hasMoreElements()) {
-                    InetAddress addr =
-                            addresses.nextElement();
-
+                    InetAddress addr = addresses.nextElement();
                     if (!(addr instanceof Inet4Address)
                             || addr.isLoopbackAddress()
                             || addr.isLinkLocalAddress()) {
                         continue;
                     }
 
-                    String host =
-                            addr.getHostAddress();
+                    String host = addr.getHostAddress();
                     if (!isPrivateIpv4(host)) {
                         continue;
                     }
 
-                    result.add(new Endpoint(
-                            host,
-                            port(),
-                            encoded,
-                            transport));
+                    result.add(new Endpoint(host, port(), encoded, transport));
                 }
             }
         } catch (Exception ignored) {}
@@ -270,57 +258,45 @@ public final class TcpBulkEndpoint implements AutoCloseable {
         return result;
     }
 
-    private static String classify(
-            String interfaceName) {
+    private static String classify(String interfaceName) {
         String n = interfaceName == null
                 ? ""
-                : interfaceName.toLowerCase(
-                        java.util.Locale.US);
+                : interfaceName.toLowerCase(java.util.Locale.US);
 
-        if (n.startsWith("p2p")) {
-            return "wifi-direct";
-        }
-        if (n.startsWith("aware")
-                || n.startsWith("nan")) {
-            return "wifi-aware";
-        }
-        if (n.startsWith("wlan")) {
-            return "wifi-lan";
-        }
-        if (n.startsWith("eth")) {
-            return "ethernet";
-        }
+        if (n.startsWith("p2p")) return "wifi-direct";
+        if (n.startsWith("aware") || n.startsWith("nan")) return "wifi-aware";
+        if (n.startsWith("wlan")) return "wifi-lan";
+        if (n.startsWith("eth")) return "ethernet";
         return "tcp-local";
     }
 
-    private static boolean isPrivateIpv4(
-            String host) {
+    private static boolean isPrivateIpv4(String host) {
+        if (host == null) return false;
         String[] parts = host.split("\\.");
         if (parts.length != 4) return false;
 
-        int a;
-        int b;
+        int[] octets = new int[4];
         try {
-            a = Integer.parseInt(parts[0]);
-            b = Integer.parseInt(parts[1]);
+            for (int i = 0; i < 4; i++) {
+                int v = Integer.parseInt(parts[i]);
+                if (v < 0 || v > 255) return false;
+                octets[i] = v;
+            }
         } catch (NumberFormatException error) {
             return false;
         }
 
+        int a = octets[0];
+        int b = octets[1];
         return a == 10
-                || (a == 172
-                    && b >= 16
-                    && b <= 31)
+                || (a == 172 && b >= 16 && b <= 31)
                 || (a == 192 && b == 168)
-                || (a == 100
-                    && b >= 64
-                    && b <= 127);
+                || (a == 100 && b >= 64 && b <= 127);
     }
 
     @Override public synchronized void close() {
         if (server != null) {
-            try { server.close(); }
-            catch (Exception ignored) {}
+            try { server.close(); } catch (Exception ignored) {}
             server = null;
         }
 
