@@ -267,6 +267,7 @@ public final class ConnectionService extends Service {
         registry.register(new DevicePolicyCapability(this));
         registry.register(new UiInspectCapability());
         registry.register(new SensorControlCapability(this));
+        registry.register(new com.jeevesh415.blutoothconnector.capability.FlashlightCapability(this));
 
         BluetoothAdapter adapter =
                 BluetoothAdapter.getDefaultAdapter();
@@ -658,9 +659,8 @@ public final class ConnectionService extends Service {
     private void handleAuthOk(
             DeviceSession session,
             Frame frame) {
-        if (!session.remoteAuthVerified) {
-            // Receiving AUTH_OK before validating AUTH is not sufficient.
-            throw new SecurityException("AUTH_OK before authenticated peer");
+        if (!session.localAuthSent) {
+            throw new SecurityException("AUTH_OK before local AUTH sent");
         }
         if (session.authOkReceived) return;
         session.authOkReceived = true;
@@ -803,6 +803,7 @@ public final class ConnectionService extends Service {
                 capabilities.put("app.control");
                 capabilities.put("device.policy");
                 capabilities.put("sensor.control");
+                capabilities.put("device.torch");
             }
 
             if (authorized

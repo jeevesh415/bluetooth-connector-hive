@@ -125,17 +125,8 @@ public final class SpectralPathScheduler {
          */
         public synchronized int recommendedWindow(
                 long chunkBytes, int minWindow, int maxWindow) {
-            int minW = Math.max(1, minWindow);
-            int maxW = Math.max(minW, maxWindow);
-            if (chunkBytes <= 0 || ewmaRate <= 0.0 || ewmaRtt <= 0.0) {
-                return minW;
-            }
-            double bdpBytes = ewmaRate * (ewmaRtt / 1000.0);
-            double raw = Math.ceil(bdpBytes / chunkBytes);
-            if (!Double.isFinite(raw) || raw < 1.0) {
-                return minW;
-            }
-            return (int) Math.max(minW, Math.min(maxW, Math.round(raw)));
+            return com.jeevesh415.blutoothconnector.hive.HiveCoreBridge
+                    .optimalInflightWindow(ewmaRate, ewmaRtt, chunkBytes, minWindow, maxWindow);
         }
 
         synchronized double utility() {

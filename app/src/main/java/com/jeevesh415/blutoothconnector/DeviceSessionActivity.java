@@ -60,6 +60,30 @@ public final class DeviceSessionActivity extends Activity {
     private LinearLayout peerList;
     private DeviceSession selected;
     private String pendingStreamPeer;
+    private final java.util.Map<String, ReliableCommandClient> activeClients =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private final MultiDeviceManager.Listener peerListener =
+            new MultiDeviceManager.Listener() {
+                @Override public void onConnected(DeviceSession session) {
+                    runOnUiThread(() -> rebuildPeerList());
+                }
+
+                @Override public void onFrame(DeviceSession session, Frame frame) {
+                    ReliableCommandClient client = activeClients.get(session.address());
+                    if (client != null) {
+                        client.accept(frame);
+                    }
+                }
+
+                @Override public void onDisconnected(DeviceSession session, Exception error) {
+                    ReliableCommandClient old = activeClients.remove(session.address());
+                    if (old != null) old.close();
+                    runOnUiThread(() -> rebuildPeerList());
+                }
+
+                @Override public void onConnectError(
+                        android.bluetooth.BluetoothDevice device, Exception error) {}
+            };
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -130,14 +154,14 @@ public final class DeviceSessionActivity extends Activity {
                 iconTile("⏹️", "Stop", panel2, border, red, v -> stopStream())));
         addGap(root, dp(10));
         root.addView(tileRow(
-                iconTile("📷", "Camera", panel2, border, textPrimary, v -> showCameraInfo()),
+                iconTile("🔦", "Torch", panel2, border, accent, v -> toggleRemoteTorch()),
                 iconTile("🔋", "Status", panel2, border, textPrimary, v -> queryDevice()),
                 iconTile("🚀", "Apps", panel2, border, textPrimary, v -> launchApp())));
         addGap(root, dp(10));
         root.addView(tileRow(
                 iconTile("📁", "Files", panel2, border, textPrimary, v -> chooseFile()),
                 iconTile("⚡", "Wi-Fi", panel2, border, accent, v -> startWifiDirect()),
-                iconTile("🤖", "AI MCP", panel2, border, textPrimary, v -> showMcpInfo())));
+                iconTile("📶", "Aware", panel2, border, textPrimary, v -> startWifiAware())));
 
         // --- SECURITY 2x2 ---
         addSection(root, "PERMISSIONS");
@@ -303,10 +327,13 @@ public final class DeviceSessionActivity extends Activity {
             @Override public void onServiceConnected(ComponentName name, IBinder binder) {
                 service = ((ConnectionService.LocalBinder) binder).service();
                 peers = service.peers();
+                if (peers != null) peers.addListener(peerListener);
                 rebuildPeerList();
             }
 
             @Override public void onServiceDisconnected(ComponentName name) {
+                if (peers != null) peers.removeListener(peerListener);
+                closeActiveClients();
                 service = null;
                 peers = null;
                 selected = null;
@@ -424,20 +451,64 @@ public final class DeviceSessionActivity extends Activity {
         }
     }
 
+    private ReliableCommandClient clientFor(DeviceSession session) {
+        return activeClients.computeIfAbsent(
+                session.address(),
+                ignored -> new ReliableCommandClient(
+                        frame -> session.connection.send(frame),
+                        session.metrics::adaptiveTimeoutMs));
+    }
+
+    private void closeActiveClients() {
+        for (ReliableCommandClient client : activeClients.values()) {
+            client.close();
+        }
+        activeClients.clear();
+    }
+
+    private void toggleRemoteTorch() {
+        DeviceSession session = selectedSession();
+        if (session == null) { status.setText("No connected device."); return; }
+        try {
+            status.setText("Toggling flashlight…");
+            clientFor(session)
+                    .execute(session.nextSequence(), "device.torch", "toggle", null)
+                    .whenComplete((frame, error) -> runOnUiThread(() -> {
+                        if (error != null) {
+                            status.setText("Torch failed: " + error.getMessage());
+                            return;
+                        }
+                        JSONObject result = frame.payload.optJSONObject("result");
+                        boolean on = result != null && result.optBoolean("on", false);
+                        status.setText(on ? "🔦 Flashlight ON" : "Flashlight OFF");
+                    }));
+        } catch (Exception e) {
+            status.setText("Torch failed: " + e.getMessage());
+        }
+    }
+
     private void queryDevice() {
         DeviceSession session = selectedSession();
         if (session == null) { status.setText("No connected device."); return; }
         try {
             service.refreshCapabilities();
-            ReliableCommandClient client = new ReliableCommandClient(
-                    frame -> session.connection.send(frame),
-                    session.metrics::adaptiveTimeoutMs);
-            client.execute(session.nextSequence(), "device.info", "get", null)
+            status.setText("Querying device…");
+            clientFor(session)
+                    .execute(session.nextSequence(), "device.info", "get", null)
                     .whenComplete((frame, error) -> runOnUiThread(() -> {
-                        client.close();
-                        status.setText(error == null
-                                ? "Device information refreshed."
-                                : "Device query failed: " + error.getMessage());
+                        if (error != null) {
+                            status.setText("Device query failed: " + error.getMessage());
+                            return;
+                        }
+                        JSONObject result = frame.payload.optJSONObject("result");
+                        if (result == null) {
+                            status.setText("Device info refreshed.");
+                            return;
+                        }
+                        status.setText(
+                                result.optString("manufacturer", "") + " "
+                                        + result.optString("model", "Android")
+                                        + " • API " + result.optInt("androidApi", 0));
                     }));
         } catch (Exception e) {
             status.setText("Device query failed.");
@@ -458,18 +529,13 @@ public final class DeviceSessionActivity extends Activity {
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Launch", (d, w) -> {
                     try {
-                        ReliableCommandClient client = new ReliableCommandClient(
-                                frame -> session.connection.send(frame),
-                                session.metrics::adaptiveTimeoutMs);
-                        client.execute(session.nextSequence(), "app.control", "launch",
+                        clientFor(session).execute(session.nextSequence(), "app.control", "launch",
                                 new JSONObject().put("packageName",
                                         input.getText().toString().trim()))
-                                .whenComplete((frame, error) -> runOnUiThread(() -> {
-                                    client.close();
-                                    status.setText(error == null
-                                            ? "Launch command sent."
-                                            : "Launch failed: " + error.getMessage());
-                                }));
+                                .whenComplete((frame, error) -> runOnUiThread(() ->
+                                        status.setText(error == null
+                                                ? "App launched."
+                                                : "Launch failed: " + error.getMessage())));
                     } catch (Exception e) {
                         status.setText("Launch failed.");
                     }
@@ -715,31 +781,6 @@ public final class DeviceSessionActivity extends Activity {
         return target;
     }
 
-    private void showCameraInfo() {
-        boolean granted = checkSelfPermission(Manifest.permission.CAMERA)
-                == PackageManager.PERMISSION_GRANTED;
-        new android.app.AlertDialog.Builder(this)
-                .setTitle("Live Camera Streaming")
-                .setMessage(granted
-                        ? "CAMERA permission is granted and WebRTC Camera2 capture (startCamera / switchCamera) is wired into LowLatencyRtcEngine.\n\nNext step: connect the signaling trigger so Phone A can open Phone B's rear or front camera directly from this button."
-                        : "Grant CAMERA permission so this device can share its live camera feed once the remote camera trigger is connected.")
-                .setPositiveButton(granted ? "OK" : "Request Camera Permission", (d, w) -> {
-                    if (!granted) {
-                        requestPermissions(new String[]{Manifest.permission.CAMERA}, 405);
-                    }
-                })
-                .setNegativeButton("Close", null)
-                .show();
-    }
-
-    private void showMcpInfo() {
-        new android.app.AlertDialog.Builder(this)
-                .setTitle("Connect Any AI Agent (MCP)")
-                .setMessage("This repository ships the zero-dependency Rust MCP server `hive-mcp` (JSON-RPC 2.0, protocol 2025-03-26).\n\nRun on your computer:\n  cargo run --release -p hive-mcp\n\nSet HIVE_MCP_BEARER_TOKEN for bearer-token auth and HIVE_SESSION_KEY for HMAC-SHA256 node frames.\n\nTools exposed:\n• hive_status\n• hive_list_capabilities\n• hive_optimal_transfer_plan\n• hive_predict_pointer\n• hive_ping_agent\n• hive_send_control")
-                .setPositiveButton("Got it", null)
-                .show();
-    }
-
     @Override protected void onResume() {
         super.onResume();
         if (peers != null) rebuildPeerList();
@@ -751,6 +792,8 @@ public final class DeviceSessionActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        if (peers != null) peers.removeListener(peerListener);
+        closeActiveClients();
         if (connection != null) {
             try { unbindService(connection); } catch (Exception ignored) {}
         }

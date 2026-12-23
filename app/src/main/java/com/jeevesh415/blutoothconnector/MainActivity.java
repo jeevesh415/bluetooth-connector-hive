@@ -62,8 +62,10 @@ public final class MainActivity extends Activity {
     private TextView roleBadge;
     private TextView hiveIdView;
     private Button accessCodeButton;
-    private Button grantPermissionsButton;
     private LinearLayout hiveDevicesContainer;
+    private final ArrayList<BluetoothDevice> nearbyDevices = new ArrayList<>();
+    private android.content.BroadcastReceiver discoveryReceiver;
+    private boolean discoveryRegistered;
     private HiveBeaconListener beaconListener;
     private boolean autoConnectAttempted;
     private ConnectionService service;
@@ -431,9 +433,6 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams readyLp = new LinearLayout.LayoutParams(-1, -2);
         readyLp.bottomMargin = dp(14);
         root.addView(readinessSummary, readyLp);
-
-        // --- HIDDEN COMPATIBILITY BUTTON REFERENCE ---
-        grantPermissionsButton = null;
 
         // --- SECTION: DEVICES ---
         TextView devicesHdr = new TextView(this);
@@ -1037,22 +1036,21 @@ public final class MainActivity extends Activity {
                         : "Could not stop sensor streams: " + safeError(error))));
     }
 
+    @android.annotation.SuppressLint("MissingPermission")
     private void inspectBluetooth() {
-        if (Build.VERSION.SDK_INT >= 31
-                && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
-                    != PackageManager.PERMISSION_GRANTED) {
-            status.setText("Bluetooth permission is required.");
+        if (!hasBluetoothPermission()) {
+            requestAllSetupPermissions();
             return;
         }
 
         BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
         if (adapter == null) {
-            status.setText("Bluetooth is unavailable.");
+            updateStatus("Bluetooth unavailable");
             return;
         }
 
         if (!adapter.isEnabled()) {
-            status.setText("Bluetooth is disabled. Enable it and retry.");
+            updateStatus("Enable Bluetooth");
             startActivity(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE));
             return;
         }
@@ -1061,18 +1059,87 @@ public final class MainActivity extends Activity {
         try {
             devices.addAll(adapter.getBondedDevices());
         } catch (Exception error) {
-            status.setText("Could not read paired devices: " + safeError(error));
+            updateStatus("Paired read failed: " + safeError(error));
             return;
         }
 
-        StringBuilder out = new StringBuilder("Paired devices: ")
-                .append(devices.size()).append("\n");
-        for (int i = 0; i < devices.size(); i++) {
-            out.append(i).append(": ")
-                    .append(safeName(devices.get(i))).append("\n");
-        }
-        status.setText(out);
         if (!bound) ensureConnectionService();
+
+        if (!devices.isEmpty() && peers != null && ControllerAccessGate.isControllerUnlocked(this)) {
+            peers.connectAll(devices);
+            updateStatus("Scanning & auto-connecting " + devices.size() + " paired device(s)…");
+            refreshHiveDevices();
+            return;
+        }
+
+        if (devices.isEmpty()) {
+            startNearbyDiscovery(adapter);
+        } else {
+            updateStatus("Found " + devices.size() + " paired device(s)");
+            refreshHiveDevices();
+        }
+    }
+
+    @android.annotation.SuppressLint("MissingPermission")
+    private void startNearbyDiscovery(BluetoothAdapter adapter) {
+        if (Build.VERSION.SDK_INT >= 31
+                && checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN)
+                    != PackageManager.PERMISSION_GRANTED) {
+            requestAllSetupPermissions();
+            return;
+        }
+        ensureDiscoveryReceiver();
+        nearbyDevices.clear();
+        try {
+            if (adapter.isDiscovering()) adapter.cancelDiscovery();
+            boolean started = adapter.startDiscovery();
+            updateStatus(started ? "Searching nearby Bluetooth devices…" : "Discovery unavailable");
+        } catch (Exception error) {
+            updateStatus("Discovery failed: " + safeError(error));
+        }
+        refreshHiveDevices();
+    }
+
+    @android.annotation.SuppressLint("MissingPermission")
+    private void ensureDiscoveryReceiver() {
+        if (discoveryRegistered) return;
+        discoveryReceiver = new android.content.BroadcastReceiver() {
+            @Override public void onReceive(android.content.Context ctx, Intent intent) {
+                if (!BluetoothDevice.ACTION_FOUND.equals(intent.getAction())) return;
+                BluetoothDevice found = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+                if (found == null || found.getAddress() == null) return;
+                for (BluetoothDevice existing : nearbyDevices) {
+                    if (found.getAddress().equals(existing.getAddress())) return;
+                }
+                nearbyDevices.add(found);
+                runOnUiThread(() -> {
+                    updateStatus("Found nearby: " + safeName(found));
+                    refreshHiveDevices();
+                });
+            }
+        };
+        android.content.IntentFilter filter =
+                new android.content.IntentFilter(BluetoothDevice.ACTION_FOUND);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(discoveryReceiver, filter, RECEIVER_EXPORTED);
+        } else {
+            registerReceiver(discoveryReceiver, filter);
+        }
+        discoveryRegistered = true;
+    }
+
+    @android.annotation.SuppressLint("MissingPermission")
+    private void stopDiscoveryReceiver() {
+        try {
+            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+            if (adapter != null && hasBluetoothPermission() && adapter.isDiscovering()) {
+                adapter.cancelDiscovery();
+            }
+        } catch (Exception ignored) {}
+        if (discoveryRegistered && discoveryReceiver != null) {
+            try { unregisterReceiver(discoveryReceiver); } catch (Exception ignored) {}
+            discoveryRegistered = false;
+        }
     }
 
     private void connectAll() {
@@ -1737,7 +1804,7 @@ public final class MainActivity extends Activity {
             hasDesktop = !desktopSnapshot.isEmpty();
         }
 
-        if (!hasBt && !hasDesktop) {
+        if (!hasBt && !hasDesktop && nearbyDevices.isEmpty()) {
             LinearLayout emptyRow = new LinearLayout(this);
             emptyRow.setOrientation(LinearLayout.HORIZONTAL);
             emptyRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -1757,7 +1824,7 @@ public final class MainActivity extends Activity {
             emptyRow.addView(icon);
 
             TextView label = new TextView(this);
-            label.setText("No devices connected");
+            label.setText("No devices connected • Tap Scan");
             label.setTextSize(14);
             label.setTextColor(textSecondary);
             emptyRow.addView(label);
@@ -1819,6 +1886,58 @@ public final class MainActivity extends Activity {
         }
 
         final int accent = android.graphics.Color.parseColor("#55D6FF");
+        for (BluetoothDevice found : nearbyDevices) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(16), dp(12), dp(16), dp(12));
+            android.graphics.drawable.GradientDrawable bg =
+                    new android.graphics.drawable.GradientDrawable();
+            bg.setColor(android.graphics.Color.parseColor("#101D30"));
+            bg.setCornerRadius(dp(16));
+            bg.setStroke(dp(1), accent);
+            row.setBackground(bg);
+
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+            lp.bottomMargin = dp(8);
+            row.setLayoutParams(lp);
+
+            TextView icon = new TextView(this);
+            icon.setText("📲");
+            icon.setTextSize(22);
+            icon.setPadding(0, 0, dp(12), 0);
+            row.addView(icon);
+
+            LinearLayout info = new LinearLayout(this);
+            info.setOrientation(LinearLayout.VERTICAL);
+            info.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
+
+            TextView nameView = new TextView(this);
+            nameView.setText(safeName(found));
+            nameView.setTextSize(14);
+            nameView.setTypeface(null, android.graphics.Typeface.BOLD);
+            nameView.setTextColor(textPrimary);
+            info.addView(nameView);
+
+            TextView sub = new TextView(this);
+            sub.setText("Tap to pair & connect");
+            sub.setTextSize(11);
+            sub.setTextColor(accent);
+            info.addView(sub);
+            row.addView(info);
+
+            row.setOnClickListener(v -> {
+                try {
+                    stopDiscoveryReceiver();
+                    found.createBond();
+                    updateStatus("Pairing with " + safeName(found) + "…");
+                } catch (Exception err) {
+                    updateStatus("Pair failed: " + safeError(err));
+                }
+            });
+            hiveDevicesContainer.addView(row);
+        }
+
         for (HiveBeaconListener.DiscoveredNode node : desktopSnapshot) {
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.VERTICAL);
@@ -1834,7 +1953,7 @@ public final class MainActivity extends Activity {
             row.setLayoutParams(lp);
 
             TextView nameView = new TextView(this);
-            nameView.setText("◈  " + node.name + "  (" + node.kindLabel() + " • Auto-discovered)");
+            nameView.setText("◈  " + node.name + "  (" + node.kindLabel() + ")");
             nameView.setTextSize(14);
             nameView.setTypeface(null, android.graphics.Typeface.BOLD);
             nameView.setTextColor(accent);
@@ -1867,6 +1986,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onStop() {
+        stopDiscoveryReceiver();
         if (beaconListener != null) {
             beaconListener.close();
             beaconListener = null;
