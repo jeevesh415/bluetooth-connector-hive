@@ -44,8 +44,7 @@ public class ReliableCommandClientTest {
                     try {
                         start.await();
                         for (int i = 0; i < perThread; i++) {
-                            client.execute(0L, "device.info", "get",
-                                    new JSONObject().put("t", tid).put("i", i));
+                            client.execute(0L, "device.info", "get", new JSONObject());
                         }
                     } catch (Exception e) {
                         throw new RuntimeException(e);

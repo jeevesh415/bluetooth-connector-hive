@@ -48,7 +48,8 @@ public final class RtcIceConfig {
             return false;
         }
         String host;
-        if (hostPort.startsWith("[")) {
+        boolean ipv6 = hostPort.startsWith("[");
+        if (ipv6) {
             int close = hostPort.indexOf(']');
             if (close <= 1) return false;
             host = hostPort.substring(1, close);
@@ -66,7 +67,7 @@ public final class RtcIceConfig {
                 host = hostPort;
             }
         }
-        return !host.isEmpty() && !host.contains(":") && !host.contains("/");
+        return !host.isEmpty() && (ipv6 || !host.contains(":")) && !host.contains("/");
     }
 
     private static boolean isValidPort(String raw) {

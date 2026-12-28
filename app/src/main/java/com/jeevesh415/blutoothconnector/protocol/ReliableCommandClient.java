@@ -199,11 +199,11 @@ public final class ReliableCommandClient implements AutoCloseable {
         if (attempt > MAX_ATTEMPTS) return;
 
         try {
-            JSONObject payload = new JSONObject()
-                    .put("requestId", requestId)
-                    .put("capability", state.capability)
-                    .put("operation", state.operation)
-                    .put("arguments", state.arguments);
+            JSONObject payload = new JSONObject();
+            payload.put("requestId", requestId);
+            payload.put("capability", state.capability);
+            payload.put("operation", state.operation);
+            payload.put("arguments", state.arguments);
 
             if (sequencedSender != null) {
                 sequencedSender.send(
