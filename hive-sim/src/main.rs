@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use hive_sim::{
-    evaluate_suite, export_shard_jsonl, HeuristicV1, HiveSchedulerPolicy, OracleTeacher,
-    PolicyMetrics, ScenarioKind, StaticWifiFirst,
+    evaluate_suite, export_shard_jsonl, HeuristicV1, HeuristicV2, HiveSchedulerPolicy,
+    OracleTeacher, PolicyMetrics, ScenarioKind, StaticWifiFirst,
 };
 
 fn print_row(m: &PolicyMetrics) {
@@ -48,10 +48,12 @@ fn main() -> std::io::Result<()> {
     for (name, kind, eps, ticks, seed) in suites {
         let mut p1 = StaticWifiFirst;
         let mut p2 = HeuristicV1;
+        let mut p2b = HeuristicV2::new();
         let mut p3 = HiveSchedulerPolicy::new();
         let mut p4 = OracleTeacher;
         print_row(&evaluate_suite(name, kind, eps, ticks, seed, &mut p1));
         print_row(&evaluate_suite(name, kind, eps, ticks, seed, &mut p2));
+        print_row(&evaluate_suite(name, kind, eps, ticks, seed, &mut p2b));
         print_row(&evaluate_suite(name, kind, eps, ticks, seed, &mut p3));
         print_row(&evaluate_suite(name, kind, eps, ticks, seed, &mut p4));
         println!("| ---                | ---              |          --- |     --- |        --- |     --- |     --- |    --- |");

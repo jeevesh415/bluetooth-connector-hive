@@ -757,6 +757,90 @@ impl SimPolicy for HeuristicV1 {
     }
 }
 
+/// Exact Rust mirror of `HeuristicCoordinatorPolicy.java` v2 (aligned scale, fast blackhole demotion, hysteresis).
+pub struct HeuristicV2 {
+    last_ctrl: usize,
+}
+
+impl HeuristicV2 {
+    pub fn new() -> Self {
+        Self { last_ctrl: 0 }
+    }
+}
+
+impl Default for HeuristicV2 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SimPolicy for HeuristicV2 {
+    fn name(&self) -> &'static str { "HeuristicV2" }
+    fn reset(&mut self) {
+        self.last_ctrl = 0;
+    }
+    fn act(&mut self, frame: &TelemetryFrame, _gt: &GroundTruthTick) -> CoordinationAction {
+        const PRIOR_BULK: [f32; NUM_LINKS] = [2.6, 3.1, 7.2, 6.8];
+        const PRIOR_CTRL: [f32; NUM_LINKS] = [1.5, 0.8, 1.3, 0.7];
+        let mut raw = [0.0f32; OUTPUT_DIM];
+        let mut max_loss = 0.0f32;
+        let mut any_high_risk = false;
+
+        for i in 0..NUM_LINKS {
+            let obs = &frame.links[i];
+            if !obs.reported_up
+                || !obs.failure_ewma.is_finite()
+                || obs.failure_ewma >= 0.98
+                || !obs.time_since_ack_ms.is_finite()
+                || obs.time_since_ack_ms >= 3500.0
+            {
+                raw[i] = -12.0;
+                raw[4 + i] = -12.0;
+                continue;
+            }
+            let fast_bh = obs.time_since_ack_ms >= 500.0 && obs.failure_ewma >= 0.35;
+            let fresh = obs.time_since_ack_ms < 1000.0 && obs.failure_ewma < 0.55 && !fast_bh;
+            let loss = obs.loss_rate.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0)).unwrap_or(0.02);
+            max_loss = max_loss.max(loss);
+
+            if !fresh {
+                any_high_risk = true;
+                let demote = -10.5 - 2.0 * obs.failure_ewma - 0.001 * obs.time_since_ack_ms.clamp(0.0, 3500.0);
+                raw[i] = demote;
+                raw[4 + i] = demote;
+                continue;
+            }
+
+            let rate_score = obs
+                .throughput_bps
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| ((v.max(1.0).log10() - 4.0) * 2.2).clamp(0.0, 11.0))
+                .unwrap_or(PRIOR_BULK[i]);
+            let rtt_ms = obs.rtt_ms.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1000.0)).unwrap_or(50.0);
+            let q_util = obs.queue_util.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0)).unwrap_or(0.0);
+            if obs.failure_ewma > 0.35 {
+                any_high_risk = true;
+            }
+            let fail_pen = 4.5 * obs.failure_ewma;
+            let hyst = if i == self.last_ctrl && obs.time_since_ack_ms < 500.0 && obs.failure_ewma <= 0.25 {
+                0.85
+            } else {
+                0.0
+            };
+            raw[i] = rate_score - 0.008 * rtt_ms - 3.5 * loss - fail_pen;
+            raw[4 + i] = PRIOR_CTRL[i] - 0.03 * rtt_ms - 2.0 * q_util - 4.0 * loss - fail_pen + hyst;
+        }
+        let therm = if frame.global.thermal_level.is_finite() { frame.global.thermal_level } else { 0.0 };
+        raw[8] = if any_high_risk { -0.8 } else { 0.6 };
+        raw[9] = if max_loss > 0.08 { 1.6 } else { -2.2 };
+        raw[10] = if therm >= 0.62 { -0.5 } else { 2.5 };
+        raw[11] = if any_high_risk { 2.0 } else { -2.0 };
+        let act = SafetyShield::apply(&raw, frame);
+        self.last_ctrl = act.control_path;
+        act
+    }
+}
+
 /// Baseline 3: Production `hive_core::scheduler::HiveScheduler` behind `SafetyShield`.
 pub struct HiveSchedulerPolicy {
     sched: HiveScheduler,
@@ -1084,6 +1168,41 @@ mod tests {
             );
             assert_eq!(mh.thermal_violation_pct, 0.0, "{name}: HeuristicV1 thermal violation");
             assert_eq!(ms.thermal_violation_pct, 0.0, "{name}: HiveScheduler thermal violation");
+        }
+    }
+
+    #[test]
+    fn heuristic_v2_dominates_v1_on_goodput_ctrl_and_stalls() {
+        let cases = [
+            ("id_val", ScenarioKind::Mixed, 100_000u64),
+            ("ood_blackhole", ScenarioKind::OodBlackhole, 200_000u64),
+            ("ood_telemetry_drop", ScenarioKind::OodTelemetryDrop, 300_000u64),
+            ("ood_thermal_storm", ScenarioKind::OodThermalStorm, 400_000u64),
+            ("adv_handover_flap", ScenarioKind::AdvHandoverFlap, 500_000u64),
+            ("adv_false_rssi", ScenarioKind::AdvFalseOptimisticRssi, 600_000u64),
+            ("adv_clock_jump", ScenarioKind::AdvClockJumpDrop, 700_000u64),
+        ];
+        for (name, kind, seed) in cases {
+            let mut v1 = HeuristicV1;
+            let mut v2 = HeuristicV2::new();
+            let m1 = evaluate_suite(name, kind, 25, 100, seed, &mut v1);
+            let m2 = evaluate_suite(name, kind, 25, 100, seed, &mut v2);
+            assert!(
+                m2.mean_goodput_mbps > m1.mean_goodput_mbps,
+                "{name}: HeuristicV2 goodput {} should beat V1 {}",
+                m2.mean_goodput_mbps, m1.mean_goodput_mbps
+            );
+            assert!(
+                m2.ctrl_success_pct >= m1.ctrl_success_pct,
+                "{name}: HeuristicV2 ctrl {} should beat V1 {}",
+                m2.ctrl_success_pct, m1.ctrl_success_pct
+            );
+            assert!(
+                m2.blackhole_stall_pct < m1.blackhole_stall_pct,
+                "{name}: HeuristicV2 stall {} should beat V1 {}",
+                m2.blackhole_stall_pct, m1.blackhole_stall_pct
+            );
+            assert_eq!(m2.thermal_violation_pct, 0.0, "{name}: HeuristicV2 thermal violation");
         }
     }
 }

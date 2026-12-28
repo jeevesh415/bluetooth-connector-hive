@@ -13,10 +13,13 @@ import com.jeevesh415.blutoothconnector.transport.SpectralPathScheduler;
  * replacement later.
  */
 public final class HeuristicCoordinatorPolicy implements CoordinatorPolicy {
-    private static final float[] PRIOR_BULK = {-1.0f, 0.2f, 2.2f, 1.8f};
-    private static final float[] PRIOR_CTRL = {1.5f, 0.8f, 1.2f, 0.5f};
+    // Aligned to the same scale as (log10(max(1, bytes/s)) - 4.0) * 2.2:
+    // BT Classic ~200 KB/s (2.86), BLE L2CAP ~350 KB/s (3.39), Wi-Fi Direct ~30 MB/s (7.65), Aware ~20 MB/s (7.26).
+    private static final float[] PRIOR_BULK = {2.6f, 3.1f, 7.2f, 6.8f};
+    private static final float[] PRIOR_CTRL = {1.5f, 0.8f, 1.3f, 0.7f};
 
     private final SpectralPathScheduler scheduler;
+    private int lastControlPath = 0;
 
     public HeuristicCoordinatorPolicy(SpectralPathScheduler scheduler) {
         this.scheduler = scheduler;
@@ -27,10 +30,14 @@ public final class HeuristicCoordinatorPolicy implements CoordinatorPolicy {
     }
 
     @Override public String name() {
-        return "heuristic-spectral-v1";
+        return "heuristic-spectral-v2";
     }
 
     @Override public CoordinatorAction decide(TelemetrySnapshot snapshot) {
+        int prevCtrl;
+        synchronized (this) {
+            prevCtrl = lastControlPath;
+        }
         float[] raw = new float[CoordinatorTypes.OUTPUT_DIM];
         float maxLoss = 0f;
         boolean anyHighRisk = false;
@@ -42,31 +49,62 @@ public final class HeuristicCoordinatorPolicy implements CoordinatorPolicy {
                 raw[4 + i] = -12f;
                 continue;
             }
-            float rateScore = (obs.throughputBps != null && obs.throughputBps > 0f)
-                    ? (float) Math.log1p(obs.throughputBps) * 0.65f
-                    : PRIOR_BULK[i];
-            float rttMs = obs.rttMs != null ? obs.rttMs : 50f;
-            float loss = obs.lossRate != null ? obs.lossRate : 0.02f;
+            boolean fastBlackhole = obs.timeSinceAckMs >= 500f && obs.failureEwma >= 0.35f;
+            boolean fresh = obs.timeSinceAckMs < 1000f && obs.failureEwma < 0.55f && !fastBlackhole;
+
+            float loss = (obs.lossRate != null && Float.isFinite(obs.lossRate))
+                    ? Math.max(0f, Math.min(1f, obs.lossRate))
+                    : 0.02f;
             maxLoss = Math.max(maxLoss, loss);
-            float qUtil = obs.queueUtil != null ? obs.queueUtil : 0f;
-            float failPenalty = 3.5f * obs.failureEwma + (obs.timeSinceAckMs >= 1000f ? 6.0f : 0f);
-            if (obs.failureEwma > 0.35f || obs.timeSinceAckMs >= 1000f) {
+
+            if (!fresh) {
                 anyHighRisk = true;
+                // Hard-demote stale/failing links so a lying cached Wi-Fi rate cannot beat a healthy link.
+                float demote = -10.5f - 2.0f * obs.failureEwma
+                        - 0.001f * Math.min(3500f, Math.max(0f, obs.timeSinceAckMs));
+                raw[i] = demote;
+                raw[4 + i] = demote;
+                continue;
             }
 
-            raw[i] = rateScore - 0.01f * rttMs - 3.5f * loss - failPenalty;
-            raw[4 + i] = PRIOR_CTRL[i] - 0.03f * rttMs - 2.0f * qUtil - 4.0f * loss - failPenalty;
+            float rateScore = (obs.throughputBps != null
+                    && Float.isFinite(obs.throughputBps)
+                    && obs.throughputBps > 0f)
+                    ? Math.max(0f, Math.min(11f, ((float) Math.log10(Math.max(1.0, obs.throughputBps)) - 4.0f) * 2.2f))
+                    : PRIOR_BULK[i];
+            float rttMs = (obs.rttMs != null && Float.isFinite(obs.rttMs))
+                    ? Math.max(0f, Math.min(1000f, obs.rttMs))
+                    : 50f;
+            float qUtil = (obs.queueUtil != null && Float.isFinite(obs.queueUtil))
+                    ? Math.max(0f, Math.min(1f, obs.queueUtil))
+                    : 0f;
+            if (obs.failureEwma > 0.35f) {
+                anyHighRisk = true;
+            }
+            float failPenalty = 4.5f * obs.failureEwma;
+            float hysteresis = (i == prevCtrl && obs.timeSinceAckMs < 500f && obs.failureEwma <= 0.25f)
+                    ? 0.85f
+                    : 0f;
+
+            raw[i] = rateScore - 0.008f * rttMs - 3.5f * loss - failPenalty;
+            raw[4 + i] = PRIOR_CTRL[i] - 0.03f * rttMs - 2.0f * qUtil - 4.0f * loss - failPenalty + hysteresis;
         }
 
-        float thermal = snapshot.global.thermalLevel;
-        raw[8] = anyHighRisk ? -0.8f : 0.0f; // window multiplier (~1.0x normal, lower on risk)
-        raw[9] = maxLoss > 0.08f ? 1.5f : -2.2f; // FEC boost on burst loss
-        raw[10] = thermal > 0.6f ? 0.0f : 2.5f; // gentle bitrate clamp under thermal stress
+        float thermal = Float.isFinite(snapshot.global.thermalLevel) ? snapshot.global.thermalLevel : 0f;
+        raw[8] = anyHighRisk ? -0.8f : 0.6f; // window multiplier (~0.9x on risk, ~1.47x healthy)
+        raw[9] = maxLoss > 0.08f ? 1.6f : -2.2f; // FEC boost on burst loss
+        raw[10] = thermal >= 0.62f ? -0.5f : 2.5f; // proactive thermal bitrate clamp before 0.70 limit
         raw[11] = anyHighRisk ? 2.0f : -2.0f; // probe harder when links look unhealthy
-        return SafetyShield.apply(raw, snapshot);
+        CoordinatorAction action = SafetyShield.apply(raw, snapshot);
+        synchronized (this) {
+            lastControlPath = action.controlPath;
+        }
+        return action;
     }
 
     @Override public void reset() {
-        // Persistent scheduler history is intentionally preserved across ticks.
+        synchronized (this) {
+            lastControlPath = 0;
+        }
     }
 }

@@ -90,4 +90,37 @@ public class CoordinatorContractTest {
         assertEquals(0.0f, act.bulkWeights[3], 1e-6f);
         assertEquals(1.0f, act.bulkWeights[0], 1e-6f);
     }
+
+    @Test
+    public void missingWifiThroughputDoesNotCollapseToBluetooth() {
+        LinkObservation[] links = new LinkObservation[CoordinatorTypes.NUM_LINKS];
+        links[0] = new LinkObservation(true, 35f, 5f, 0.01f, 200_000f, -60f, 0.1f, 0.02f, 50f);
+        links[1] = LinkObservation.unknown(false);
+        // Healthy Wi-Fi Direct whose throughput reading temporarily dropped (null).
+        links[2] = new LinkObservation(true, 12f, 2f, 0.01f, null, -52f, 0.15f, 0.02f, 50f);
+        links[3] = LinkObservation.unknown(false);
+
+        HeuristicCoordinatorPolicy policy = new HeuristicCoordinatorPolicy(new SpectralPathScheduler());
+        CoordinatorAction act = policy.decide(new TelemetrySnapshot(10L, links, defaultGlobal()));
+        assertTrue("Expected Wi-Fi Direct to keep majority bulk share when rate is missing",
+                act.bulkWeights[2] > 0.90f);
+    }
+
+    @Test
+    public void staleLyingWifiIsHardDemotedAndNonFiniteInputsStayBounded() {
+        LinkObservation[] links = new LinkObservation[CoordinatorTypes.NUM_LINKS];
+        links[0] = new LinkObservation(true, 35f, 5f, 0.01f, 200_000f, -60f, 0.1f, 0.05f, 50f);
+        links[1] = LinkObservation.unknown(false);
+        // Lying cached 30 MB/s Wi-Fi Direct after 1 silent blackhole tick (ack=500ms, fail=0.40).
+        links[2] = new LinkObservation(true, 9f, 1f, 0.0f, 30_000_000f, -42f, 0.05f, 0.40f, 500f);
+        links[3] = new LinkObservation(true, Float.NaN, 1f, Float.POSITIVE_INFINITY,
+                Float.POSITIVE_INFINITY, -45f, Float.NaN, 0.05f, 50f);
+
+        HeuristicCoordinatorPolicy policy = new HeuristicCoordinatorPolicy(new SpectralPathScheduler());
+        GlobalObservation hot = new GlobalObservation(true, 0.5f, Float.NaN, true, 0.5f, 0.5f, 0.2f, 0f);
+        CoordinatorAction act = policy.decide(new TelemetrySnapshot(11L, links, hot));
+        assertTrue("Expected lying blackholed Wi-Fi to be demoted", act.bulkWeights[2] < 0.01f);
+        assertTrue(Float.isFinite(act.windowMultiplier) && Float.isFinite(act.videoBitrateScale));
+        assertTrue(act.controlPath == 0 || act.controlPath == 3);
+    }
 }
