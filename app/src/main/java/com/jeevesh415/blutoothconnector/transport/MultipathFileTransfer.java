@@ -3,6 +3,12 @@ package com.jeevesh415.blutoothconnector.transport;
 import android.content.Context;
 import android.net.Network;
 
+import com.jeevesh415.blutoothconnector.coordinator.CoordinatorPolicy;
+import com.jeevesh415.blutoothconnector.coordinator.CoordinatorTypes;
+import com.jeevesh415.blutoothconnector.coordinator.HeuristicCoordinatorPolicy;
+import com.jeevesh415.blutoothconnector.coordinator.HiveTelemetryHub;
+import com.jeevesh415.blutoothconnector.coordinator.TelemetryRecorder;
+
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
@@ -97,6 +103,19 @@ public final class MultipathFileTransfer {
             File file,
             List<BulkEndpointInfo> endpoints,
             int maxAttempts) throws Exception {
+        return send(context, file, endpoints, maxAttempts, null, null, null, null, null);
+    }
+
+    public static long send(
+            Context context,
+            File file,
+            List<BulkEndpointInfo> endpoints,
+            int maxAttempts,
+            SpectralPathScheduler persistentScheduler,
+            CoordinatorPolicy policy,
+            HiveTelemetryHub telemetryHub,
+            TelemetryRecorder recorder,
+            String peerAddress) throws Exception {
         if (!file.isFile()) {
             throw new IllegalArgumentException(
                     "Not a file: " + file);
@@ -207,16 +226,38 @@ public final class MultipathFileTransfer {
             throw new IllegalArgumentException("No usable TCP paths");
         }
 
-        SpectralPathScheduler scheduler = new SpectralPathScheduler();
+        SpectralPathScheduler scheduler = persistentScheduler != null
+                ? persistentScheduler
+                : new SpectralPathScheduler();
         for (Candidate candidate : candidates) {
             scheduler.path(candidate.pathId, candidate.endpoint.transport);
+            if (telemetryHub != null) {
+                telemetryHub.markLinkUp(
+                        peerAddress,
+                        CoordinatorTypes.LinkSlot.fromTransport(candidate.endpoint.transport),
+                        true);
+            }
         }
 
+        double windowScale = 1.0;
+        if (telemetryHub != null) {
+            CoordinatorPolicy activePolicy = policy != null
+                    ? policy
+                    : new HeuristicCoordinatorPolicy(scheduler);
+            telemetryHub.setBulkBacklogNorm(Math.min(1.0f, chunkCount / 16.0f));
+            CoordinatorTypes.TelemetrySnapshot snap = telemetryHub.snapshot(peerAddress);
+            CoordinatorTypes.CoordinatorAction act = activePolicy.decide(snap);
+            windowScale = act.windowMultiplier;
+            if (recorder != null) {
+                recorder.record(snap, act, activePolicy.name());
+            }
+        }
+
+        int baseWorkers = Math.max(1, candidates.size() * 2);
+        int scaledWorkers = (int) Math.max(1, Math.round(baseWorkers * windowScale));
         int workers = Math.min(
                 MAX_WORKERS,
-                Math.min(
-                        Math.max(1, candidates.size() * 2),
-                        Math.max(1, chunkCount)));
+                Math.min(scaledWorkers, Math.max(1, chunkCount)));
 
         ExecutorService pool = Executors.newFixedThreadPool(workers);
         CompletionService<ChunkOutcome> completion = new ExecutorCompletionService<>(pool);
@@ -250,9 +291,12 @@ public final class MultipathFileTransfer {
                         scheduler.path(
                                 outcome.candidate.pathId,
                                 outcome.candidate.endpoint.transport);
+                CoordinatorTypes.LinkSlot slot =
+                        CoordinatorTypes.LinkSlot.fromTransport(outcome.candidate.endpoint.transport);
 
                 if (outcome.error != null) {
                     path.observeFailure();
+                    if (telemetryHub != null) telemetryHub.observeFailure(peerAddress, slot);
                     throw outcome.error;
                 }
 
@@ -260,10 +304,14 @@ public final class MultipathFileTransfer {
                         Math.max(
                                 1e-6,
                                 outcome.durationNanos / 1e9);
+                double bps = outcome.bytes / seconds;
+                double chunkMs = outcome.durationNanos / 1e6;
 
-                path.observe(
-                        outcome.bytes / seconds,
-                        -1);
+                path.observe(bps, chunkMs);
+                if (telemetryHub != null) {
+                    telemetryHub.observeThroughput(peerAddress, slot, bps);
+                    telemetryHub.observeRtt(peerAddress, slot, chunkMs, -1.0);
+                }
                 total += outcome.bytes;
 
                 if (nextChunk < chunkCount) {
@@ -290,6 +338,7 @@ public final class MultipathFileTransfer {
 
             return total;
         } finally {
+            if (telemetryHub != null) telemetryHub.setBulkBacklogNorm(0.0f);
             pool.shutdownNow();
         }
     }

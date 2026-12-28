@@ -11,6 +11,7 @@ pub mod identity;
 pub mod jni_bridge;
 pub mod math;
 pub mod photon;
+pub mod policy;
 pub mod protocol;
 pub mod scheduler;
 pub mod transfer;

@@ -59,6 +59,7 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
 
     private AudioSource audioSource;
     private AudioTrack audioTrack;
+    private AudioTrack remoteAudioTrack;
     private VideoSource videoSource;
     private VideoTrack videoTrack;
     private SurfaceTextureHelper surfaceTextureHelper;
@@ -191,6 +192,9 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
                         org.webrtc.MediaStreamTrack track = receiver.track();
                         if (track instanceof VideoTrack) {
                             listener.onRemoteVideo((VideoTrack) track);
+                        } else if (track instanceof AudioTrack) {
+                            remoteAudioTrack = (AudioTrack) track;
+                            listener.onState("audio:connected");
                         }
                     }
 
@@ -321,6 +325,36 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
     public synchronized void switchCamera() {
         if (!closed.get() && cameraCapturer != null) {
             cameraCapturer.switchCamera(null);
+        }
+    }
+
+    /** Privacy pause: immediately disables/enables outgoing video and microphone tracks. */
+    public synchronized void setOutgoingPaused(boolean paused) {
+        if (closed.get()) return;
+        if (videoTrack != null) videoTrack.setEnabled(!paused);
+        if (audioTrack != null) audioTrack.setEnabled(!paused);
+        listener.onState(paused ? "stream:paused" : "stream:resumed");
+    }
+
+    /** Local viewer Ear/Mute toggle for incoming remote microphone audio. */
+    public synchronized void setRemoteAudioEnabled(boolean enabled) {
+        if (closed.get() || remoteAudioTrack == null) return;
+        remoteAudioTrack.setEnabled(enabled);
+        listener.onState(enabled ? "audio:unmuted" : "audio:muted");
+    }
+
+    /** Adjust outgoing capture resolution/fps when supported by the active capturer. */
+    public synchronized void applyCaptureQuality(int width, int height, int fps) {
+        if (closed.get()) return;
+        int w = Math.max(320, Math.min(1920, width));
+        int h = Math.max(240, Math.min(1080, height));
+        int f = Math.max(10, Math.min(30, fps));
+        try {
+            if (cameraCapturer != null) cameraCapturer.changeCaptureFormat(w, h, f);
+            else if (screenCapturer != null) screenCapturer.changeCaptureFormat(w, h, f);
+            listener.onState("quality:" + w + "x" + h + "@" + f);
+        } catch (Exception error) {
+            listener.onError(error);
         }
     }
 
@@ -558,6 +592,7 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
             try { controlChannel.dispose(); } catch (Exception ignored) {}
             controlChannel = null;
         }
+        remoteAudioTrack = null;
         if (peer != null) {
             try { peer.close(); } catch (Exception ignored) {}
             try { peer.dispose(); } catch (Exception ignored) {}

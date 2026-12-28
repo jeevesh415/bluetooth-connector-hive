@@ -188,6 +188,16 @@ public final class DeviceSessionActivity extends Activity {
                 iconTile("🚀", "Apps", panel2, border, textPrimary, v -> launchApp()),
                 iconTile("📁", "Files", panel2, border, textPrimary, v -> chooseFile())));
         addGap(root, dp(10));
+        root.addView(tileRow(
+                iconTile("🎤", "Listen", panel2, border, accent, v -> startRemoteAudio()),
+                iconTile("📊", "Sensors", panel2, border, textPrimary, v -> readRemoteSensors()),
+                iconTile("⌨️", "Text", panel2, border, textPrimary, v -> sendRemoteText())));
+        addGap(root, dp(10));
+        root.addView(tileRow(
+                iconTile("📋", "Clip", panel2, border, textPrimary, v -> showClipboardDialog()),
+                iconTile("🔔", "Ring", panel2, border, accent, v -> showRingDialog()),
+                iconTile("📂", "Browse", panel2, border, textPrimary, v -> browseRemoteFiles())));
+        addGap(root, dp(10));
         root.addView(twoTileRow(
                 compactTile("⚡", "Wi-Fi Direct", panel2, border, accent, v -> startWifiDirect()),
                 compactTile("📶", "Wi-Fi Aware", panel2, border, textPrimary, v -> startWifiAware())));
@@ -513,6 +523,281 @@ public final class DeviceSessionActivity extends Activity {
         }, "rtc-cam-switch");
         t.setDaemon(true);
         t.start();
+    }
+
+    private void startRemoteAudio() {
+        ConnectionService localService = service;
+        DeviceSession session = selectedSession();
+        if (localService == null || session == null) {
+            status.setText("No connected device.");
+            return;
+        }
+        if (isFinishing() || isDestroyed()) return;
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Live Audio (Authorized)")
+                .setMessage("Requires Remote Control authorization and microphone permission on the target device. The target device shows an active microphone notification and indicator while listening.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Start Audio", (d, w) -> {
+                    status.setText("Starting authorized audio stream…");
+                    Thread t = new Thread(() -> {
+                        try {
+                            localService.rtc().requestRemoteAudio(session);
+                            runOnUiThread(() -> {
+                                if (!isFinishing() && !isDestroyed()) {
+                                    status.setText("Authorized mic stream requested.");
+                                }
+                            });
+                        } catch (Exception e) {
+                            runOnUiThread(() -> {
+                                if (!isFinishing() && !isDestroyed()) {
+                                    status.setText("Audio request failed: " + e.getMessage());
+                                }
+                            });
+                        }
+                    }, "rtc-audio-req");
+                    t.setDaemon(true);
+                    t.start();
+                })
+                .show();
+    }
+
+    private void readRemoteSensors() {
+        DeviceSession session = selectedSession();
+        if (session == null) { status.setText("No connected device."); return; }
+        status.setText("Reading remote sensors…");
+        try {
+            clientFor(session)
+                    .execute(session.nextSequence(), "sensor.control", "list", null)
+                    .whenComplete((frame, error) -> runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        if (error != null) {
+                            status.setText("Sensors failed: " + error.getMessage());
+                            return;
+                        }
+                        String protoErr = frameErrorMessage(frame);
+                        if (protoErr != null) {
+                            status.setText("Sensors denied: " + protoErr);
+                            return;
+                        }
+                        JSONObject res = frame.payload.optJSONObject("result");
+                        String summary = res == null ? frame.payload.toString() : res.toString();
+                        new android.app.AlertDialog.Builder(this)
+                                .setTitle("Remote Sensors")
+                                .setMessage(summary.length() > 1600 ? summary.substring(0, 1600) + "…" : summary)
+                                .setPositiveButton("OK", null)
+                                .show();
+                        status.setText("Sensors updated.");
+                    }));
+        } catch (Exception e) {
+            status.setText("Sensors failed: " + e.getMessage());
+        }
+    }
+
+    private void sendRemoteText() {
+        DeviceSession session = selectedSession();
+        if (session == null) { status.setText("No connected device."); return; }
+        if (isFinishing() || isDestroyed()) return;
+        EditText input = new EditText(this);
+        input.setHint("Text to type on remote focused field");
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Send Text")
+                .setView(input)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Send", (d, w) -> {
+                    String txt = input.getText().toString();
+                    if (txt.isEmpty()) return;
+                    try {
+                        JSONObject cmd = new JSONObject().put("type", "text").put("text", txt);
+                        clientFor(session)
+                                .execute(session.nextSequence(), "remote.control", "input",
+                                        new JSONObject().put("input", cmd))
+                                .whenComplete((frame, error) -> runOnUiThread(() -> {
+                                    if (isFinishing() || isDestroyed()) return;
+                                    if (error != null) {
+                                        status.setText("Text failed: " + error.getMessage());
+                                        return;
+                                    }
+                                    String protoErr = frameErrorMessage(frame);
+                                    status.setText(protoErr == null ? "Text sent." : "Text denied: " + protoErr);
+                                }));
+                    } catch (Exception e) {
+                        status.setText("Text failed.");
+                    }
+                })
+                .show();
+    }
+
+    private void showClipboardDialog() {
+        DeviceSession session = selectedSession();
+        if (session == null) { status.setText("No connected device."); return; }
+        if (isFinishing() || isDestroyed()) return;
+        EditText input = new EditText(this);
+        input.setHint("Text to push to remote clipboard");
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Clipboard Sync")
+                .setView(input)
+                .setNegativeButton("Cancel", null)
+                .setNeutralButton("Pull Remote", (d, w) -> {
+                    try {
+                        clientFor(session)
+                                .execute(session.nextSequence(), "device.clipboard", "get", null)
+                                .whenComplete((frame, error) -> runOnUiThread(() -> {
+                                    if (isFinishing() || isDestroyed()) return;
+                                    if (error != null) {
+                                        status.setText("Clipboard pull failed: " + error.getMessage());
+                                        return;
+                                    }
+                                    String protoErr = frameErrorMessage(frame);
+                                    if (protoErr != null) {
+                                        status.setText("Clipboard denied: " + protoErr);
+                                        return;
+                                    }
+                                    JSONObject res = frame.payload.optJSONObject("result");
+                                    String text = res == null ? "" : res.optString("text", "");
+                                    String note = res == null ? "" : res.optString("note", "");
+                                    if (!text.isEmpty()) {
+                                        android.content.ClipboardManager cm =
+                                                (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                                        if (cm != null) {
+                                            cm.setPrimaryClip(android.content.ClipData.newPlainText("Hive", text));
+                                        }
+                                        status.setText("Copied " + text.length() + " chars from remote.");
+                                    } else {
+                                        status.setText(note.isEmpty() ? "Remote clipboard empty." : note);
+                                    }
+                                }));
+                    } catch (Exception e) {
+                        status.setText("Clipboard pull failed.");
+                    }
+                })
+                .setPositiveButton("Push Text", (d, w) -> {
+                    String txt = input.getText().toString();
+                    try {
+                        clientFor(session)
+                                .execute(session.nextSequence(), "device.clipboard", "set",
+                                        new JSONObject().put("text", txt))
+                                .whenComplete((frame, error) -> runOnUiThread(() -> {
+                                    if (isFinishing() || isDestroyed()) return;
+                                    if (error != null) {
+                                        status.setText("Clipboard push failed: " + error.getMessage());
+                                        return;
+                                    }
+                                    String protoErr = frameErrorMessage(frame);
+                                    status.setText(protoErr == null
+                                            ? "Pushed to remote clipboard."
+                                            : "Clipboard denied: " + protoErr);
+                                }));
+                    } catch (Exception e) {
+                        status.setText("Clipboard push failed.");
+                    }
+                })
+                .show();
+    }
+
+    private void showRingDialog() {
+        DeviceSession session = selectedSession();
+        if (session == null) { status.setText("No connected device."); return; }
+        if (isFinishing() || isDestroyed()) return;
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Find / Ring Device")
+                .setMessage("Plays the alarm/ringtone on the target device (auto-stops after 30s).")
+                .setPositiveButton("Ring", (d, w) -> sendRingOp(session, "start"))
+                .setNeutralButton("Stop", (d, w) -> sendRingOp(session, "stop"))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void sendRingOp(DeviceSession session, String op) {
+        try {
+            clientFor(session)
+                    .execute(session.nextSequence(), "device.ring", op, null)
+                    .whenComplete((frame, error) -> runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        if (error != null) {
+                            status.setText("Ring failed: " + error.getMessage());
+                            return;
+                        }
+                        String protoErr = frameErrorMessage(frame);
+                        status.setText(protoErr == null
+                                ? ("start".equals(op) ? "🔔 Ringing remote device." : "Ring stopped.")
+                                : "Ring denied: " + protoErr);
+                    }));
+        } catch (Exception e) {
+            status.setText("Ring failed.");
+        }
+    }
+
+    private void browseRemoteFiles() {
+        DeviceSession session = selectedSession();
+        if (session == null) { status.setText("No connected device."); return; }
+        status.setText("Listing remote transfers…");
+        try {
+            clientFor(session)
+                    .execute(session.nextSequence(), "files.manage", "list", null)
+                    .whenComplete((frame, error) -> runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        if (error != null) {
+                            status.setText("Browse failed: " + error.getMessage());
+                            return;
+                        }
+                        String protoErr = frameErrorMessage(frame);
+                        if (protoErr != null) {
+                            status.setText("Browse denied: " + protoErr);
+                            return;
+                        }
+                        JSONObject res = frame.payload.optJSONObject("result");
+                        org.json.JSONArray arr = res == null ? null : res.optJSONArray("files");
+                        if (arr == null || arr.length() == 0) {
+                            status.setText("Remote transfers folder is empty.");
+                            return;
+                        }
+                        String[] labels = new String[arr.length()];
+                        String[] names = new String[arr.length()];
+                        for (int i = 0; i < arr.length(); i++) {
+                            JSONObject item = arr.optJSONObject(i);
+                            names[i] = item == null ? "" : item.optString("name", "");
+                            long sz = item == null ? 0L : item.optLong("size", 0L);
+                            labels[i] = names[i] + "  (" + sz + " B)";
+                        }
+                        new android.app.AlertDialog.Builder(this)
+                                .setTitle("Remote Transfers (" + arr.length() + ")")
+                                .setItems(labels, (dialog, which) -> deleteRemoteFilePrompt(session, names[which]))
+                                .setNegativeButton("Close", null)
+                                .show();
+                        status.setText("Showing " + arr.length() + " remote files.");
+                    }));
+        } catch (Exception e) {
+            status.setText("Browse failed.");
+        }
+    }
+
+    private void deleteRemoteFilePrompt(DeviceSession session, String name) {
+        if (name == null || name.isEmpty() || isFinishing() || isDestroyed()) return;
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Delete remote file?")
+                .setMessage(name)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Delete", (d, w) -> {
+                    try {
+                        clientFor(session)
+                                .execute(session.nextSequence(), "files.manage", "delete",
+                                        new JSONObject().put("name", name))
+                                .whenComplete((frame, error) -> runOnUiThread(() -> {
+                                    if (isFinishing() || isDestroyed()) return;
+                                    if (error != null) {
+                                        status.setText("Delete failed: " + error.getMessage());
+                                        return;
+                                    }
+                                    String protoErr = frameErrorMessage(frame);
+                                    status.setText(protoErr == null
+                                            ? "Deleted " + name
+                                            : "Delete denied: " + protoErr);
+                                }));
+                    } catch (Exception e) {
+                        status.setText("Delete failed.");
+                    }
+                })
+                .show();
     }
 
     private void stopStream() {

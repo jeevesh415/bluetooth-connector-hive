@@ -225,6 +225,88 @@ public final class RtcPeerManager implements AutoCloseable {
         }
     }
 
+    /**
+     * Starts a transparent, explicitly authorized microphone-only WebRTC stream.
+     * Callers MUST verify {@code RECORD_AUDIO} permission, peer authorization, and
+     * display a visible microphone foreground-service notification.
+     */
+    public void startAudioPublisher(DeviceSession session) {
+        final String peer = session.address();
+        stop(peer);
+        String sessionId = java.util.UUID.randomUUID().toString();
+        sessionIds.put(peer, sessionId);
+        outboundControl.put(peer, new AtomicLong());
+        inboundControl.put(peer, new ControlReplayGuard());
+
+        LowLatencyRtcEngine engine = create(session, sessionId);
+        try {
+            engine.addMicrophone();
+            engine.createControlChannel();
+            engine.createOffer();
+            notifyState(peer, "audio:live");
+        } catch (Exception error) {
+            sessionIds.remove(peer, sessionId);
+            inboundControl.remove(peer);
+            outboundControl.remove(peer);
+            lastRemoteVideos.remove(peer);
+            if (engines.remove(peer, engine)) {
+                engine.close();
+            }
+            notifyError(peer, error);
+        }
+    }
+
+    public void requestRemoteAudio(DeviceSession session) {
+        if (closed.get()) throw new IllegalStateException("RTC manager closed");
+        if (session == null) throw new IllegalArgumentException("session");
+        send(session, Protocol.RTC_AUDIO_START, new JSONObject());
+    }
+
+    public void requestPause(DeviceSession session, boolean paused) {
+        if (closed.get()) throw new IllegalStateException("RTC manager closed");
+        if (session == null) throw new IllegalArgumentException("session");
+        String sid = sessionIds.get(session.address());
+        try {
+            JSONObject payload = new JSONObject().put("paused", paused);
+            if (sid != null) payload.put("sid", sid);
+            send(session, Protocol.RTC_PAUSE, payload);
+        } catch (org.json.JSONException error) {
+            throw new IllegalStateException("Could not encode pause request", error);
+        }
+    }
+
+    public void requestQuality(DeviceSession session, int width, int height, int fps) {
+        if (closed.get()) throw new IllegalStateException("RTC manager closed");
+        if (session == null) throw new IllegalArgumentException("session");
+        String sid = sessionIds.get(session.address());
+        try {
+            JSONObject payload = new JSONObject()
+                    .put("width", width)
+                    .put("height", height)
+                    .put("fps", fps);
+            if (sid != null) payload.put("sid", sid);
+            send(session, Protocol.RTC_QUALITY, payload);
+        } catch (org.json.JSONException error) {
+            throw new IllegalStateException("Could not encode quality request", error);
+        }
+    }
+
+    public void setRemoteAudioEnabled(String peerAddress, boolean enabled) {
+        if (closed.get() || peerAddress == null) return;
+        LowLatencyRtcEngine engine = engines.get(peerAddress);
+        if (engine != null) {
+            engine.setRemoteAudioEnabled(enabled);
+        }
+    }
+
+    public void setOutgoingPaused(String peerAddress, boolean paused) {
+        if (closed.get() || peerAddress == null) return;
+        LowLatencyRtcEngine engine = engines.get(peerAddress);
+        if (engine != null) {
+            engine.setOutgoingPaused(paused);
+        }
+    }
+
     public void handle(DeviceSession session, Frame frame) {
         final String peer = session.address();
         try {
@@ -272,6 +354,23 @@ public final class RtcPeerManager implements AutoCloseable {
                     }
                     requireSessionMatch(peer, frame);
                     switchCamera(peer);
+                    break;
+                case Protocol.RTC_PAUSE:
+                    requireSessionMatch(peer, frame);
+                    setOutgoingPaused(peer, frame.payload.optBoolean("paused", true));
+                    break;
+                case Protocol.RTC_QUALITY:
+                    if (!RemoteControlAuthorization.isAuthorized(context, peer)) {
+                        throw new SecurityException("Stream quality change is not authorized for this peer");
+                    }
+                    requireSessionMatch(peer, frame);
+                    LowLatencyRtcEngine qEngine = engines.get(peer);
+                    if (qEngine != null) {
+                        qEngine.applyCaptureQuality(
+                                frame.payload.optInt("width", 1280),
+                                frame.payload.optInt("height", 720),
+                                frame.payload.optInt("fps", 30));
+                    }
                     break;
                 case Protocol.RTC_STOP:
                     requireSessionMatch(peer, frame);

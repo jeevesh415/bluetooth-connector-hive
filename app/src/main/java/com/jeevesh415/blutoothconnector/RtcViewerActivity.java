@@ -62,6 +62,9 @@ public final class RtcViewerActivity extends Activity {
     private VideoTrack activeTrack;
     private VideoSink activeSink;
     private final AtomicLong remoteDims = new AtomicLong((1280L << 32) | 720L);
+    private boolean audioMuted;
+    private boolean streamPaused;
+    private int qualityIdx = 1; // 0=480p@24, 1=720p@30, 2=1080p@30
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -151,6 +154,22 @@ public final class RtcViewerActivity extends Activity {
         Button flipCam = actionButton("⟳", "Cam");
         flipCam.setOnClickListener(v -> switchRemoteCameraAsync());
         palette.addView(flipCam);
+
+        Button audioBtn = actionButton("🎧", "Audio");
+        audioBtn.setOnClickListener(v -> toggleAudioMute(audioBtn));
+        palette.addView(audioBtn);
+
+        Button shotBtn = actionButton("📸", "Shot");
+        shotBtn.setOnClickListener(v -> captureScreenshot());
+        palette.addView(shotBtn);
+
+        Button pauseBtn = actionButton("⏸", "Pause");
+        pauseBtn.setOnClickListener(v -> togglePrivacyPause(pauseBtn));
+        palette.addView(pauseBtn);
+
+        Button qualBtn = actionButton("HD", "720p");
+        qualBtn.setOnClickListener(v -> cycleQuality(qualBtn));
+        palette.addView(qualBtn);
 
         FrameLayout.LayoutParams paletteParams =
                 new FrameLayout.LayoutParams(dp(84), -2, Gravity.END | Gravity.CENTER_VERTICAL);
@@ -389,6 +408,145 @@ public final class RtcViewerActivity extends Activity {
         } catch (Exception error) {
             if (status != null) status.setText("Control error");
         }
+    }
+
+    private void toggleAudioMute(Button btn) {
+        ConnectionService localService = service;
+        String peer = peerAddress;
+        if (localService == null || peer == null) {
+            if (status != null) status.setText("No active stream");
+            return;
+        }
+        audioMuted = !audioMuted;
+        localService.rtc().setRemoteAudioEnabled(peer, !audioMuted);
+        btn.setText(audioMuted ? "🔇\nMuted" : "🎧\nAudio");
+        if (status != null) status.setText(audioMuted ? "Remote audio muted" : "Remote audio unmuted");
+    }
+
+    private void togglePrivacyPause(Button btn) {
+        ConnectionService localService = service;
+        MultiDeviceManager localPeers = peers;
+        String peer = peerAddress;
+        if (localService == null || localPeers == null || peer == null) {
+            if (status != null) status.setText("No active stream");
+            return;
+        }
+        DeviceSession session = localPeers.session(peer);
+        if (session == null) {
+            if (status != null) status.setText("Peer disconnected");
+            return;
+        }
+        final boolean next = !streamPaused;
+        streamPaused = next;
+        btn.setText(next ? "▶\nResume" : "⏸\nPause");
+        Thread t = new Thread(() -> {
+            try {
+                localService.rtc().requestPause(session, next);
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed() && status != null) {
+                        status.setText(next ? "Stream paused (privacy)" : "Stream resumed");
+                    }
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed() && status != null) {
+                        status.setText("Pause failed");
+                    }
+                });
+            }
+        }, "rtc-pause");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void cycleQuality(Button btn) {
+        ConnectionService localService = service;
+        MultiDeviceManager localPeers = peers;
+        String peer = peerAddress;
+        if (localService == null || localPeers == null || peer == null) {
+            if (status != null) status.setText("No active stream");
+            return;
+        }
+        DeviceSession session = localPeers.session(peer);
+        if (session == null) {
+            if (status != null) status.setText("Peer disconnected");
+            return;
+        }
+        qualityIdx = (qualityIdx + 1) % 3;
+        final int w = qualityIdx == 0 ? 854 : (qualityIdx == 1 ? 1280 : 1920);
+        final int h = qualityIdx == 0 ? 480 : (qualityIdx == 1 ? 720 : 1080);
+        final int fps = qualityIdx == 0 ? 24 : 30;
+        final String label = qualityIdx == 0 ? "480p" : (qualityIdx == 1 ? "720p" : "1080p");
+        btn.setText("HD\n" + label);
+        Thread t = new Thread(() -> {
+            try {
+                localService.rtc().requestQuality(session, w, h, fps);
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed() && status != null) {
+                        status.setText("Requested " + label + " @ " + fps + "fps");
+                    }
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed() && status != null) {
+                        status.setText("Quality change failed");
+                    }
+                });
+            }
+        }, "rtc-quality");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void captureScreenshot() {
+        final SurfaceViewRenderer view = renderer;
+        if (view == null || view.getWidth() <= 0 || view.getHeight() <= 0) {
+            if (status != null) status.setText("No video frame to capture");
+            return;
+        }
+        final android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(
+                view.getWidth(), view.getHeight(), android.graphics.Bitmap.Config.ARGB_8888);
+        android.view.PixelCopy.request(
+                view,
+                bmp,
+                result -> {
+                    if (result != android.view.PixelCopy.SUCCESS) {
+                        bmp.recycle();
+                        runOnUiThread(() -> {
+                            if (!isFinishing() && !isDestroyed() && status != null) {
+                                status.setText("Screenshot failed (" + result + ")");
+                            }
+                        });
+                        return;
+                    }
+                    Thread saver = new Thread(() -> {
+                        try {
+                            java.io.File dir = getExternalFilesDir(android.os.Environment.DIRECTORY_PICTURES);
+                            if (dir == null) dir = new java.io.File(getFilesDir(), "screenshots");
+                            if (!dir.exists()) dir.mkdirs();
+                            java.io.File out = new java.io.File(dir, "hive-shot-" + System.currentTimeMillis() + ".png");
+                            try (java.io.FileOutputStream fos = new java.io.FileOutputStream(out)) {
+                                bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 95, fos);
+                            }
+                            runOnUiThread(() -> {
+                                if (!isFinishing() && !isDestroyed() && status != null) {
+                                    status.setText("Saved " + out.getName());
+                                }
+                            });
+                        } catch (Exception e) {
+                            runOnUiThread(() -> {
+                                if (!isFinishing() && !isDestroyed() && status != null) {
+                                    status.setText("Save failed: " + e.getMessage());
+                                }
+                            });
+                        } finally {
+                            bmp.recycle();
+                        }
+                    }, "rtc-shot-save");
+                    saver.setDaemon(true);
+                    saver.start();
+                },
+                new android.os.Handler(android.os.Looper.getMainLooper()));
     }
 
     private void switchRemoteCameraAsync() {

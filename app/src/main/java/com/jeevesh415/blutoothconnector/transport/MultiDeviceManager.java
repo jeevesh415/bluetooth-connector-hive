@@ -6,6 +6,11 @@ import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothSocket;
 import android.content.Context;
 
+import com.jeevesh415.blutoothconnector.coordinator.CoordinatorPolicy;
+import com.jeevesh415.blutoothconnector.coordinator.CoordinatorTypes;
+import com.jeevesh415.blutoothconnector.coordinator.HeuristicCoordinatorPolicy;
+import com.jeevesh415.blutoothconnector.coordinator.HiveTelemetryHub;
+import com.jeevesh415.blutoothconnector.coordinator.TelemetryRecorder;
 import com.jeevesh415.blutoothconnector.protocol.Frame;
 import com.jeevesh415.blutoothconnector.protocol.Protocol;
 import com.jeevesh415.blutoothconnector.security.SessionAuthenticator;
@@ -54,6 +59,10 @@ public final class MultiDeviceManager implements AutoCloseable {
     private final BluetoothTransport transport;
     private final BluetoothCapabilityProfile bluetoothCapabilities;
     private final Context bulkContext;
+    private final SpectralPathScheduler persistentScheduler = new SpectralPathScheduler();
+    private final HiveTelemetryHub telemetryHub;
+    private final TelemetryRecorder telemetryRecorder;
+    private volatile CoordinatorPolicy coordinatorPolicy;
     private final Object admissionLock = new Object();
     private final Map<String, DeviceSession> sessions = new ConcurrentHashMap<>();
     private final Map<String, BluetoothDevice> knownDevices = new ConcurrentHashMap<>();
@@ -84,6 +93,9 @@ public final class MultiDeviceManager implements AutoCloseable {
         this.bluetoothCapabilities = BluetoothCapabilityProfile.fromAdapter(context, adapter);
         if (listener != null) listeners.add(listener);
         this.bulkContext = context == null ? null : context.getApplicationContext();
+        this.telemetryHub = new HiveTelemetryHub(this.bulkContext);
+        this.telemetryRecorder = new TelemetryRecorder(this.bulkContext);
+        this.coordinatorPolicy = new HeuristicCoordinatorPolicy(this.persistentScheduler);
 
         this.transport = new BluetoothTransport(adapter, new BluetoothTransport.Listener() {
             @Override public void onConnected(BluetoothDevice device, BluetoothSocket socket,
@@ -94,6 +106,7 @@ public final class MultiDeviceManager implements AutoCloseable {
             @Override public void onError(BluetoothDevice device, Exception error) {
                 if (device != null) {
                     connecting.remove(device.getAddress());
+                    telemetryHub.observeFailure(device.getAddress(), CoordinatorTypes.LinkSlot.BT_RFCOMM);
                     retryLater(device);
                 }
                 notifyConnectError(device, error);
@@ -102,6 +115,14 @@ public final class MultiDeviceManager implements AutoCloseable {
 
         scheduler.scheduleAtFixedRate(
                 this::healthTick, HEARTBEAT_MS, HEARTBEAT_MS, TimeUnit.MILLISECONDS);
+    }
+
+    public SpectralPathScheduler pathScheduler() { return persistentScheduler; }
+    public HiveTelemetryHub telemetryHub() { return telemetryHub; }
+    public TelemetryRecorder telemetryRecorder() { return telemetryRecorder; }
+    public CoordinatorPolicy coordinatorPolicy() { return coordinatorPolicy; }
+    public void setCoordinatorPolicy(CoordinatorPolicy policy) {
+        if (policy != null) this.coordinatorPolicy = policy;
     }
 
     public void addListener(Listener listener) {
@@ -205,6 +226,11 @@ public final class MultiDeviceManager implements AutoCloseable {
             if (rttMs >= 0 && rttMs < 300_000L) {
                 session.metrics.observe(rttMs);
                 BluetoothL2capBulkTransport.observeRtt(session.address(), rttNanos);
+                telemetryHub.observeRtt(
+                        session.address(),
+                        CoordinatorTypes.LinkSlot.BT_RFCOMM,
+                        rttMs,
+                        session.metrics.standardDeviationMs());
             }
         }
     }
@@ -259,12 +285,20 @@ public final class MultiDeviceManager implements AutoCloseable {
                     Exception l2capFailure = null;
                     if (bluetooth != null) {
                         byte[] token = BulkTransferProtocol.decodeToken(bluetooth.tokenBase64);
+                        long startNs = System.nanoTime();
                         try {
                             long bytes = BluetoothL2capBulkTransport.send(
                                     session.device, bluetooth.psm, token, file);
+                            double secs = Math.max(1e-6, (System.nanoTime() - startNs) / 1e9);
+                            telemetryHub.observeThroughput(
+                                    session.address(),
+                                    CoordinatorTypes.LinkSlot.BT_L2CAP,
+                                    bytes / secs);
                             if (listener != null) listener.onComplete(session, bytes);
                             return;
                         } catch (Exception bluetoothError) {
+                            telemetryHub.observeFailure(
+                                    session.address(), CoordinatorTypes.LinkSlot.BT_L2CAP);
                             l2capFailure = bluetoothError;
                         } finally {
                             Arrays.fill(token, (byte) 0);
@@ -276,7 +310,16 @@ public final class MultiDeviceManager implements AutoCloseable {
                         throw new IllegalStateException("No usable bulk transport endpoint");
                     }
                     try {
-                        long bytes = MultipathFileTransfer.send(bulkContext, file, tcpEndpoints, 4);
+                        long bytes = MultipathFileTransfer.send(
+                                bulkContext,
+                                file,
+                                tcpEndpoints,
+                                4,
+                                persistentScheduler,
+                                coordinatorPolicy,
+                                telemetryHub,
+                                telemetryRecorder,
+                                session.address());
                         if (listener != null) listener.onComplete(session, bytes);
                     } catch (Exception tcpError) {
                         if (l2capFailure != null) {
@@ -552,6 +595,7 @@ public final class MultiDeviceManager implements AutoCloseable {
         }
         scheduler.shutdownNow();
         bulkExecutor.shutdownNow();
+        telemetryRecorder.close();
         for (DeviceSession session : sessions.values()) {
             BluetoothL2capBulkTransport.forgetPeer(session.address());
             session.state = DeviceSession.State.CLOSED;

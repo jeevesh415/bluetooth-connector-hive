@@ -18,12 +18,15 @@ import android.os.IBinder;
 import com.jeevesh415.blutoothconnector.capability.AppControlCapability;
 import com.jeevesh415.blutoothconnector.capability.CapabilityManifest;
 import com.jeevesh415.blutoothconnector.capability.CapabilityRegistry;
+import com.jeevesh415.blutoothconnector.capability.ClipboardCapability;
 import com.jeevesh415.blutoothconnector.capability.DeviceInfoCapability;
 import com.jeevesh415.blutoothconnector.capability.DevicePolicyCapability;
 import com.jeevesh415.blutoothconnector.capability.DeviceStateCapability;
 import com.jeevesh415.blutoothconnector.capability.FlashlightCapability;
 import com.jeevesh415.blutoothconnector.capability.RemoteControlCapability;
+import com.jeevesh415.blutoothconnector.capability.RingPhoneCapability;
 import com.jeevesh415.blutoothconnector.capability.SensorControlCapability;
+import com.jeevesh415.blutoothconnector.capability.TransferFilesCapability;
 import com.jeevesh415.blutoothconnector.capability.UiInspectCapability;
 import com.jeevesh415.blutoothconnector.control.BulkTransferAuthorization;
 import com.jeevesh415.blutoothconnector.control.RemoteControlAuthorization;
@@ -74,6 +77,7 @@ public final class ConnectionService extends Service {
     private volatile String lastReceiverError;
     private volatile String lastServiceError;
     private volatile boolean screenShareActive;
+    private volatile boolean audioShareActive;
 
     private final ThreadPoolExecutor commandExecutor =
             new ThreadPoolExecutor(
@@ -231,8 +235,51 @@ public final class ConnectionService extends Service {
         }
     }
 
+    /**
+     * Starts a transparent, explicitly authorized microphone-only stream.
+     * Always runs with a visible foreground-service notification and Android's
+     * system microphone privacy indicator. Never covert or hidden.
+     */
+    public void startAudioShare(String peerAddress) {
+        MultiDeviceManager manager = peers;
+        if (manager == null) {
+            throw new IllegalStateException("Connection service not ready");
+        }
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            throw new SecurityException("RECORD_AUDIO permission must be granted on this device first");
+        }
+        DeviceSession target = manager.session(peerAddress);
+        if (target == null) {
+            throw new IllegalArgumentException("Peer is not connected");
+        }
+        if (!target.authenticated) {
+            throw new SecurityException("Peer session is not authenticated");
+        }
+        audioShareActive = true;
+        if (Build.VERSION.SDK_INT >= 30) {
+            startForeground(
+                    NOTIFICATION_ID,
+                    notification(),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                            | ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+        } else if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(
+                    NOTIFICATION_ID,
+                    notification(),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+        }
+        try {
+            rtc().startAudioPublisher(target);
+        } catch (RuntimeException error) {
+            downgradeForegroundServiceType();
+            throw error;
+        }
+    }
+
     private void downgradeForegroundServiceType() {
         screenShareActive = false;
+        audioShareActive = false;
         if (Build.VERSION.SDK_INT >= 29) {
             try {
                 startForeground(
@@ -353,6 +400,9 @@ public final class ConnectionService extends Service {
         registry.register(new UiInspectCapability());
         registry.register(new SensorControlCapability(this));
         registry.register(new FlashlightCapability(this));
+        registry.register(new ClipboardCapability(this));
+        registry.register(new RingPhoneCapability(this));
+        registry.register(new TransferFilesCapability(this));
 
         BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
         if (adapter == null) return;
@@ -565,14 +615,25 @@ public final class ConnectionService extends Service {
                 return;
             }
 
+            if (Protocol.RTC_AUDIO_START.equals(frame.type)) {
+                if (!RemoteControlAuthorization.isAuthorized(this, session.address())) {
+                    throw new SecurityException("Peer is not authorized for microphone sharing");
+                }
+                startAudioShare(session.address());
+                return;
+            }
+
             if (Protocol.RTC_OFFER.equals(frame.type)
                     || Protocol.RTC_ANSWER.equals(frame.type)
                     || Protocol.RTC_ICE.equals(frame.type)
                     || Protocol.RTC_CONTROL.equals(frame.type)
                     || Protocol.RTC_CAMERA_SWITCH.equals(frame.type)
+                    || Protocol.RTC_PAUSE.equals(frame.type)
+                    || Protocol.RTC_QUALITY.equals(frame.type)
                     || Protocol.RTC_STOP.equals(frame.type)) {
                 if ((Protocol.RTC_CONTROL.equals(frame.type)
-                        || Protocol.RTC_CAMERA_SWITCH.equals(frame.type))
+                        || Protocol.RTC_CAMERA_SWITCH.equals(frame.type)
+                        || Protocol.RTC_QUALITY.equals(frame.type))
                         && !RemoteControlAuthorization.isAuthorized(this, session.address())) {
                     throw new SecurityException("Peer is not authorized for remote control");
                 }
@@ -806,11 +867,16 @@ public final class ConnectionService extends Service {
             if (bulkAuthorized) {
                 capabilities.put("bulk.file-transfer");
             }
+            if (authorized && bulkAuthorized) {
+                capabilities.put("files.manage");
+            }
             if (authorized) {
                 capabilities.put("app.control");
                 capabilities.put("device.policy");
                 capabilities.put("sensor.control");
                 capabilities.put("device.torch");
+                capabilities.put("device.clipboard");
+                capabilities.put("device.ring");
             }
             if (authorized && RemoteInputAccessibilityService.instance() != null) {
                 capabilities.put("remote.control");
@@ -821,7 +887,8 @@ public final class ConnectionService extends Service {
                     .put(Protocol.FEATURE_CAPABILITY_MANIFEST_V1)
                     .put(Protocol.FEATURE_MULTIPATH_PATH_ID_V1)
                     .put(Protocol.FEATURE_RTC_CONTROL_V3)
-                    .put(Protocol.FEATURE_RTC_CAMERA_V1);
+                    .put(Protocol.FEATURE_RTC_CAMERA_V1)
+                    .put(Protocol.FEATURE_RTC_AUDIO_V1);
 
             JSONArray capabilityManifest = new JSONArray();
             for (CapabilityManifest.Entry entry : CapabilityManifest.from(registry)) {
@@ -903,11 +970,17 @@ public final class ConnectionService extends Service {
     }
 
     private Notification notification() {
+        String contentText;
+        if (screenShareActive) {
+            contentText = "Screen/camera sharing is active";
+        } else if (audioShareActive) {
+            contentText = "Microphone sharing is active";
+        } else {
+            contentText = "Multi-device connection service is active";
+        }
         return new Notification.Builder(this, CHANNEL)
                 .setContentTitle("Bluetooth Connector Hive")
-                .setContentText(screenShareActive
-                        ? "Screen sharing session is active"
-                        : "Multi-device connection service is active")
+                .setContentText(contentText)
                 .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
                 .setOngoing(true)
                 .build();

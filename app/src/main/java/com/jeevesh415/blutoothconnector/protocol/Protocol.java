@@ -21,6 +21,8 @@ public final class Protocol {
             "rtc-control-v3";
     public static final String FEATURE_RTC_CAMERA_V1 =
             "rtc-camera-v1";
+    public static final String FEATURE_RTC_AUDIO_V1 =
+            "rtc-audio-v1";
     public static final UUID RFCOMM_UUID =
             UUID.fromString("7f6c4d32-6a3a-4d61-9d89-0b3b7b9e2a41");
 
@@ -44,6 +46,9 @@ public final class Protocol {
     public static final String RTC_STOP = "RTC_STOP";
     public static final String RTC_CAMERA_START = "RTC_CAMERA_START";
     public static final String RTC_CAMERA_SWITCH = "RTC_CAMERA_SWITCH";
+    public static final String RTC_AUDIO_START = "RTC_AUDIO_START";
+    public static final String RTC_PAUSE = "RTC_PAUSE";
+    public static final String RTC_QUALITY = "RTC_QUALITY";
 
     public static String id(long sequence) {
         return String.format(Locale.US, "%08x", sequence);
