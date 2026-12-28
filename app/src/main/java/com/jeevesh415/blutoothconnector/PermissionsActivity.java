@@ -479,9 +479,11 @@ public final class PermissionsActivity extends Activity {
         finish();
     }
 
-    @Override public void onBackPressed() {
-        PermissionsPrefs.setSetupCompleted(this, true);
-        super.onBackPressed();
+    @Override protected void onPause() {
+        if (isFinishing() && !isChangingConfigurations()) {
+            PermissionsPrefs.setSetupCompleted(this, true);
+        }
+        super.onPause();
     }
 
     private boolean isGranted(String perm) {
