@@ -283,6 +283,7 @@ public final class MultipathFileTransfer {
                         file,
                         sharedChannel,
                         initialFileSize,
+                        initialLastModified,
                         transferId,
                         hash,
                         nextChunk++,
@@ -331,6 +332,7 @@ public final class MultipathFileTransfer {
                             file,
                             sharedChannel,
                             initialFileSize,
+                            initialLastModified,
                             transferId,
                             hash,
                             nextChunk++,
@@ -427,6 +429,7 @@ public final class MultipathFileTransfer {
             File file,
             FileChannel sharedChannel,
             long initialFileSize,
+            long initialLastModified,
             String transferId,
             byte[] hash,
             int index,
@@ -453,6 +456,7 @@ public final class MultipathFileTransfer {
                                 file,
                                 sharedChannel,
                                 initialFileSize,
+                                initialLastModified,
                                 candidate,
                                 scheduler,
                                 candidates,
@@ -522,6 +526,7 @@ public final class MultipathFileTransfer {
             File file,
             FileChannel sharedChannel,
             long initialFileSize,
+            long initialLastModified,
             Candidate initialCandidate,
             SpectralPathScheduler scheduler,
             List<Candidate> candidates,
@@ -545,6 +550,7 @@ public final class MultipathFileTransfer {
                                 file,
                                 sharedChannel,
                                 initialFileSize,
+                                initialLastModified,
                                 candidate,
                                 transferId,
                                 hash,
@@ -668,6 +674,7 @@ public final class MultipathFileTransfer {
             File file,
             FileChannel sharedChannel,
             long initialFileSize,
+            long initialLastModified,
             Candidate candidate,
             String transferId,
             byte[] hash,
@@ -756,6 +763,10 @@ public final class MultipathFileTransfer {
                     chunkCount,
                     iv);
 
+            if (file.length() != initialFileSize || file.lastModified() != initialLastModified) {
+                throw new java.io.IOException("Source file changed before chunk read");
+            }
+
             byte[] plaintext =
                     new byte[(int) length];
             ByteBuffer buffer =
@@ -766,11 +777,17 @@ public final class MultipathFileTransfer {
                 int n = sharedChannel.read(
                         buffer, position);
                 if (n < 0) {
+                    java.util.Arrays.fill(plaintext, (byte) 0);
                     throw new EOFException(
                             "Unexpected file EOF");
                 }
                 if (n == 0) continue;
                 position += n;
+            }
+
+            if (file.length() != initialFileSize || file.lastModified() != initialLastModified) {
+                java.util.Arrays.fill(plaintext, (byte) 0);
+                throw new java.io.IOException("Source file changed during chunk read");
             }
 
             byte[] ciphertext =

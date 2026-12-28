@@ -37,6 +37,9 @@ fn main() -> std::io::Result<()> {
         ("ood_blackhole", ScenarioKind::OodBlackhole, 30, 120, 200_000),
         ("ood_telemetry_drop", ScenarioKind::OodTelemetryDrop, 30, 120, 300_000),
         ("ood_thermal_storm", ScenarioKind::OodThermalStorm, 30, 120, 400_000),
+        ("adv_handover_flap", ScenarioKind::AdvHandoverFlap, 30, 120, 500_000),
+        ("adv_false_rssi", ScenarioKind::AdvFalseOptimisticRssi, 30, 120, 600_000),
+        ("adv_clock_jump", ScenarioKind::AdvClockJumpDrop, 30, 120, 700_000),
     ];
 
     println!("| Suite              | Policy           | Mean Goodput | Ctrl OK | P95 Ctrl   | Stall   | ThermV  | Shield |");

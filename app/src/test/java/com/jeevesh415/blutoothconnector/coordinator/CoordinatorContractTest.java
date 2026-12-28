@@ -70,4 +70,24 @@ public class CoordinatorContractTest {
         assertEquals(0.0f, act.bulkWeights[2], 1e-6f);
         assertEquals(1.0f, act.bulkWeights[0], 1e-6f);
     }
+
+    @Test
+    public void nanHealthTimersFailClosed() {
+        LinkObservation[] links = new LinkObservation[CoordinatorTypes.NUM_LINKS];
+        links[0] = new LinkObservation(true, 40f, 5f, 0.01f, 150_000f, -60f, 0.1f, 0.05f, 100f);
+        links[1] = LinkObservation.unknown(false);
+        links[2] = new LinkObservation(true, 10f, 1f, 0.0f, 80_000_000f, -45f, 0.0f, Float.NaN, 100f);
+        links[3] = new LinkObservation(true, 12f, 2f, 0.0f, 50_000_000f, -50f, 0.0f, 0.0f, Float.POSITIVE_INFINITY);
+
+        float[] raw = new float[CoordinatorTypes.OUTPUT_DIM];
+        raw[2] = 10f;
+        raw[6] = 10f;
+        raw[8] = Float.NaN;
+        CoordinatorAction act = SafetyShield.apply(raw, new TelemetrySnapshot(2L, links, defaultGlobal()));
+        assertTrue(act.shieldIntervened);
+        assertEquals(0, act.controlPath);
+        assertEquals(0.0f, act.bulkWeights[2], 1e-6f);
+        assertEquals(0.0f, act.bulkWeights[3], 1e-6f);
+        assertEquals(1.0f, act.bulkWeights[0], 1e-6f);
+    }
 }

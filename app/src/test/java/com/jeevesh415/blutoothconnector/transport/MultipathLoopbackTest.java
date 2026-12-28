@@ -61,6 +61,41 @@ public final class MultipathLoopbackTest {
         }
     }
 
+    @Test public void preExistingIdenticalFileLeavesNoStrayPartials() throws Exception {
+        File root = Files.createTempDirectory("bcl2-dedupe").toFile();
+        File source = new File(root, "same.bin");
+        File receiverDir = new File(root, "receiver");
+        assertTrue(receiverDir.mkdirs());
+
+        byte[] contents = new byte[3_200_000];
+        for (int i = 0; i < contents.length; i++) {
+            contents[i] = (byte) ((i * 19 + 5) & 0xff);
+        }
+        try (FileOutputStream out = new FileOutputStream(source)) {
+            out.write(contents);
+        }
+        Files.copy(source.toPath(), new File(receiverDir, source.getName()).toPath());
+
+        byte[] token = new byte[BulkTransferProtocol.TOKEN_BYTES];
+        for (int i = 0; i < token.length; i++) token[i] = (byte) (i * 5 + 3);
+        String tokenBase64 = BulkTransferProtocol.encodeToken(token);
+
+        try (LoopbackPath pathA = new LoopbackPath(receiverDir, token);
+             LoopbackPath pathB = new LoopbackPath(receiverDir, token)) {
+            pathA.start();
+            pathB.start();
+            List<BulkEndpointInfo> endpoints = Arrays.asList(
+                    new BulkEndpointInfo("127.0.0.1", pathA.port(), tokenBase64, "loopback-a"),
+                    new BulkEndpointInfo("127.0.0.1", pathB.port(), tokenBase64, "loopback-b"));
+            assertEquals(source.length(), MultipathFileTransfer.send(source, endpoints, 2));
+            File[] stray = receiverDir.listFiles(
+                    (dir, name) -> name != null && (name.endsWith(".part") || name.endsWith(".meta")));
+            assertTrue("Expected zero stray .part/.meta files", stray == null || stray.length == 0);
+        } finally {
+            deleteTree(root);
+        }
+    }
+
     private static final class LoopbackPath implements AutoCloseable {
         private final File directory;
         private final byte[] token;

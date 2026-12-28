@@ -29,6 +29,7 @@ use hive_core::protocol::{
 
 const DEFAULT_BIND: &str = "127.0.0.1:47821";
 const BEACON_INTERVAL: Duration = Duration::from_secs(2);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CLIENTS: usize = 32;
 
@@ -307,8 +308,8 @@ fn perform_server_handshake(
 }
 
 fn handle_client(mut stream: TcpStream, auth_key: Option<Arc<Vec<u8>>>) {
-    let _ = stream.set_read_timeout(Some(CLIENT_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
     let peer = stream
         .peer_addr()
         .map(|a| a.to_string())
@@ -323,6 +324,8 @@ fn handle_client(mut stream: TcpStream, auth_key: Option<Arc<Vec<u8>>>) {
         },
         None => None,
     };
+    let _ = stream.set_read_timeout(Some(CLIENT_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
     let key_ref = ephemeral_key.as_ref().map(|k| k.as_slice());
     let mut replay = ReplayGuard::new();
     let mut next_seq = if ephemeral_key.is_some() { 1u64 } else { 0u64 };

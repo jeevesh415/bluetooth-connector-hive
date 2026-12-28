@@ -319,8 +319,11 @@ impl SafetyShield {
         let mut intervened = false;
         for i in 0..NUM_LINKS {
             let obs = &frame.links[i];
-            // Treat a link silent for > 3.5s or >= 0.98 failure EWMA as suspected black-hole.
-            let suspected_dead = obs.failure_ewma >= 0.98 || obs.time_since_ack_ms >= 3500.0;
+            // Treat a link silent for >= 3.5s, >= 0.98 failure EWMA, or non-finite health timers as suspected black-hole.
+            let suspected_dead = !obs.failure_ewma.is_finite()
+                || obs.failure_ewma >= 0.98
+                || !obs.time_since_ack_ms.is_finite()
+                || obs.time_since_ack_ms >= 3500.0;
             live[i] = obs.reported_up && !suspected_dead;
             any_live |= live[i];
         }
@@ -361,6 +364,9 @@ impl SafetyShield {
             }
         }
 
+        if !raw[8].is_finite() || !raw[9].is_finite() || !raw[10].is_finite() || !raw[11].is_finite() {
+            intervened = true;
+        }
         let window_multiplier = 0.5 + 1.5 * sigmoid(raw[8]);
         let fec_boost = 0.35 * sigmoid(raw[9]);
         let video_bitrate_scale = 0.2 + 0.8 * sigmoid(raw[10]);
@@ -608,5 +614,44 @@ mod tests {
         assert_eq!(act_one.bulk_weights[0], 0.0);
         assert!(act_one.window_multiplier >= 0.5 && act_one.window_multiplier <= 2.0);
         assert!(act_one.fec_boost >= 0.0 && act_one.fec_boost <= 0.35);
+        assert!(act_one.shield_intervened);
+    }
+
+    #[test]
+    fn nan_health_timers_fail_closed_and_non_finite_scalars_flag_shield() {
+        let mut frame = TelemetryFrame {
+            links: [LinkObservation::unknown(true); NUM_LINKS],
+            global: GlobalObservation {
+                screen_on: true,
+                battery_frac: 0.8,
+                thermal_level: 0.2,
+                video_active: false,
+                bulk_backlog_norm: 0.5,
+                control_urgency: 0.8,
+                missing_telemetry_frac: 0.0,
+                clock_skew_ms: 0.0,
+            },
+        };
+        frame.links[2].failure_ewma = f32::NAN;
+        frame.links[3].time_since_ack_ms = f32::INFINITY;
+        let mut raw = [0.0f32; OUTPUT_DIM];
+        raw[2] = 10.0;
+        raw[6] = 10.0;
+        raw[8] = f32::NAN;
+        let act = SafetyShield::apply(&raw, &frame);
+        assert_eq!(act.bulk_weights[2], 0.0);
+        assert_eq!(act.bulk_weights[3], 0.0);
+        assert!(act.control_path == 0 || act.control_path == 1);
+        assert!(act.shield_intervened);
+        assert!(act.window_multiplier.is_finite());
+
+        // If every link reports NaN health timer, fail-closed to degraded fallback.
+        for l in &mut frame.links {
+            l.failure_ewma = f32::NAN;
+        }
+        let fallback = SafetyShield::apply(&[0.0; OUTPUT_DIM], &frame);
+        assert!(fallback.shield_intervened);
+        assert_eq!(fallback.control_path, 0);
+        assert!((fallback.probe_rate - 1.0).abs() < 1e-6);
     }
 }

@@ -68,6 +68,9 @@ pub enum ScenarioKind {
     OodBlackhole,
     OodTelemetryDrop,
     OodThermalStorm,
+    AdvHandoverFlap,
+    AdvFalseOptimisticRssi,
+    AdvClockJumpDrop,
 }
 
 impl ScenarioKind {
@@ -77,6 +80,9 @@ impl ScenarioKind {
             ScenarioKind::OodBlackhole => "ood_blackhole",
             ScenarioKind::OodTelemetryDrop => "ood_telemetry_drop",
             ScenarioKind::OodThermalStorm => "ood_thermal_storm",
+            ScenarioKind::AdvHandoverFlap => "adv_handover_flap",
+            ScenarioKind::AdvFalseOptimisticRssi => "adv_false_rssi",
+            ScenarioKind::AdvClockJumpDrop => "adv_clock_jump",
         }
     }
 }
@@ -180,6 +186,9 @@ impl WorldSim {
             ScenarioKind::OodBlackhole => (0.18, 0.42, 2usize),
             ScenarioKind::OodTelemetryDrop => (0.45, 0.65, 3usize),
             ScenarioKind::OodThermalStorm => (0.20, 0.45, 3usize),
+            ScenarioKind::AdvHandoverFlap => (0.25, 0.50, 2usize),
+            ScenarioKind::AdvFalseOptimisticRssi => (0.05, 0.25, 3usize),
+            ScenarioKind::AdvClockJumpDrop => (0.65, 0.85, 4usize),
         };
         let obs_delay_ticks = (rng.next_u64() as usize) % (delay_max + 1);
         let mut sim = Self {
@@ -212,7 +221,10 @@ impl WorldSim {
             ScenarioKind::OodThermalStorm => sim.rng.range_f32(0.45, 0.80),
             _ => sim.rng.range_f32(0.05, 0.40),
         };
-        sim.clock_skew_ms = sim.rng.range_f32(-180.0, 180.0);
+        sim.clock_skew_ms = match scenario {
+            ScenarioKind::AdvClockJumpDrop => sim.rng.range_f32(-420.0, 420.0),
+            _ => sim.rng.range_f32(-180.0, 180.0),
+        };
         sim.links[3].reported_up = sim.rng.next_f32() < 0.7;
         sim.links[3].physically_alive = sim.links[3].reported_up;
         // Prime initial RF physics.
@@ -235,6 +247,7 @@ impl WorldSim {
         } else {
             let p_storm = match self.scenario {
                 ScenarioKind::OodThermalStorm => 0.14,
+                ScenarioKind::AdvClockJumpDrop => 0.18,
                 _ => 0.04,
             };
             if self.rng.next_f32() < p_storm {
@@ -260,13 +273,17 @@ impl WorldSim {
         self.thermal_level = (self.thermal_level + thermal_drift + self.rng.range_f32(-0.02, 0.02)).clamp(0.0, 1.0);
         let skew_step = match self.scenario {
             ScenarioKind::OodTelemetryDrop => 45.0,
+            ScenarioKind::AdvClockJumpDrop => 220.0,
             _ => 12.0,
         };
-        self.clock_skew_ms = (self.clock_skew_ms + self.rng.range_f32(-skew_step, skew_step)).clamp(-450.0, 450.0);
+        self.clock_skew_ms = (self.clock_skew_ms + self.rng.range_f32(-skew_step, skew_step)).clamp(-490.0, 490.0);
 
         let p_blackhole = match self.scenario {
             ScenarioKind::OodBlackhole => 0.09,
             ScenarioKind::OodThermalStorm => 0.05,
+            ScenarioKind::AdvHandoverFlap => 0.22,
+            ScenarioKind::AdvFalseOptimisticRssi => 0.16,
+            ScenarioKind::AdvClockJumpDrop => 0.10,
             _ => 0.03,
         };
 
@@ -304,7 +321,10 @@ impl WorldSim {
                 _ => 1.40,
             };
             if self.rng.next_f32() < p_blackhole * bh_mult {
-                link.blackhole_ticks_left = 5 + (self.rng.next_u64() as u32 % 10);
+                link.blackhole_ticks_left = match self.scenario {
+                    ScenarioKind::AdvHandoverFlap => 2 + (self.rng.next_u64() as u32 % 4),
+                    _ => 5 + (self.rng.next_u64() as u32 % 10),
+                };
                 link.reported_up = true;
                 link.physically_alive = false;
                 continue;
@@ -478,16 +498,30 @@ impl WorldSim {
             };
             // On silent black holes, OS may still cache stale optimistic RTT/RSSI while ACKs stop!
             let raw_obs = if link.reported_up && !link.physically_alive {
-                LinkObservation {
-                    reported_up: true,
-                    rtt_ms: opt(link.true_rtt_ms, &mut self.rng, p_drop.max(0.35)),
-                    jitter_ms: opt(link.true_jitter_ms, &mut self.rng, p_drop.max(0.4)),
-                    loss_rate: opt(0.05, &mut self.rng, p_drop.max(0.55)), // Stale optimistic cache
-                    throughput_bps: opt(link.true_bw_bps * 0.6, &mut self.rng, p_drop.max(0.45)),
-                    rssi_dbm: opt(link.true_rssi_dbm, &mut self.rng, p_drop),
-                    queue_util: opt(link.queue_util, &mut self.rng, p_drop),
-                    failure_ewma: link.failure_ewma,
-                    time_since_ack_ms: link.time_since_ack_ms,
+                if self.scenario == ScenarioKind::AdvFalseOptimisticRssi {
+                    LinkObservation {
+                        reported_up: true,
+                        rtt_ms: Some(9.0),
+                        jitter_ms: Some(2.0),
+                        loss_rate: Some(0.005),
+                        throughput_bps: Some(30_000_000.0),
+                        rssi_dbm: Some(-42.0),
+                        queue_util: Some(0.05),
+                        failure_ewma: link.failure_ewma,
+                        time_since_ack_ms: link.time_since_ack_ms,
+                    }
+                } else {
+                    LinkObservation {
+                        reported_up: true,
+                        rtt_ms: opt(link.true_rtt_ms, &mut self.rng, p_drop.max(0.35)),
+                        jitter_ms: opt(link.true_jitter_ms, &mut self.rng, p_drop.max(0.4)),
+                        loss_rate: opt(0.05, &mut self.rng, p_drop.max(0.55)), // Stale optimistic cache
+                        throughput_bps: opt(link.true_bw_bps * 0.6, &mut self.rng, p_drop.max(0.45)),
+                        rssi_dbm: opt(link.true_rssi_dbm, &mut self.rng, p_drop),
+                        queue_util: opt(link.queue_util, &mut self.rng, p_drop),
+                        failure_ewma: link.failure_ewma,
+                        time_since_ack_ms: link.time_since_ack_ms,
+                    }
                 }
             } else {
                 LinkObservation {
@@ -1017,5 +1051,39 @@ mod tests {
             ms.blackhole_stall_pct, mn.blackhole_stall_pct
         );
         assert!(mh.ctrl_success_pct > mn.ctrl_success_pct);
+    }
+
+    #[test]
+    fn adversarial_suites_verify_safety_and_beat_static_control() {
+        let cases = [
+            ("adv_handover_flap", ScenarioKind::AdvHandoverFlap, 500_000u64),
+            ("adv_false_rssi", ScenarioKind::AdvFalseOptimisticRssi, 600_000u64),
+            ("adv_clock_jump", ScenarioKind::AdvClockJumpDrop, 700_000u64),
+        ];
+        for (name, kind, seed) in cases {
+            let mut naive = StaticWifiFirst;
+            let mut heur = HeuristicV1;
+            let mut sched = HiveSchedulerPolicy::new();
+            let mn = evaluate_suite(name, kind, 20, 80, seed, &mut naive);
+            let mh = evaluate_suite(name, kind, 20, 80, seed, &mut heur);
+            let ms = evaluate_suite(name, kind, 20, 80, seed, &mut sched);
+            assert!(
+                mh.ctrl_success_pct > mn.ctrl_success_pct,
+                "{name}: HeuristicV1 ctrl {} should beat StaticWifiFirst {}",
+                mh.ctrl_success_pct, mn.ctrl_success_pct
+            );
+            assert!(
+                ms.ctrl_success_pct > mn.ctrl_success_pct,
+                "{name}: HiveScheduler ctrl {} should beat StaticWifiFirst {}",
+                ms.ctrl_success_pct, mn.ctrl_success_pct
+            );
+            assert!(
+                ms.blackhole_stall_pct < mn.blackhole_stall_pct,
+                "{name}: HiveScheduler stall {} should beat StaticWifiFirst {}",
+                ms.blackhole_stall_pct, mn.blackhole_stall_pct
+            );
+            assert_eq!(mh.thermal_violation_pct, 0.0, "{name}: HeuristicV1 thermal violation");
+            assert_eq!(ms.thermal_violation_pct, 0.0, "{name}: HiveScheduler thermal violation");
+        }
     }
 }

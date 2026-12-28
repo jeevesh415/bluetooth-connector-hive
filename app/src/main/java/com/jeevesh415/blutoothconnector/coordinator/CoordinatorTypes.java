@@ -87,7 +87,11 @@ public final class CoordinatorTypes {
         }
 
         public boolean isSuspectedDead() {
-            return !reportedUp || failureEwma >= 0.98f || timeSinceAckMs >= 3500.0f;
+            return !reportedUp
+                    || !Float.isFinite(failureEwma)
+                    || failureEwma >= 0.98f
+                    || !Float.isFinite(timeSinceAckMs)
+                    || timeSinceAckMs >= 3500.0f;
         }
     }
 

@@ -28,7 +28,7 @@ public final class FramedConnection implements AutoCloseable {
             throw new IllegalArgumentException("Streams and listener are required");
         }
         this.input = new DataInputStream(input);
-        this.output = new DataOutputStream(output);
+        this.output = new DataOutputStream(new java.io.BufferedOutputStream(output, 16 * 1024));
         this.listener = listener;
     }
 
@@ -60,6 +60,9 @@ public final class FramedConnection implements AutoCloseable {
                 failure = e;
             } finally {
                 running = false;
+                try {
+                    close();
+                } catch (IOException ignored) {}
                 listener.onClosed(failure);
             }
         }, "bluetooth-frame-reader");

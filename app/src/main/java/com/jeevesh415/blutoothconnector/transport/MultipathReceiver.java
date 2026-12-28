@@ -46,6 +46,8 @@ public final class MultipathReceiver {
         final BitSet complete;
         // Guarded by STATE_LOCK. Active chunk handlers may never be evicted.
         int activeChunks;
+        boolean checkedExisting;
+        boolean completionEmitted;
         volatile boolean completed;
         volatile long lastTouchedMs;
 
@@ -232,126 +234,140 @@ public final class MultipathReceiver {
             java.util.Arrays.fill(ciphertext, (byte) 0);
         }
 
-        if (plaintext.length != length) {
-            java.util.Arrays.fill(plaintext, (byte) 0);
-            writeResponse(out, 4, 0);
-            throw new java.io.IOException("Decrypted chunk length mismatch");
-        }
-
-        File finalCandidate = new File(directory, safeName);
-        if (chunkIndex == 0
-                && finalCandidate.isFile()
-                && finalCandidate.length() == fileSize) {
-            byte[] existingHash = BulkTransferProtocol.sha256(finalCandidate);
-            if (MessageDigest.isEqual(existingHash, hash)) {
-                java.util.Arrays.fill(plaintext, (byte) 0);
-                writeResponse(out, 0, length);
-                return null;
-            }
-        }
-
-        String stateKey =
-                directory.getCanonicalPath()
-                        + "|" + transferId
-                        + ":" + BulkTransferProtocol.hex(hash);
-        File expectedPart = new File(
-                directory,
-                BulkTransferProtocol.hex(hash)
-                        + "-" + transferId + ".part");
-        State state;
-        try {
-            state = acquireState(
-                    directory,
-                    stateKey,
-                    expectedPart,
-                    safeName,
-                    originalName,
-                    fileSize,
-                    hash,
-                    chunkCount);
-        } catch (java.io.IOException capacityOrStateError) {
-            writeResponse(out, 7, 0);
-            throw capacityOrStateError;
-        }
-
         File completedFile = null;
         try {
-            if (state.fileSize != fileSize
-                    || state.chunkCount != chunkCount
-                    || !state.originalName.equals(originalName)
-                    || !MessageDigest.isEqual(state.hash, hash)) {
-                writeResponse(out, 5, 0);
-                throw new java.io.IOException(
-                        "Transfer metadata conflict");
+            if (plaintext.length != length) {
+                writeResponse(out, 4, 0);
+                throw new java.io.IOException("Decrypted chunk length mismatch");
             }
 
-            synchronized (state.lock) {
-                state.lastTouchedMs =
-                        System.currentTimeMillis();
+            String stateKey =
+                    directory.getCanonicalPath()
+                            + "|" + transferId
+                            + ":" + BulkTransferProtocol.hex(hash);
+            File expectedPart = new File(
+                    directory,
+                    BulkTransferProtocol.hex(hash)
+                            + "-" + transferId + ".part");
+            State state;
+            try {
+                state = acquireState(
+                        directory,
+                        stateKey,
+                        expectedPart,
+                        safeName,
+                        originalName,
+                        fileSize,
+                        hash,
+                        chunkCount);
+            } catch (java.io.IOException capacityOrStateError) {
+                writeResponse(out, 7, 0);
+                throw capacityOrStateError;
+            }
 
-                // A retry may already be queued when another path delivers the
-                // final missing chunk. A completed state acknowledges that retry
-                // rather than hashing or promoting the now-moved .part file again.
-                if (state.completed) {
-                    completedFile = state.finalFile;
-                } else {
-                if (!state.complete.get(chunkIndex)) {
-                    try (RandomAccessFile raf =
-                                 new RandomAccessFile(
-                                         state.part, "rw");
-                         FileChannel channel =
-                                 raf.getChannel()) {
-                        ByteBuffer data =
-                                ByteBuffer.wrap(plaintext);
-                        long written = 0;
-                        while (data.hasRemaining()) {
-                            int writtenNow =
-                                    channel.write(
-                                            data, offset + written);
-                            if (writtenNow <= 0) {
-                                throw new java.io.IOException(
-                                        "Short chunk write");
+            try {
+                if (state.fileSize != fileSize
+                        || state.chunkCount != chunkCount
+                        || !state.originalName.equals(originalName)
+                        || !MessageDigest.isEqual(state.hash, hash)) {
+                    writeResponse(out, 5, 0);
+                    throw new java.io.IOException(
+                            "Transfer metadata conflict");
+                }
+
+                synchronized (state.lock) {
+                    state.lastTouchedMs =
+                            System.currentTimeMillis();
+
+                    // Deduplicate an already-present identical final file once per
+                    // transfer state so parallel chunks 1..N-1 never create stray
+                    // .part/.meta files after chunk 0 short-circuits.
+                    if (!state.checkedExisting) {
+                        state.checkedExisting = true;
+                        if (state.complete.isEmpty()
+                                && !state.completed
+                                && state.finalFile.isFile()
+                                && state.finalFile.length() == fileSize) {
+                            byte[] existingHash =
+                                    BulkTransferProtocol.sha256(state.finalFile);
+                            if (MessageDigest.isEqual(existingHash, hash)) {
+                                deletePartialState(state);
+                                state.completed = true;
+                                state.completionEmitted = true;
                             }
-                            written += writtenNow;
                         }
                     }
-                    state.complete.set(chunkIndex);
-                    persistState(state);
-                }
 
-                boolean finished =
-                        state.complete.cardinality()
-                                == state.chunkCount;
+                    // A retry may already be queued when another path delivers the
+                    // final missing chunk. Acknowledge without re-hashing, re-writing,
+                    // or emitting a duplicate onTransferComplete callback.
+                    if (state.completed) {
+                        if (!state.completionEmitted) {
+                            state.completionEmitted = true;
+                            completedFile = state.finalFile;
+                        }
+                    } else {
+                        if (!state.complete.get(chunkIndex)) {
+                            try (RandomAccessFile raf =
+                                         new RandomAccessFile(
+                                                 state.part, "rw");
+                                 FileChannel channel =
+                                         raf.getChannel()) {
+                                ByteBuffer data =
+                                        ByteBuffer.wrap(plaintext);
+                                long written = 0;
+                                while (data.hasRemaining()) {
+                                    int writtenNow =
+                                            channel.write(
+                                                    data, offset + written);
+                                    if (writtenNow <= 0) {
+                                        throw new java.io.IOException(
+                                                "Short chunk write");
+                                    }
+                                    written += writtenNow;
+                                }
+                            }
+                            state.complete.set(chunkIndex);
+                            persistState(state);
+                        }
 
-                if (finished) {
-                    byte[] actual =
-                            BulkTransferProtocol.sha256(
-                                    state.part);
-                    if (!MessageDigest.isEqual(
-                            actual, state.hash)) {
-                        // Never persist a completion bitmap that claims a
-                        // corrupted partial file is complete. Invalidate the
-                        // old bitmap before resetting bytes, so a crash during
-                        // recovery can only cause a full resend, not data loss.
-                        resetAfterIntegrityFailure(state.part, state.complete);
-                        persistState(state);
-                        writeResponse(out, 6, length);
-                        throw new java.io.IOException(
-                                "Final SHA-256 integrity check failed");
+                        boolean finished =
+                                state.complete.cardinality()
+                                        == state.chunkCount;
+
+                        if (finished) {
+                            byte[] actual =
+                                    BulkTransferProtocol.sha256(
+                                            state.part);
+                            if (!MessageDigest.isEqual(
+                                    actual, state.hash)) {
+                                // Never persist a completion bitmap that claims a
+                                // corrupted partial file is complete. Invalidate the
+                                // old bitmap before resetting bytes, so a crash during
+                                // recovery can only cause a full resend, not data loss.
+                                resetAfterIntegrityFailure(state.part, state.complete);
+                                persistState(state);
+                                writeResponse(out, 6, length);
+                                throw new java.io.IOException(
+                                        "Final SHA-256 integrity check failed");
+                            }
+
+                            promotePartial(state.part, state.finalFile);
+                            state.completed = true;
+                            state.completionEmitted = true;
+                            deleteMetadata(state);
+                            completedFile = state.finalFile;
+                        }
                     }
+                }
 
-                    promotePartial(state.part, state.finalFile);
-                    state.completed = true;
-                    deleteMetadata(state);
-                    completedFile = state.finalFile;
-                }
-                }
+                writeResponse(out, 0, length);
+                return completedFile;
+            } finally {
+                releaseState(stateKey, state);
             }
-
-            writeResponse(out, 0, length);
-            return completedFile;
         } finally {
-            releaseState(stateKey, state);
+            java.util.Arrays.fill(plaintext, (byte) 0);
         }
     }
 
