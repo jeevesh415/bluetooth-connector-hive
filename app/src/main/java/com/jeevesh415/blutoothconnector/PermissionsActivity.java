@@ -1,7 +1,10 @@
 package com.jeevesh415.blutoothconnector;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.admin.DevicePolicyManager;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.ServiceConnection;
@@ -24,6 +27,11 @@ import com.jeevesh415.blutoothconnector.admin.BlutoothDeviceAdminReceiver;
 import com.jeevesh415.blutoothconnector.control.PermissionsPrefs;
 import com.jeevesh415.blutoothconnector.control.PermissionsPrefs.PermissionPlan;
 import com.jeevesh415.blutoothconnector.control.RemoteInputAccessibilityService;
+import com.jeevesh415.blutoothconnector.hive.DeviceIdentity;
+import com.jeevesh415.blutoothconnector.push.UnifiedPushClient;
+import com.jeevesh415.blutoothconnector.push.UnifiedPushStore;
+import com.jeevesh415.blutoothconnector.push.WakeProtocol;
+import com.jeevesh415.blutoothconnector.transport.TcpControlTransport;
 import com.jeevesh415.blutoothconnector.ui.HiveUi;
 
 import java.util.ArrayList;
@@ -259,10 +267,47 @@ public final class PermissionsActivity extends Activity {
                 standby ? "Standby Listening: ON" : "On-Demand Only (No Background)",
                 standby
                         ? "Phone A can connect while Hive is minimized (visible notification)."
-                        : "Stops when closed. Open Hive to accept calls (no push server yet).",
+                        : "Stops when closed. Use UnifiedPush Wake below for 0% idle wake.",
                 standby ? "ON" : "OFF",
                 standby ? HiveUi.GREEN : HiveUi.SLATE,
                 v -> toggleStandby(!standby)));
+
+        boolean wakeReady = UnifiedPushStore.isRegistered(this);
+        String wakeDist = UnifiedPushStore.distributorPackage(this);
+        String wakeStatus = UnifiedPushStore.lastStatus(this);
+        String wakeSub = wakeReady
+                ? "Ready via " + wakeDist + " • 0% background when idle"
+                : (wakeStatus.isEmpty()
+                        ? "Uses ntfy / UnifiedPush app to wake Hive only when Phone A knocks"
+                        : wakeStatus);
+        LinearLayout wakeRow = permissionRow(
+                R.drawable.ic_bell,
+                wakeReady ? HiveUi.GREEN : HiveUi.AMBER,
+                wakeReady ? "Wake-Up (UnifiedPush): ON" : "Wake-Up (UnifiedPush)",
+                wakeSub,
+                wakeReady ? "ON" : (wakeDist.isEmpty() ? "Enable" : "Status"),
+                wakeReady ? HiveUi.GREEN : HiveUi.AMBER,
+                v -> {
+                    if (wakeReady) showWakeManageDialog();
+                    else setupUnifiedPush();
+                });
+        LinearLayout.LayoutParams wakeLp = new LinearLayout.LayoutParams(-1, -2);
+        wakeLp.topMargin = dp(8);
+        modeContainer.addView(wakeRow, wakeLp);
+
+        if (wakeReady) {
+            LinearLayout shareRow = permissionRow(
+                    R.drawable.ic_link,
+                    HiveUi.CYAN,
+                    "Share Wake Code",
+                    "Send once to Phone A so it can wake this phone remotely",
+                    "Copy",
+                    HiveUi.CYAN,
+                    v -> showShareWakeCodeDialog());
+            LinearLayout.LayoutParams shareLp = new LinearLayout.LayoutParams(-1, -2);
+            shareLp.topMargin = dp(8);
+            modeContainer.addView(shareRow, shareLp);
+        }
 
         // Individual permission cards
         listContainer.removeAllViews();
@@ -549,6 +594,114 @@ public final class PermissionsActivity extends Activity {
         } catch (Exception ignored) {
             return false;
         }
+    }
+
+    private void setupUnifiedPush() {
+        List<UnifiedPushClient.DistributorInfo> distributors =
+                UnifiedPushClient.listDistributors(this);
+        if (distributors.isEmpty()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Install a UnifiedPush App")
+                    .setMessage("To wake Hive with 0% background service when idle, install a UnifiedPush distributor such as ntfy on this phone once, open it once, then come back here and tap Enable.")
+                    .setPositiveButton("Get ntfy", (d, w) -> openSettingsSafe(
+                            new Intent(Intent.ACTION_VIEW, Uri.parse("https://ntfy.sh")),
+                            "Browser unavailable."))
+                    .setNeutralButton("All Apps", (d, w) -> openSettingsSafe(
+                            new Intent(Intent.ACTION_VIEW, Uri.parse("https://unifiedpush.org/users/distributors/")),
+                            "Browser unavailable."))
+                    .setNegativeButton("Close", null)
+                    .show();
+            return;
+        }
+        if (distributors.size() == 1) {
+            registerDistributor(distributors.get(0));
+            return;
+        }
+        String[] labels = new String[distributors.size()];
+        for (int i = 0; i < distributors.size(); i++) {
+            labels[i] = distributors.get(i).label + " (" + distributors.get(i).packageName + ")";
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Choose Wake Distributor")
+                .setItems(labels, (d, which) -> registerDistributor(distributors.get(which)))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void registerDistributor(UnifiedPushClient.DistributorInfo info) {
+        try {
+            UnifiedPushClient.register(this, info.packageName);
+            setStatus("Registering with " + info.label + "… waiting for endpoint.");
+            refreshUi();
+            if (summaryPill != null) {
+                summaryPill.postDelayed(() -> {
+                    if (!isFinishing() && !isDestroyed()) refreshUi();
+                }, 1500L);
+                summaryPill.postDelayed(() -> {
+                    if (!isFinishing() && !isDestroyed()) refreshUi();
+                }, 4000L);
+            }
+        } catch (Exception error) {
+            setStatus("UnifiedPush register failed: " + safeError(error));
+        }
+    }
+
+    private void showWakeManageDialog() {
+        String dist = UnifiedPushStore.distributorPackage(this);
+        new AlertDialog.Builder(this)
+                .setTitle("UnifiedPush Wake-Up")
+                .setMessage("Connected via " + dist
+                        + "\nHive stays closed when idle and wakes only when Phone A sends an authenticated knock.")
+                .setPositiveButton("Share Wake Code", (d, w) -> showShareWakeCodeDialog())
+                .setNeutralButton("Rotate Secret", (d, w) -> {
+                    UnifiedPushStore.rotateSecret(this);
+                    setStatus("Wake secret rotated. Share the new Wake Code with Phone A.");
+                    showShareWakeCodeDialog();
+                })
+                .setNegativeButton("Disable", (d, w) -> {
+                    UnifiedPushClient.unregister(this);
+                    setStatus("UnifiedPush Wake-Up disabled.");
+                    refreshUi();
+                })
+                .show();
+    }
+
+    private void showShareWakeCodeDialog() {
+        String endpoint = UnifiedPushStore.endpoint(this);
+        if (!WakeProtocol.isValidEndpointUrl(endpoint)) {
+            setStatus("Waiting for distributor endpoint. Try again in a moment.");
+            refreshUi();
+            return;
+        }
+        String code = WakeProtocol.encodeInvite(new WakeProtocol.WakeInvite(
+                WakeProtocol.VERSION,
+                DeviceIdentity.getHiveId(this),
+                endpoint,
+                UnifiedPushStore.getOrCreateSecret(this),
+                "",
+                TcpControlTransport.DEFAULT_PORT));
+        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(ClipData.newPlainText("Hive Wake Code", code));
+        }
+        TextView body = new TextView(this);
+        body.setText(code);
+        body.setTextSize(11);
+        body.setTypeface(Typeface.MONOSPACE);
+        body.setTextIsSelectable(true);
+        body.setPadding(dp(20), dp(12), dp(20), dp(8));
+        new AlertDialog.Builder(this)
+                .setTitle("Wake Code Copied")
+                .setMessage("Paste this code once into Phone A's 'Wake Peer' dialog. It lets only Phone A wake this phone (rotate secret anytime to revoke).")
+                .setView(body)
+                .setPositiveButton("Copy Again", (d, w) -> {
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText("Hive Wake Code", code));
+                        setStatus("Wake Code copied to clipboard.");
+                    }
+                })
+                .setNegativeButton("Done", null)
+                .show();
     }
 
     private void setStatus(String text) {

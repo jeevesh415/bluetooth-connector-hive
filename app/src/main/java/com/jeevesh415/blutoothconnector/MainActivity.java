@@ -28,6 +28,8 @@ import com.jeevesh415.blutoothconnector.media.RtcIceConfig;
 import com.jeevesh415.blutoothconnector.protocol.Frame;
 import com.jeevesh415.blutoothconnector.protocol.Protocol;
 import com.jeevesh415.blutoothconnector.protocol.ReliableCommandClient;
+import com.jeevesh415.blutoothconnector.push.UnifiedPushStore;
+import com.jeevesh415.blutoothconnector.push.WakeProtocol;
 import com.jeevesh415.blutoothconnector.transport.DeviceSession;
 import com.jeevesh415.blutoothconnector.transport.MultiDeviceManager;
 import com.jeevesh415.blutoothconnector.transport.TcpControlTransport;
@@ -495,6 +497,15 @@ public final class MainActivity extends Activity {
                         HiveUi.VIOLET, v -> showTurnRelayDialog()),
                 50);
         root.addView(remoteRow);
+
+        addGap(root, 8);
+        LinearLayout wakeChip = HiveUi.pillChip(
+                this, R.drawable.ic_bell, "Wake Peer (UnifiedPush)",
+                HiveUi.AMBER, v -> {
+                    if (!requireControllerAccess()) return;
+                    showWakePeerDialog();
+                });
+        root.addView(wakeChip, new LinearLayout.LayoutParams(-1, dp(50)));
 
         addGap(root, 12);
 
@@ -2153,6 +2164,125 @@ public final class MainActivity extends Activity {
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
+    }
+
+    private void showWakePeerDialog() {
+        if (isFinishing() || isDestroyed()) return;
+        java.util.List<WakeProtocol.WakeInvite> saved = UnifiedPushStore.listPeerInvites(this);
+
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(dp(20), dp(12), dp(20), dp(4));
+
+        TextView note = new TextView(this);
+        note.setText("Paste Phone B's Wake Code once (from Access → Wake-Up). Only a tiny wake knock travels over UnifiedPush; all data stays direct P2P.");
+        note.setTextSize(12);
+        note.setPadding(0, 0, 0, dp(8));
+        wrap.addView(note);
+
+        final android.widget.EditText inviteInput = new android.widget.EditText(this);
+        inviteInput.setHint("Paste Phone B Wake Code JSON");
+        inviteInput.setMaxLines(3);
+        if (!saved.isEmpty()) {
+            inviteInput.setText(WakeProtocol.encodeInvite(saved.get(0)));
+        }
+        wrap.addView(inviteInput);
+
+        final android.widget.EditText callbackInput = new android.widget.EditText(this);
+        callbackInput.setHint("Optional: my IP/Tailscale host for direct dial-back");
+        callbackInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_URI);
+        wrap.addView(callbackInput);
+
+        final String[] mediaOptions = {"none", "camera", "mic", "screen"};
+        final String[] mediaLabels = {
+            "Connect (auto-wake)",
+            "Camera (tap on Phone B)",
+            "Microphone (tap on Phone B)",
+            "Screen Share (tap on Phone B)"
+        };
+        final android.widget.Spinner mediaSpinner = new android.widget.Spinner(this);
+        android.widget.ArrayAdapter<String> adapter = new android.widget.ArrayAdapter<>(
+                this, android.R.layout.simple_spinner_dropdown_item, mediaLabels);
+        mediaSpinner.setAdapter(adapter);
+        wrap.addView(mediaSpinner);
+
+        android.app.AlertDialog.Builder builder = new android.app.AlertDialog.Builder(this)
+                .setTitle("Wake Peer (UnifiedPush)")
+                .setView(wrap)
+                .setPositiveButton("Wake Now", (d, w) -> {
+                    String rawInvite = inviteInput.getText() == null ? "" : inviteInput.getText().toString();
+                    String callbackHost = callbackInput.getText() == null ? "" : callbackInput.getText().toString().trim();
+                    int idx = Math.max(0, Math.min(mediaOptions.length - 1, mediaSpinner.getSelectedItemPosition()));
+                    String media = mediaOptions[idx];
+                    WakeProtocol.WakeInvite invite;
+                    try {
+                        invite = WakeProtocol.parseInvite(rawInvite);
+                        UnifiedPushStore.savePeerInvite(this, invite);
+                    } catch (Exception error) {
+                        updateStatus("Invalid Wake Code: " + safeError(error));
+                        return;
+                    }
+                    if (!callbackHost.isEmpty() && !TcpControlTransport.isValidHost(callbackHost)) {
+                        updateStatus("Invalid callback host.");
+                        return;
+                    }
+                    sendWakeKnockAsync(invite, callbackHost, media);
+                })
+                .setNegativeButton("Close", null);
+
+        if (saved.size() > 1) {
+            builder.setNeutralButton("Saved (" + saved.size() + ")", (d, w) -> {
+                String[] names = new String[saved.size()];
+                for (int i = 0; i < saved.size(); i++) names[i] = saved.get(i).deviceId;
+                new android.app.AlertDialog.Builder(this)
+                        .setTitle("Select Saved Peer")
+                        .setItems(names, (d2, which) -> {
+                            WakeProtocol.WakeInvite picked = saved.get(which);
+                            sendWakeKnockAsync(picked, "", "none");
+                        })
+                        .setNegativeButton("Cancel", null)
+                        .show();
+            });
+        }
+        builder.show();
+    }
+
+    private void sendWakeKnockAsync(
+            WakeProtocol.WakeInvite invite, String callbackHost, String media) {
+        final String myId = DeviceIdentity.getHiveId(this);
+        final ConnectionService localService = service;
+        final int callbackPort = (!callbackHost.isEmpty() && localService != null && localService.isTcpListening())
+                ? localService.tcpPort()
+                : TcpControlTransport.DEFAULT_PORT;
+        updateStatus("Sending wake knock to " + invite.deviceId + "…");
+        Thread t = new Thread(() -> {
+            WakeProtocol.SendResult res;
+            try {
+                byte[] knock = WakeProtocol.createKnock(
+                        invite.secretBase64Url,
+                        myId,
+                        callbackHost,
+                        callbackHost.isEmpty() ? 0 : callbackPort,
+                        media,
+                        System.currentTimeMillis());
+                res = WakeProtocol.sendKnock(invite, knock);
+            } catch (Exception error) {
+                res = new WakeProtocol.SendResult(0, safeError(error));
+            }
+            final WakeProtocol.SendResult finalRes = res;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (finalRes.isOk()) {
+                    updateStatus("● Wake sent to " + invite.deviceId
+                            + " (HTTP " + finalRes.httpStatus + ") — waiting for peer…");
+                } else {
+                    updateStatus("Wake failed for " + invite.deviceId + ": " + finalRes.message);
+                }
+            });
+        }, "hive-wake-send");
+        t.setDaemon(true);
+        t.start();
     }
 
     private static int parsePort(String raw) {

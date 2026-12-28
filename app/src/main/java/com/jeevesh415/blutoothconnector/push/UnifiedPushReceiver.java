@@ -1,0 +1,174 @@
+package com.jeevesh415.blutoothconnector.push;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.os.Build;
+
+import com.jeevesh415.blutoothconnector.ConnectionService;
+import com.jeevesh415.blutoothconnector.MainActivity;
+
+import java.util.UUID;
+
+/**
+ * Receives UnifiedPush AND_3.1.0 broadcasts from the user's chosen distributor
+ * (e.g. ntfy or NextPush). Validates connection token, sends MESSAGE_ACK per spec,
+ * verifies HMAC-SHA256 + timestamp + replay nonce, and starts a bounded wake session
+ * on ConnectionService.
+ *
+ * Media requests (camera/mic/screen) always post a visible tap-to-open notification
+ * to satisfy Android 14+ while-in-use privacy requirements legally.
+ */
+public final class UnifiedPushReceiver extends BroadcastReceiver {
+    private static final String WAKE_CHANNEL = "wake_alerts";
+    private static final int WAKE_NOTIFICATION_ID = 19;
+
+    @Override public void onReceive(Context context, Intent intent) {
+        if (context == null || intent == null) return;
+        String action = intent.getAction();
+        if (action == null) return;
+
+        String expectedToken = UnifiedPushStore.connectionToken(context);
+        String distributorPkg = UnifiedPushStore.distributorPackage(context);
+        String incomingToken = intent.getStringExtra(UnifiedPushClient.EXTRA_TOKEN);
+        if (expectedToken.isEmpty() || !expectedToken.equals(incomingToken)) {
+            return;
+        }
+
+        String msgId = intent.getStringExtra(UnifiedPushClient.EXTRA_MESSAGE_ID);
+
+        if (UnifiedPushClient.ACTION_NEW_ENDPOINT.equals(action)) {
+            String endpoint = intent.getStringExtra(UnifiedPushClient.EXTRA_ENDPOINT);
+            if (msgId != null && !msgId.isEmpty()) {
+                UnifiedPushClient.acknowledge(context, distributorPkg, incomingToken, msgId);
+            }
+            if (WakeProtocol.isValidEndpointUrl(endpoint)) {
+                UnifiedPushStore.setEndpoint(context, endpoint);
+                UnifiedPushStore.setLastStatus(context, "Ready (" + distributorPkg + ")");
+            } else {
+                UnifiedPushStore.setLastStatus(context, "Rejected invalid endpoint URL");
+            }
+            return;
+        }
+
+        if (UnifiedPushClient.ACTION_UNREGISTERED.equals(action)) {
+            String nextDistributor = intent.getStringExtra(UnifiedPushClient.EXTRA_USE_DISTRIBUTOR);
+            UnifiedPushStore.clearRegistration(context);
+            if (nextDistributor != null && !nextDistributor.trim().isEmpty()
+                    && !nextDistributor.trim().equals(distributorPkg)) {
+                try {
+                    UnifiedPushClient.register(context, nextDistributor.trim());
+                } catch (Exception ignored) {
+                    UnifiedPushStore.setLastStatus(context, "Unregistered by distributor");
+                }
+            } else {
+                UnifiedPushStore.setLastStatus(context, "Unregistered by distributor");
+            }
+            return;
+        }
+
+        if (UnifiedPushClient.ACTION_REGISTRATION_FAILED.equals(action)) {
+            if (WakeProtocol.isValidEndpointUrl(UnifiedPushStore.endpoint(context))) {
+                return;
+            }
+            String reason = intent.getStringExtra(UnifiedPushClient.EXTRA_REASON);
+            String safeReason = (reason == null || reason.isEmpty()) ? "UNKNOWN" : reason;
+            // Per AND_3.1.0, rotate token before retrying after registration failure.
+            UnifiedPushStore.setEndpoint(context, "");
+            UnifiedPushStore.setConnectionToken(context, UUID.randomUUID().toString());
+            UnifiedPushStore.setLastStatus(context, "Failed: " + safeReason);
+            return;
+        }
+
+        if (UnifiedPushClient.ACTION_TEMP_UNAVAILABLE.equals(action)) {
+            UnifiedPushStore.setLastStatus(context, "Push server temporarily unavailable");
+            return;
+        }
+
+        if (UnifiedPushClient.ACTION_MESSAGE.equals(action)) {
+            if (msgId != null && !msgId.isEmpty()) {
+                UnifiedPushClient.acknowledge(context, distributorPkg, incomingToken, msgId);
+            }
+            byte[] payload = intent.getByteArrayExtra(UnifiedPushClient.EXTRA_BYTES_MESSAGE);
+            String secret = UnifiedPushStore.getOrCreateSecret(context);
+            long nowMs = System.currentTimeMillis();
+            WakeProtocol.KnockPayload knock = WakeProtocol.verifyKnock(
+                    payload, secret, nowMs, UnifiedPushStore.REPLAY_CACHE);
+            if (knock == null) {
+                return;
+            }
+            UnifiedPushStore.recordWake(context, nowMs);
+            UnifiedPushStore.setLastStatus(context, "Woken by " + knock.fromId);
+            handleValidWake(context, knock);
+        }
+    }
+
+    private static void handleValidWake(Context context, WakeProtocol.KnockPayload knock) {
+        Intent serviceIntent = new Intent(context, ConnectionService.class)
+                .setAction(ConnectionService.ACTION_WAKE_SESSION)
+                .putExtra(ConnectionService.EXTRA_WAKE_FROM_ID, knock.fromId)
+                .putExtra(ConnectionService.EXTRA_WAKE_HOST, knock.host)
+                .putExtra(ConnectionService.EXTRA_WAKE_PORT, knock.port)
+                .putExtra(ConnectionService.EXTRA_WAKE_MEDIA, knock.media);
+
+        boolean started = false;
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                context.startForegroundService(serviceIntent);
+            } else {
+                context.startService(serviceIntent);
+            }
+            started = true;
+        } catch (Exception ignored) {
+            started = false;
+        }
+
+        boolean needsUserTap = !"none".equals(knock.media) || !started;
+        if (needsUserTap) {
+            postWakeNotification(context, knock, started);
+        }
+    }
+
+    private static void postWakeNotification(
+            Context context, WakeProtocol.KnockPayload knock, boolean serviceStarted) {
+        NotificationManager nm = context.getSystemService(NotificationManager.class);
+        if (nm == null) return;
+        if (Build.VERSION.SDK_INT >= 26) {
+            nm.createNotificationChannel(new NotificationChannel(
+                    WAKE_CHANNEL,
+                    "Incoming wake requests",
+                    NotificationManager.IMPORTANCE_HIGH));
+        }
+        String label;
+        if ("camera".equals(knock.media)) label = "requests camera — tap to open";
+        else if ("mic".equals(knock.media)) label = "requests microphone — tap to open";
+        else if ("screen".equals(knock.media)) label = "requests screen share — tap to open";
+        else label = serviceStarted
+                ? "is connecting — tap to view"
+                : "wants to connect — tap to open Hive";
+
+        Intent open = new Intent(context, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent pi = PendingIntent.getActivity(
+                context,
+                WAKE_NOTIFICATION_ID,
+                open,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                ? new Notification.Builder(context, WAKE_CHANNEL)
+                : new Notification.Builder(context);
+        b.setContentTitle("Hive Wake • " + knock.fromId)
+                .setContentText(label)
+                .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+                .setAutoCancel(true)
+                .setContentIntent(pi);
+        try {
+            nm.notify(WAKE_NOTIFICATION_ID, b.build());
+        } catch (Exception ignored) {}
+    }
+}

@@ -63,6 +63,14 @@ public final class ConnectionService extends Service {
             "com.jeevesh415.blutoothconnector.ACTION_START_STANDBY";
     public static final String ACTION_STOP_STANDBY =
             "com.jeevesh415.blutoothconnector.ACTION_STOP_STANDBY";
+    public static final String ACTION_WAKE_SESSION =
+            "com.jeevesh415.blutoothconnector.ACTION_WAKE_SESSION";
+    public static final String EXTRA_WAKE_FROM_ID = "wake_from_id";
+    public static final String EXTRA_WAKE_HOST = "wake_host";
+    public static final String EXTRA_WAKE_PORT = "wake_port";
+    public static final String EXTRA_WAKE_MEDIA = "wake_media";
+    private static final long WAKE_IDLE_TIMEOUT_MS = 90_000L;
+    private static final long WAKE_DISCONNECT_GRACE_MS = 15_000L;
     private static final String CHANNEL = "connection";
     private static final int NOTIFICATION_ID = 7;
     private static final int COMMAND_WORKERS = 4;
@@ -101,6 +109,18 @@ public final class ConnectionService extends Service {
     private volatile String lastTcpError;
     private volatile String lastServiceError;
     private volatile boolean standbyActive;
+    private volatile boolean wakeSessionActive;
+    private final android.os.Handler wakeHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable wakeStopRunnable = () -> {
+        MultiDeviceManager mgr = peers;
+        boolean hasPeers = mgr != null && !mgr.sessions().isEmpty();
+        if (!standbyActive && !hasAnyActiveMediaShare() && !hasPeers) {
+            wakeSessionActive = false;
+            stopForegroundCompat();
+            stopSelf();
+        }
+    };
     private final java.util.Set<String> activeScreenPeers =
             java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final java.util.Set<String> activeCameraPeers =
@@ -326,7 +346,7 @@ public final class ConnectionService extends Service {
     }
 
     private void syncForegroundServiceType() {
-        if (!hasAnyActiveMediaShare() && !standbyActive) {
+        if (!hasAnyActiveMediaShare() && !standbyActive && !wakeSessionActive) {
             stopForegroundCompat();
             return;
         }
@@ -505,6 +525,7 @@ public final class ConnectionService extends Service {
                 adapter,
                 new MultiDeviceManager.Listener() {
                     @Override public void onConnected(DeviceSession session) {
+                        wakeHandler.removeCallbacks(wakeStopRunnable);
                         // Capabilities are withheld until the signed handshake completes.
                     }
 
@@ -520,6 +541,13 @@ public final class ConnectionService extends Service {
                             localRtc.stop(session.address());
                         }
                         clearPeerMediaState(session.address());
+                        if (wakeSessionActive && !standbyActive && !hasAnyActiveMediaShare()) {
+                            MultiDeviceManager mgr = peers;
+                            if (mgr == null || mgr.sessions().isEmpty()) {
+                                wakeHandler.removeCallbacks(wakeStopRunnable);
+                                wakeHandler.postDelayed(wakeStopRunnable, WAKE_DISCONNECT_GRACE_MS);
+                            }
+                        }
                     }
 
                     @Override public void onConnectError(
@@ -1053,6 +1081,8 @@ public final class ConnectionService extends Service {
             contentText = "Screen/camera sharing is active";
         } else if (sharingAudio) {
             contentText = "Microphone sharing is active";
+        } else if (wakeSessionActive && !standbyActive) {
+            contentText = "Wake session active • auto-stops when idle";
         } else {
             contentText = "Multi-device connection service is active";
         }
@@ -1179,6 +1209,8 @@ public final class ConnectionService extends Service {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_STOP_SHARING.equals(action)) {
             stopAllActiveShares();
+            wakeSessionActive = false;
+            wakeHandler.removeCallbacks(wakeStopRunnable);
             if (!standbyActive && !PermissionsPrefs.isStandbyEnabled(this)) {
                 stopForegroundCompat();
                 stopSelf();
@@ -1189,12 +1221,37 @@ public final class ConnectionService extends Service {
         if (ACTION_STOP_STANDBY.equals(action)) {
             PermissionsPrefs.setStandbyEnabled(this, false);
             standbyActive = false;
-            if (!hasAnyActiveMediaShare()) {
+            if (!hasAnyActiveMediaShare() && !wakeSessionActive) {
                 stopForegroundCompat();
                 stopSelf();
             } else {
                 syncForegroundServiceTypeSafe();
             }
+            return START_NOT_STICKY;
+        }
+        if (ACTION_WAKE_SESSION.equals(action)) {
+            wakeSessionActive = true;
+            syncForegroundServiceTypeSafe();
+            registerBluetoothStateMonitor();
+            final String wakeHost = intent.getStringExtra(EXTRA_WAKE_HOST);
+            final int wakePort = intent.getIntExtra(EXTRA_WAKE_PORT, 0);
+            commandExecutor.execute(() -> {
+                ensureReceiverListening();
+                if (!isTcpListening()) {
+                    try {
+                        startTcpReceiver(com.jeevesh415.blutoothconnector.transport.TcpControlTransport.DEFAULT_PORT);
+                    } catch (Exception ignored) {}
+                }
+                if (wakeHost != null && !wakeHost.isEmpty()
+                        && wakePort >= 1 && wakePort <= 65535
+                        && com.jeevesh415.blutoothconnector.transport.TcpControlTransport.isValidHost(wakeHost)) {
+                    try {
+                        connectTcp(wakeHost, wakePort);
+                    } catch (Exception ignored) {}
+                }
+            });
+            wakeHandler.removeCallbacks(wakeStopRunnable);
+            wakeHandler.postDelayed(wakeStopRunnable, WAKE_IDLE_TIMEOUT_MS);
             return START_NOT_STICKY;
         }
         boolean wantStandby = ACTION_START_STANDBY.equals(action)
@@ -1206,7 +1263,7 @@ public final class ConnectionService extends Service {
             commandExecutor.execute(this::ensureReceiverListening);
             return START_STICKY;
         }
-        if (!hasAnyActiveMediaShare()) {
+        if (!hasAnyActiveMediaShare() && !wakeSessionActive) {
             stopForegroundCompat();
             stopSelf();
         }
@@ -1214,6 +1271,7 @@ public final class ConnectionService extends Service {
     }
 
     @Override public void onDestroy() {
+        wakeHandler.removeCallbacks(wakeStopRunnable);
         commandExecutor.shutdownNow();
         registry.closeAll();
         if (rtc != null) rtc.close();
