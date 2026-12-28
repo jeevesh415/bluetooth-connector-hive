@@ -253,7 +253,13 @@ public final class MultipathFileTransfer {
             }
         }
 
-        int baseWorkers = Math.max(1, candidates.size() * 2);
+        int bdpWorkers = 1;
+        for (Candidate candidate : candidates) {
+            int rec = scheduler.path(candidate.pathId, candidate.endpoint.transport)
+                    .recommendedWindow(CHUNK, 1, MAX_WORKERS);
+            bdpWorkers = Math.max(bdpWorkers, rec);
+        }
+        int baseWorkers = Math.max(candidates.size() * 2, bdpWorkers);
         int scaledWorkers = (int) Math.max(1, Math.round(baseWorkers * windowScale));
         int workers = Math.min(
                 MAX_WORKERS,
@@ -266,7 +272,8 @@ public final class MultipathFileTransfer {
         int inFlight = 0;
         long total = 0;
 
-        try {
+        try (RandomAccessFile sharedSource = new RandomAccessFile(file, "r");
+             FileChannel sharedChannel = sharedSource.getChannel()) {
             while (nextChunk < chunkCount
                     && inFlight < workers) {
                 submitChunk(
@@ -274,6 +281,8 @@ public final class MultipathFileTransfer {
                         scheduler,
                         candidates,
                         file,
+                        sharedChannel,
+                        initialFileSize,
                         transferId,
                         hash,
                         nextChunk++,
@@ -320,6 +329,8 @@ public final class MultipathFileTransfer {
                             scheduler,
                             candidates,
                             file,
+                            sharedChannel,
+                            initialFileSize,
                             transferId,
                             hash,
                             nextChunk++,
@@ -329,11 +340,14 @@ public final class MultipathFileTransfer {
                 }
             }
 
-            if (total != file.length()) {
+            if (file.length() != initialFileSize || file.lastModified() != initialLastModified) {
+                throw new java.io.IOException("Source file changed during multipath transfer");
+            }
+            if (total != initialFileSize) {
                 throw new java.io.IOException(
                         "Multipath byte count mismatch: "
                                 + total + "/"
-                                + file.length());
+                                + initialFileSize);
             }
 
             return total;
@@ -411,6 +425,8 @@ public final class MultipathFileTransfer {
             SpectralPathScheduler scheduler,
             List<Candidate> candidates,
             File file,
+            FileChannel sharedChannel,
+            long initialFileSize,
             String transferId,
             byte[] hash,
             int index,
@@ -427,7 +443,7 @@ public final class MultipathFileTransfer {
             long length =
                     Math.min(
                             CHUNK,
-                            file.length() - offset);
+                            initialFileSize - offset);
             long started =
                     System.nanoTime();
 
@@ -435,6 +451,8 @@ public final class MultipathFileTransfer {
                 ChunkTransferResult sent =
                         sendChunk(
                                 file,
+                                sharedChannel,
+                                initialFileSize,
                                 candidate,
                                 scheduler,
                                 candidates,
@@ -502,6 +520,8 @@ public final class MultipathFileTransfer {
 
     private static ChunkTransferResult sendChunk(
             File file,
+            FileChannel sharedChannel,
+            long initialFileSize,
             Candidate initialCandidate,
             SpectralPathScheduler scheduler,
             List<Candidate> candidates,
@@ -523,6 +543,8 @@ public final class MultipathFileTransfer {
                 long sent =
                         sendChunkOnce(
                                 file,
+                                sharedChannel,
+                                initialFileSize,
                                 candidate,
                                 transferId,
                                 hash,
@@ -644,6 +666,8 @@ public final class MultipathFileTransfer {
 
     private static long sendChunkOnce(
             File file,
+            FileChannel sharedChannel,
+            long initialFileSize,
             Candidate candidate,
             String transferId,
             byte[] hash,
@@ -667,7 +691,7 @@ public final class MultipathFileTransfer {
         byte[] aad =
                 MultipathCrypto.descriptor(
                         transferId,
-                        file.length(),
+                        initialFileSize,
                         offset,
                         length,
                         hash,
@@ -680,7 +704,7 @@ public final class MultipathFileTransfer {
                 MultipathCrypto.authorizationTag(
                         token,
                         transferId,
-                        file.length(),
+                        initialFileSize,
                         offset,
                         length,
                         hash,
@@ -713,7 +737,8 @@ public final class MultipathFileTransfer {
 
             DataOutputStream out =
                     new DataOutputStream(
-                            closeable.getOutputStream());
+                            new java.io.BufferedOutputStream(
+                                    closeable.getOutputStream(), 64 * 1024));
             DataInputStream in =
                     new DataInputStream(
                             closeable.getInputStream());
@@ -722,7 +747,7 @@ public final class MultipathFileTransfer {
                     out,
                     authorizationTag,
                     transferId,
-                    file.length(),
+                    initialFileSize,
                     offset,
                     length,
                     hash,
@@ -733,25 +758,19 @@ public final class MultipathFileTransfer {
 
             byte[] plaintext =
                     new byte[(int) length];
-            try (RandomAccessFile source =
-                         new RandomAccessFile(
-                                 file, "r");
-                 FileChannel channel =
-                         source.getChannel()) {
-                ByteBuffer buffer =
-                        ByteBuffer.wrap(plaintext);
-                long position = offset;
+            ByteBuffer buffer =
+                    ByteBuffer.wrap(plaintext);
+            long position = offset;
 
-                while (buffer.hasRemaining()) {
-                    int n = channel.read(
-                            buffer, position);
-                    if (n < 0) {
-                        throw new EOFException(
-                                "Unexpected file EOF");
-                    }
-                    if (n == 0) continue;
-                    position += n;
+            while (buffer.hasRemaining()) {
+                int n = sharedChannel.read(
+                        buffer, position);
+                if (n < 0) {
+                    throw new EOFException(
+                            "Unexpected file EOF");
                 }
+                if (n == 0) continue;
+                position += n;
             }
 
             byte[] ciphertext =

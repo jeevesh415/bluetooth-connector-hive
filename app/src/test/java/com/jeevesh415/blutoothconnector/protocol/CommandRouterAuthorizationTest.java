@@ -25,5 +25,16 @@ public final class CommandRouterAuthorizationTest {
         assertFalse(RemoteControlAuthorization.isAuthorized(
                 null,
                 "AA:BB:CC:DD:EE:FF"));
+        assertFalse(com.jeevesh415.blutoothconnector.control.BulkTransferAuthorization.isAuthorized(
+                null,
+                "ip:100.64.1.2:47823"));
+    }
+
+    @Test public void transferFilesRequiresBothExplicitAndBulkAuthorization() {
+        com.jeevesh415.blutoothconnector.capability.Capability files =
+                new com.jeevesh415.blutoothconnector.capability.TransferFilesCapability(
+                        new android.app.Application());
+        assertTrue(files.requiresExplicitAuthorization());
+        assertTrue(files.requiresBulkAuthorization());
     }
 }

@@ -16,6 +16,14 @@ public interface Capability {
         return false;
     }
 
+    /**
+     * Capabilities that inspect or mutate transferred files must additionally
+     * require explicit bulk-transfer authorization from the peer owner.
+     */
+    default boolean requiresBulkAuthorization() {
+        return false;
+    }
+
     /** Release any registered OS listeners, callbacks, or worker threads. */
     default void close() {}
 }

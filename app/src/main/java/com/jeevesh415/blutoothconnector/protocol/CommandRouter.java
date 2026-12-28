@@ -82,6 +82,13 @@ public final class CommandRouter {
             return error(command, "AUTHORIZATION_REQUIRED",
                     "Peer is not explicitly authorized for this capability");
         }
+        if (capability.requiresBulkAuthorization()
+                && (context == null
+                    || !com.jeevesh415.blutoothconnector.control.BulkTransferAuthorization
+                        .isAuthorized(context, scope))) {
+            return error(command, "BULK_AUTHORIZATION_REQUIRED",
+                    "Peer is not explicitly authorized for file transfer management");
+        }
 
         // Length-prefixed scope + requestId key prevents delimiter collisions across peers.
         String cacheKey = scope.length() + ":" + scope + ":" + requestId.length() + ":" + requestId;

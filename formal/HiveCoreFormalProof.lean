@@ -12,9 +12,18 @@
     4. BDP In-Flight Window Bounding (`math.rs` / `HiveCoreBridge.java`)
     5. Persistent 12-Digit Hive Device Identity (`identity.rs` / `DeviceIdentity.java`)
     6. Adaptive FEC Parity Bound (`math.rs`)
-    7. Complete Hive Subsystem Coverage Inventory
+    7. Mutual Fresh-Nonce Cross-Reconnect Handshake (`protocol.rs` / `hive-agent`)
+    8. OAuth 2.0 PKCE Single-Use Authorization Code (`hive-mcp/src/oauth.rs`)
+    9. Photon / EM-Spectrum Shannon-Hartley Capacity Monotonicity (`photon.rs`)
+   10. Remote Camera2 Authorization Gate (`ConnectionService` / `RtcPeerManager`)
+   11. Coordinator Safety Shield (`policy.rs` / `CoordinatorTypes.java`)
+   12. Dual Authorization Gate for `files.manage` (`TransferFilesCapability` / `CommandRouter`)
+   13. Transparent Share Notification & Stop-Sharing State Machine (`ConnectionService`)
+   14. Complete Hive Subsystem Coverage Inventory (24 components)
 
   No `sorry`, no custom axioms, no Mathlib dependency — pure Lean 4 core.
+  Note: Lean proves properties of the modeled specification invariants, not
+  Android OS kernel, JVM bytecode, or radio hardware behavior.
 -/
 
 namespace HiveCoreFormal
@@ -342,7 +351,64 @@ theorem camera_op_requires_all_guards (auth perm sid : Bool)
     auth = true ∧ perm = true ∧ sid = true := by
   cases auth <;> cases perm <;> cases sid <;> simp [cameraOpAllowed] at h ⊢
 
-/-! ## 11. Complete Hive Subsystem Coverage Inventory -/
+/-! ## 11. Coordinator Safety Shield (`policy.rs` / `CoordinatorTypes.java`) -/
+
+def shieldWeight (reportedUp suspectedDead : Bool) (rawWeight : Nat) : Nat :=
+  if reportedUp && !suspectedDead then rawWeight else 0
+
+theorem shield_blocks_down_link (dead : Bool) (w : Nat) :
+    shieldWeight false dead w = 0 := by
+  simp [shieldWeight]
+
+theorem shield_blocks_suspected_dead_link (up : Bool) (w : Nat) :
+    shieldWeight up true w = 0 := by
+  cases up <;> simp [shieldWeight]
+
+def shieldControlFallback (l0 l1 l2 l3 : Bool) (chosen : Nat) : Nat :=
+  if !(l0 || l1 || l2 || l3) then 0 else chosen
+
+theorem shield_total_blackout_forces_bt_fallback (chosen : Nat) :
+    shieldControlFallback false false false false chosen = 0 := by
+  simp [shieldControlFallback]
+
+/-! ## 12. Dual Authorization Gate for File Management (`TransferFilesCapability` / `CommandRouter`) -/
+
+def filesManageAllowed (remoteAuthorized bulkAuthorized : Bool) : Bool :=
+  remoteAuthorized && bulkAuthorized
+
+theorem files_manage_requires_both_consents (r b : Bool)
+    (h : filesManageAllowed r b = true) :
+    r = true ∧ b = true := by
+  cases r <;> cases b <;> simp [filesManageAllowed] at h ⊢
+
+/-! ## 13. Transparent Share Notification & Stop-Sharing State Machine (`ConnectionService`) -/
+
+structure ShareState where
+  screenOrCamActive : Bool
+  audioActive : Bool
+deriving DecidableEq, Repr
+
+def notificationShowsStopButton (s : ShareState) : Bool :=
+  s.screenOrCamActive || s.audioActive
+
+def stopAllShares (_ : ShareState) : ShareState :=
+  { screenOrCamActive := false, audioActive := false }
+
+theorem active_mic_always_exposes_stop_button (sc : Bool) :
+    notificationShowsStopButton { screenOrCamActive := sc, audioActive := true } = true := by
+  simp [notificationShowsStopButton]
+
+theorem active_screen_always_exposes_stop_button (au : Bool) :
+    notificationShowsStopButton { screenOrCamActive := true, audioActive := au } = true := by
+  simp [notificationShowsStopButton]
+
+theorem stop_all_shares_clears_all_flags (s : ShareState) :
+    (stopAllShares s).screenOrCamActive = false ∧
+    (stopAllShares s).audioActive = false ∧
+    notificationShowsStopButton (stopAllShares s) = false := by
+  simp [stopAllShares, notificationShowsStopButton]
+
+/-! ## 14. Complete Hive Subsystem Coverage Inventory -/
 
 inductive HiveComponent where
   | hiveCoreMath
@@ -355,6 +421,7 @@ inductive HiveComponent where
   | hiveCoreDiscovery
   | hiveCoreIdentity
   | hiveCoreAccess
+  | hiveCorePolicy
   | hiveAgentDesktop
   | hiveMcpServer
   | hiveMcpOauthPkce
@@ -364,9 +431,13 @@ inductive HiveComponent where
   | androidCoreBridge
   | androidCameraEngine
   | androidHiveDashboard
+  | androidCoordinatorLayer
+  | androidTcpControl
+  | androidRtcIceConfig
+  | androidAirMirrorUi
 deriving DecidableEq, Repr
 
-def componentCount : Nat := 19
+def componentCount : Nat := 24
 
 theorem hive_component_inventory_nonempty : componentCount > 0 := by
   decide

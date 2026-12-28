@@ -77,41 +77,59 @@ public final class SpectralPathScheduler {
             int n = values.size();
             if (n < 6) return 0.0;
 
-            Double[] x = values.toArray(new Double[0]);
+            double[] x = new double[n];
             double mean = 0.0;
-            for (double v : x) mean += v;
+            int idx = 0;
+            for (Double raw : values) {
+                if (raw == null || !Double.isFinite(raw)) return 0.0;
+                x[idx++] = raw;
+                mean += raw;
+            }
             mean /= n;
+            if (!Double.isFinite(mean)) return 0.0;
 
+            double maxAbs = 0.0;
+            for (double v : x) {
+                maxAbs = Math.max(maxAbs, Math.abs(v - mean));
+            }
+            if (maxAbs <= 1e-18 || !Double.isFinite(maxAbs)) return 0.0;
+
+            // Normalize by maxAbs so extreme rates (e.g. 1e200) never overflow mag2 to Inf/NaN.
             double denom = n - 1;
             double[] windowed = new double[n];
             for (int t = 0; t < n; t++) {
                 double w = 0.5 * (1.0 - Math.cos(2.0 * Math.PI * t / denom));
-                windowed[t] = (x[t] - mean) * w;
+                windowed[t] = ((x[t] - mean) / maxAbs) * w;
             }
 
             int maxBin = n / 2;
             if (maxBin <= 2) return 0.0;
-            int highStart = Math.max(2, maxBin / 2);
+            int highStart = (maxBin / 2) + 1;
 
+            double invN2 = 1.0 / ((double) n * n);
             double total = 0.0;
             double high = 0.0;
 
             for (int k = 1; k <= maxBin; k++) {
-                double re = 0.0;
-                double im = 0.0;
-                double step = 2.0 * Math.PI * k / n;
-                for (int t = 0; t < n; t++) {
-                    double angle = step * t;
-                    re += windowed[t] * Math.cos(angle);
-                    im -= windowed[t] * Math.sin(angle);
+                double omega = 2.0 * Math.PI * k / n;
+                double coeff = 2.0 * Math.cos(omega);
+                double sPrev = 0.0;
+                double sPrev2 = 0.0;
+                for (double val : windowed) {
+                    double s = val + coeff * sPrev - sPrev2;
+                    sPrev2 = sPrev;
+                    sPrev = s;
                 }
-
-                double energy = (re * re + im * im) / (n * n);
+                double mag2 = Math.max(0.0, sPrev * sPrev + sPrev2 * sPrev2 - coeff * sPrev * sPrev2);
+                double nyquistWeight = (n % 2 == 0 && k == maxBin) ? 0.5 : 1.0;
+                double energy = (nyquistWeight * mag2) * invN2;
                 total += energy;
                 if (k >= highStart) high += energy;
             }
 
-            return total <= 1e-18 ? 0.0 : Math.min(1.0, Math.max(0.0, high / total));
+            return (total <= 1e-18 || !Double.isFinite(total))
+                    ? 0.0
+                    : Math.min(1.0, Math.max(0.0, high / total));
         }
 
         public synchronized int recommendedWindow(

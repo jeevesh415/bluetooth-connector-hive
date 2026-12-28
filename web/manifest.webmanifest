@@ -1,1 +1,10 @@
-{"name":"Bluetooth Connector Hive","short_name":"Hive","start_url":".","display":"standalone","background_color":"#080c18","theme_color":"#080c18","description":"Local-first multi-device Bluetooth and Wi-Fi Hive dashboard","icons":[]}
+{
+  "name": "Bluetooth Connector Hive",
+  "short_name": "Hive",
+  "description": "Local-first multi-device controller and high-speed multipath transfer hub.",
+  "start_url": "index.html",
+  "display": "standalone",
+  "background_color": "#080c18",
+  "theme_color": "#080c18",
+  "lang": "en"
+}

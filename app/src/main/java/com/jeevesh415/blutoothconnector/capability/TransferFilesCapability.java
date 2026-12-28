@@ -27,6 +27,7 @@ public final class TransferFilesCapability implements Capability {
     @Override public String id() { return ID; }
     @Override public String version() { return "1.0"; }
     @Override public boolean requiresExplicitAuthorization() { return true; }
+    @Override public boolean requiresBulkAuthorization() { return true; }
 
     @Override public boolean canHandle(Frame command) {
         if (command == null

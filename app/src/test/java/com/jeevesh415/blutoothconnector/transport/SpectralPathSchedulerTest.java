@@ -51,4 +51,17 @@ public final class SpectralPathSchedulerTest {
         assertEquals("smooth", allocations.get(0).pathId);
         assertTrue(allocations.get(0).fraction > allocations.get(1).fraction);
     }
+
+    @Test public void extremeMagnitudeAndNonFiniteValuesStayBounded() {
+        SpectralPathScheduler scheduler = new SpectralPathScheduler();
+        SpectralPathScheduler.Path huge = scheduler.path("huge", "wifi-direct");
+        for (int i = 0; i < 32; i++) {
+            huge.observe(i % 2 == 0 ? 1e200 : 1e199, 10);
+        }
+        huge.observe(Double.NaN, Double.POSITIVE_INFINITY);
+        List<SpectralPathScheduler.Allocation> allocations = scheduler.allocate();
+        assertEquals(1, allocations.size());
+        assertTrue(Double.isFinite(allocations.get(0).fraction));
+        assertEquals(1.0, allocations.get(0).fraction, 1e-9);
+    }
 }

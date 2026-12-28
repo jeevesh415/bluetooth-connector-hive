@@ -296,20 +296,24 @@ pub fn spectral_high_freq_ratio(samples: &[f64]) -> f64 {
     }
     let high_start = (max_bin / 2) + 1;
 
+    // Use Goertzel's exact recurrence per bin (1 cos() per bin instead of N cos/sin pairs).
+    let inv_n2 = 1.0 / (n * n) as f64;
     let mut total_energy = 0.0;
     let mut high_energy = 0.0;
 
     for k in 1..=max_bin {
-        let mut re = 0.0;
-        let mut im = 0.0;
-        let step = 2.0 * PI * k as f64 / n as f64;
-        for (t, &val) in windowed.iter().enumerate() {
-            let angle = step * t as f64;
-            re += val * angle.cos();
-            im -= val * angle.sin();
+        let omega = 2.0 * PI * k as f64 / n as f64;
+        let coeff = 2.0 * omega.cos();
+        let mut s_prev = 0.0;
+        let mut s_prev2 = 0.0;
+        for &val in &windowed {
+            let s = val + coeff * s_prev - s_prev2;
+            s_prev2 = s_prev;
+            s_prev = s;
         }
+        let mag2 = s_prev * s_prev + s_prev2 * s_prev2 - coeff * s_prev * s_prev2;
         let nyquist_weight = if n % 2 == 0 && k == max_bin { 0.5 } else { 1.0 };
-        let energy = nyquist_weight * (re * re + im * im) / (n * n) as f64;
+        let energy = (nyquist_weight * mag2.max(0.0)) * inv_n2;
         total_energy += energy;
         if k >= high_start {
             high_energy += energy;

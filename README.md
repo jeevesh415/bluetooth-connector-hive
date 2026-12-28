@@ -32,13 +32,13 @@ One controller (**Phone A**, unlocked via the local **🔑 Access Code** gate) c
 
 | Path | Purpose |
 | :--- | :--- |
-| **`app/`** | Android application (`minSdk 29`, `compileSdk 36`, `targetSdk 36`, Java 17) — AirDroid-style icon-tile UI, Bluetooth RFCOMM control & BLE L2CAP bulk, Wi-Fi Direct/Aware, WebRTC screen/camera/mic (with remote `Camera2` start/switch signaling), Accessibility automation, flashlight (`device.torch`), sensors, native Rust `libhive_core.so` JNI bridge (with pure-Java fallback), and encrypted resumable multipath transfer (`BCL2` magic, version 3). |
-| **`hive-core/`** | Zero-dependency, memory-safe Rust library (`lib`, `cdylib`, `staticlib`) with streaming SHA-256/HMAC-SHA256, OS CSPRNG, mutual fresh-nonce session KDF, `HV` binary framing, replay guard, 1€ & Joseph-form Kalman filters, Hann DFT instability estimator, BDP windowing, FEC sizing, EM/photon-channel link budget physics (`photon.rs`), scheduler, and zero-dependency Android JNI exports (`jni_bridge.rs`). |
+| **`app/`** | Android application (`minSdk 29`, `compileSdk 36`, `targetSdk 36`, Java 17) — graphical AirMirror-style UI (`HiveUi.java` + 41 vector drawables), Bluetooth RFCOMM control & BLE L2CAP bulk, **IP / Tailscale TCP control plane** (`TcpControlTransport`, port `47823`), Wi-Fi Direct/Aware, WebRTC screen/camera/mic (with optional `RtcIceConfig` STUN/TURN relay and visible **Stop Sharing** action), Accessibility automation, flashlight, clipboard, ring, sensors, jailed file manager (`files.manage`, dual-authorized), `coordinator-abi-v1` telemetry layer, native Rust `libhive_core.so` JNI bridge (with pure-Java fallback), and encrypted resumable multipath transfer (`BCL2` magic, version 3). |
+| **`hive-core/`** | Zero-dependency, memory-safe Rust library (`lib`, `cdylib`, `staticlib`) with streaming SHA-256/HMAC-SHA256, OS CSPRNG, mutual fresh-nonce session KDF, `HV` binary framing, replay guard, 1€ & Joseph-form Kalman filters, Goertzel/Hann-windowed DFT instability estimator, BDP windowing, FEC sizing, EM/photon-channel link budget physics (`photon.rs`), `coordinator-abi-v1` GRU+MLP `SafetyShield` (`policy.rs`), scheduler, and zero-dependency Android JNI exports (`jni_bridge.rs`). |
 | **`hive-agent/`** | Lightweight native desktop TCP node agent speaking the `hive-core` framed protocol with mandatory mutual fresh-nonce challenge-response KDF (eliminating cross-reconnect replay), pre-alloc header validation, fatal auth/header disconnect, 32-client cap, 10 s timeouts, per-connection replay guard, and UDP `HIVE1` beacon broadcaster. |
 | **`hive-mcp/`** | Zero-dependency **Model Context Protocol (MCP 2025-03-26)** JSON-RPC 2.0 server with strict RFC 8259 parser, loopback-only default SSRF policy (`HIVE_MCP_ALLOWED_HOSTS` opt-in for LAN), bearer-token **and** RFC 7636 OAuth 2.0 PKCE (`S256`) loopback gateway auth (`--oauth-loopback 127.0.0.1:<port>`), mutual nonce client handshake, and `hive_photon_link_budget` physics tool. |
-| **`docs/`** | Architecture, protocol, multi-device, validation matrix, and engineering notes. |
-| **`formal/`** | Lean 4 formal protocol proof (`BlutoothConnectorFormalProof.lean`, `BlutoothConnectorRefinement.lean` historical snapshot) and `HiveCoreFormalProof.lean` (verified in CI with Lean 4, covering access gate, replay guard, chunk geometry, BDP/FEC bounds, 12-digit ID, mutual fresh-nonce handshake, PKCE single-use codes, Shannon monotonicity, and remote Camera2 authorization). |
-| **`web/`** | Static Hive overview page (`app/src/main/assets/web/index.html` is the in-app WebView dashboard). |
+| **`docs/`** | Architecture, frozen `COORDINATOR_ABI_V1.md`, protocol, multi-device, validation matrix, and engineering notes. |
+| **`formal/`** | Lean 4 formal protocol proof (`BlutoothConnectorFormalProof.lean`, `BlutoothConnectorRefinement.lean` historical snapshot) and `HiveCoreFormalProof.lean` (verified in CI with Lean 4, covering 24 components including access gate, replay guard, chunk geometry, BDP/FEC bounds, 12-digit ID, mutual fresh-nonce handshake, PKCE single-use codes, Shannon monotonicity, remote Camera2 auth, `SafetyShield`, `files.manage` dual auth, and transparent Stop-Sharing state machine). |
+| **`web/`** | Static Hive overview page + PWA `manifest.webmanifest` (`app/src/main/assets/web/index.html` is the in-app WebView dashboard). |
 
 ## Mathematical, Physics & Protocol Core
 
@@ -47,10 +47,11 @@ One controller (**Phone A**, unlocked via the local **🔑 Access Code** gate) c
 - **1€ Adaptive Filter (`OneEuroFilter` / `OneEuroFilter2D`)** — jitter-free steady touch with instant swipe response (ignores out-of-order timestamps & non-finite inputs).
 - **Kalman Motion Predictor (`KalmanMotion1D`)** — 2-state constant-velocity filter with Joseph-form symmetric covariance update.
 - **Aspect-Fit Homography (`ViewportMapper`)** — touch coordinate mapping across letterboxed/pillarboxed video frames.
-- **Hann-Windowed DFT Instability Estimator** — in both Rust (`hive-core`) and Android (`SpectralPathScheduler`), max-abs normalized and capped at 256 samples with `0.5` Nyquist weighting.
-- **Little's Law / BDP Window Sizer** — saturates `+inf` overflow cleanly to `max_window`.
+- **Hann-Windowed Goertzel DFT Instability Estimator** — exact parity between Rust (`hive-core`) and Android (`SpectralPathScheduler`), `max_abs`-normalized, non-finite-guarded, capped at 256 samples (Rust) / 32 samples (Java), with `0.5` Nyquist weighting.
+- **Little's Law / BDP Window Sizer** — saturates `+inf` overflow cleanly to `max_window`; wired into `MultipathFileTransfer` alongside a shared read-only `FileChannel` and 64 KiB buffered request framing.
 - **Adaptive FEC Parity Estimator (`recommended_fec_parity`)** — solves tail-bound parity shards over total block size `n = k + m` (exact parity between Rust and Java fallback).
 - **UCB1 + Softmax Multipath Scheduler (`HiveScheduler`)** — prefers fast stable links (Wi-Fi Direct / Aware) and demotes failing paths back to Bluetooth; capped at 128 tracked paths and linked to `photon::compute_link_budget`.
+- **Coordinator ABI v1 (`policy.rs` / `coordinator/`)** — frozen 44-input, 12-output, 16,332-parameter GRU+MLP ABI wrapped in deterministic `SafetyShield` with opt-in local telemetry recording (off by default, max 5 MiB).
 - **Controller Access Gate (`access.rs` / `ControllerAccessGate.java`)** — length-prefixed salted SHA-256 + 10,000-round `hive-ctrl-v2` session key KDF, monotonic lockout, and 5-attempt cap.
 - **Mutual Fresh-Nonce Handshake (`protocol.rs` / `hive-agent` / `hive-mcp`)** — every HMAC-authenticated TCP connection exchanges fresh 256-bit OS CSPRNG server & client nonces (`Challenge` → `AuthProof` → `AuthOk`) to derive a unique ephemeral session key (`HIVE-KDF-V2`), blocking cross-reconnect frame replay without persistent server sequence state.
 - **OAuth 2.0 PKCE Gateway (`hive-mcp/src/oauth.rs`)** — zero-dependency RFC 7636 `S256` authorization code + rotating refresh token store with optional RFC 8252 loopback-only HTTP server (`--oauth-loopback 127.0.0.1:<port>`). Rejects non-loopback binds and DNS-rebinding `Host` headers.
@@ -99,13 +100,16 @@ HIVE_MCP_ALLOWED_HOSTS="192.168.1.50:47821" \
 ### Honest Status: Verified vs. Hardware Required
 
 - **Verified in VM / CI:**
-  - Rust workspace (`hive-core`, `hive-agent`, `hive-mcp`): unit, photon physics, OAuth PKCE RFC 7636 Appendix B, mutual nonce cross-reconnect replay rejection, loopback TCP/UDP, and release builds.
-  - Android: Gradle unit tests (including `HiveCoreBridgeTest`), Android Lint, debug APK, and persistently signed release APK (`compileSdk 36`, `targetSdk 36`, `minSdk 29`) bundling native Rust `libhive_core.so` for `arm64-v8a`, `armeabi-v7a`, and `x86_64`.
-  - Lean 4 (`v4.34.1`): formal invariant checks (zero `sorry` / axioms) covering 19 Hive components.
+  - Rust workspace (`hive-core`, `hive-agent`, `hive-mcp`): unit, Goertzel DFT, photon physics, `coordinator-abi-v1` `SafetyShield`, OAuth PKCE RFC 7636 Appendix B, mutual nonce cross-reconnect replay rejection, loopback TCP/UDP, and release builds.
+  - Android: Gradle unit tests (including `HiveCoreBridgeTest`, `CoordinatorContractTest`, `TcpControlTransportTest`, `SpectralPathSchedulerTest`, `CommandRouterAuthorizationTest`), Android Lint, `aapt2` vector drawable checks, debug APK, and persistently signed release APK (`compileSdk 36`, `targetSdk 36`, `minSdk 29`) bundling native Rust `libhive_core.so` for `arm64-v8a`, `armeabi-v7a`, and `x86_64`.
+  - Lean 4 (`v4.34.1`): formal invariant checks (zero `sorry` / axioms) covering 24 modeled Hive components.
 - **Requires two physical Android phones to verify end-to-end:**
   - Bluetooth Classic RFCOMM pairing, discoverability, auto-reconnect across sleep/OEM battery killers, and BLE L2CAP CoC throughput.
-  - Wi-Fi Direct / Wi-Fi Aware hardware negotiation, live WebRTC screen/camera/audio streaming, Accessibility gesture dispatch, and flashlight/sensor HAL rates.
+  - Wi-Fi Direct / Wi-Fi Aware hardware negotiation, Tailscale/WireGuard/TURN live WebRTC screen/camera/mic streaming, Accessibility gesture dispatch, AirMirror UI visual layout across screen densities/Android 16–17, and flashlight/sensor HAL rates.
 - **Deployment notes / remaining external boundaries:**
+  - **TCP control plane encryption:** `TcpControlTransport` (port `47823`) performs mutual ECDSA-P256 identity authentication, TOFU pinning, and replay protection, but does **not** add TLS itself — always run it over **Tailscale / WireGuard** or a trusted LAN.
+  - **What Lean 4 proves (and doesn't):** `formal/HiveCoreFormalProof.lean` proves mathematical invariants of the abstract protocol/authorization/shield specs — it does not formally verify Android OS frameworks, JVM bytecode, or radio hardware.
+  - **Desktop `hive-agent` scope:** currently implements framed hello/capabilities/heartbeat/dryrun-control + UDP `HIVE1` beacon (64 KiB cap), not full desktop screen capture or bulk chunk serving.
   - `hive-mcp`'s OAuth 2.0 PKCE HTTP gateway is strictly **loopback-only** (RFC 8252). To expose it over the internet or untrusted LAN, place it behind a TLS-terminating reverse proxy.
   - Older Lean snapshot files (`formal/BlutoothConnectorFormalProof.lean`, `formal/BlutoothConnectorRefinement.lean`) retain historical class names as archival proof artifacts; `formal/HiveCoreFormalProof.lean` tracks the live Hive architecture.
 

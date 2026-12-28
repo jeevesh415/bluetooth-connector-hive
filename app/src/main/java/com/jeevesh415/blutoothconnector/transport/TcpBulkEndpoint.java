@@ -265,6 +265,8 @@ public final class TcpBulkEndpoint implements AutoCloseable {
 
         if (n.startsWith("p2p")) return "wifi-direct";
         if (n.startsWith("aware") || n.startsWith("nan")) return "wifi-aware";
+        if (n.startsWith("tun") || n.startsWith("utun")
+                || n.startsWith("tailscale") || n.startsWith("wg")) return "vpn-overlay";
         if (n.startsWith("wlan")) return "wifi-lan";
         if (n.startsWith("eth")) return "ethernet";
         return "tcp-local";
