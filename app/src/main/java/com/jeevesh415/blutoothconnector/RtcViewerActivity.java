@@ -16,12 +16,15 @@ import android.view.ViewConfiguration;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import com.jeevesh415.blutoothconnector.media.RtcPeerManager;
 import com.jeevesh415.blutoothconnector.transport.DeviceSession;
 import com.jeevesh415.blutoothconnector.transport.MultiDeviceManager;
+import com.jeevesh415.blutoothconnector.ui.HiveUi;
 
 import org.json.JSONObject;
 import org.webrtc.EglBase;
@@ -121,81 +124,85 @@ public final class RtcViewerActivity extends Activity {
 
         LinearLayout palette = new LinearLayout(this);
         palette.setOrientation(LinearLayout.VERTICAL);
-        palette.setGravity(Gravity.CENTER);
-        palette.setPadding(dp(8), dp(8), dp(8), dp(8));
-        palette.setBackground(roundBackground(0xD9101820, dp(24), 0x55445B67));
+        palette.setGravity(Gravity.CENTER_HORIZONTAL);
+        palette.setPadding(dp(7), dp(8), dp(7), dp(8));
 
         controlToggle = new CheckBox(this);
         controlToggle.setText("CTRL");
         controlToggle.setTextColor(Color.WHITE);
-        controlToggle.setTextSize(10);
+        controlToggle.setTextSize(9);
         controlToggle.setGravity(Gravity.CENTER);
         controlToggle.setButtonTintList(android.content.res.ColorStateList.valueOf(ACCENT));
         controlToggle.setChecked(true);
-        controlToggle.setPadding(0, 0, 0, dp(5));
+        controlToggle.setPadding(0, 0, 0, dp(4));
         palette.addView(controlToggle);
 
-        Button back = actionButton("‹", "Back");
+        LinearLayout back = vectorTile(R.drawable.ic_back, "Back", Color.WHITE);
         back.setOnClickListener(v -> sendGlobal("back"));
-        palette.addView(back);
+        palette.addView(back, tileParams());
 
-        Button home = actionButton("●", "Home");
+        LinearLayout home = vectorTile(R.drawable.ic_home, "Home", Color.WHITE);
         home.setOnClickListener(v -> sendGlobal("home"));
-        palette.addView(home);
+        palette.addView(home, tileParams());
 
-        Button recents = actionButton("▣", "Recent");
+        LinearLayout recents = vectorTile(R.drawable.ic_recents, "Recent", Color.WHITE);
         recents.setOnClickListener(v -> sendGlobal("recents"));
-        palette.addView(recents);
+        palette.addView(recents, tileParams());
 
-        Button lock = actionButton("⌁", "Lock");
+        LinearLayout lock = vectorTile(R.drawable.ic_lock, "Lock", Color.WHITE);
         lock.setOnClickListener(v -> sendGlobal("lock"));
-        palette.addView(lock);
+        palette.addView(lock, tileParams());
 
-        Button flipCam = actionButton("⟳", "Cam");
+        LinearLayout flipCam = vectorTile(R.drawable.ic_flip_cam, "Cam", HiveUi.CYAN);
         flipCam.setOnClickListener(v -> switchRemoteCameraAsync());
-        palette.addView(flipCam);
+        palette.addView(flipCam, tileParams());
 
-        Button audioBtn = actionButton("🎧", "Audio");
+        LinearLayout audioBtn = vectorTile(R.drawable.ic_mic, "Audio", HiveUi.VIOLET);
         audioBtn.setOnClickListener(v -> toggleAudioMute(audioBtn));
-        palette.addView(audioBtn);
+        palette.addView(audioBtn, tileParams());
 
-        Button shotBtn = actionButton("📸", "Shot");
+        LinearLayout shotBtn = vectorTile(R.drawable.ic_screenshot, "Shot", HiveUi.GREEN);
         shotBtn.setOnClickListener(v -> captureScreenshot());
-        palette.addView(shotBtn);
+        palette.addView(shotBtn, tileParams());
 
-        Button pauseBtn = actionButton("⏸", "Pause");
+        LinearLayout pauseBtn = vectorTile(R.drawable.ic_pause, "Pause", HiveUi.AMBER);
         pauseBtn.setOnClickListener(v -> togglePrivacyPause(pauseBtn));
-        palette.addView(pauseBtn);
+        palette.addView(pauseBtn, tileParams());
 
-        Button qualBtn = actionButton("HD", "720p");
+        LinearLayout qualBtn = vectorTile(R.drawable.ic_hd, "720p", ACCENT);
         qualBtn.setOnClickListener(v -> cycleQuality(qualBtn));
-        palette.addView(qualBtn);
+        palette.addView(qualBtn, tileParams());
+
+        ScrollView paletteScroll = new ScrollView(this);
+        paletteScroll.setVerticalScrollBarEnabled(false);
+        paletteScroll.setBackground(roundBackground(0xD90E1626, dp(22), 0x553B566F));
+        paletteScroll.addView(palette);
 
         FrameLayout.LayoutParams paletteParams =
-                new FrameLayout.LayoutParams(dp(84), -2, Gravity.END | Gravity.CENTER_VERTICAL);
-        paletteParams.setMargins(0, 0, dp(14), 0);
-        root.addView(palette, paletteParams);
+                new FrameLayout.LayoutParams(dp(72), -2, Gravity.END | Gravity.CENTER_VERTICAL);
+        paletteParams.setMargins(0, dp(72), dp(10), dp(86));
+        root.addView(paletteScroll, paletteParams);
 
         LinearLayout rail = new LinearLayout(this);
         rail.setGravity(Gravity.CENTER_VERTICAL);
-        rail.setPadding(dp(10), dp(9), dp(10), dp(9));
-        rail.setBackground(roundBackground(0xE6101820, dp(24), 0x55445B67));
+        rail.setPadding(dp(10), dp(8), dp(10), dp(8));
+        rail.setBackground(roundBackground(0xE60E1626, dp(22), 0x553B566F));
 
-        Button stop = actionButton("■", "Stop");
+        LinearLayout stop = vectorTile(R.drawable.ic_stop, "Stop", DANGER);
         stop.setOnClickListener(v -> stopRemoteStreamAsync());
         rail.addView(stop, railParams(0, 1f));
 
-        TextView hint = label("Tap or drag the live screen", 10, 0xFF9FB0B8);
+        TextView hint = label("Tap or drag the screen", 11, 0xFFB0C2D8);
         hint.setGravity(Gravity.CENTER);
         rail.addView(hint, railParams(0, 2.5f));
 
-        Button disconnect = actionButton("×", "Close");
+        LinearLayout disconnect = vectorTile(R.drawable.ic_close, "Close", Color.WHITE);
         disconnect.setOnClickListener(v -> finish());
         rail.addView(disconnect, railParams(0, 1f));
 
         FrameLayout.LayoutParams railLayout =
                 new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
-        railLayout.setMargins(dp(12), 0, dp(12), dp(16));
+        railLayout.setMargins(dp(12), 0, dp(12), dp(14));
         root.addView(rail, railLayout);
 
         setContentView(root);
@@ -410,7 +417,7 @@ public final class RtcViewerActivity extends Activity {
         }
     }
 
-    private void toggleAudioMute(Button btn) {
+    private void toggleAudioMute(LinearLayout btn) {
         ConnectionService localService = service;
         String peer = peerAddress;
         if (localService == null || peer == null) {
@@ -419,11 +426,15 @@ public final class RtcViewerActivity extends Activity {
         }
         audioMuted = !audioMuted;
         localService.rtc().setRemoteAudioEnabled(peer, !audioMuted);
-        btn.setText(audioMuted ? "🔇\nMuted" : "🎧\nAudio");
+        updateVectorTile(
+                btn,
+                audioMuted ? R.drawable.ic_mic_off : R.drawable.ic_mic,
+                audioMuted ? "Muted" : "Audio",
+                audioMuted ? DANGER : HiveUi.VIOLET);
         if (status != null) status.setText(audioMuted ? "Remote audio muted" : "Remote audio unmuted");
     }
 
-    private void togglePrivacyPause(Button btn) {
+    private void togglePrivacyPause(LinearLayout btn) {
         ConnectionService localService = service;
         MultiDeviceManager localPeers = peers;
         String peer = peerAddress;
@@ -438,7 +449,11 @@ public final class RtcViewerActivity extends Activity {
         }
         final boolean next = !streamPaused;
         streamPaused = next;
-        btn.setText(next ? "▶\nResume" : "⏸\nPause");
+        updateVectorTile(
+                btn,
+                next ? R.drawable.ic_play : R.drawable.ic_pause,
+                next ? "Resume" : "Pause",
+                next ? LIVE : HiveUi.AMBER);
         Thread t = new Thread(() -> {
             try {
                 localService.rtc().requestPause(session, next);
@@ -459,7 +474,7 @@ public final class RtcViewerActivity extends Activity {
         t.start();
     }
 
-    private void cycleQuality(Button btn) {
+    private void cycleQuality(LinearLayout btn) {
         ConnectionService localService = service;
         MultiDeviceManager localPeers = peers;
         String peer = peerAddress;
@@ -477,7 +492,7 @@ public final class RtcViewerActivity extends Activity {
         final int h = qualityIdx == 0 ? 480 : (qualityIdx == 1 ? 720 : 1080);
         final int fps = qualityIdx == 0 ? 24 : 30;
         final String label = qualityIdx == 0 ? "480p" : (qualityIdx == 1 ? "720p" : "1080p");
-        btn.setText("HD\n" + label);
+        updateVectorTile(btn, R.drawable.ic_hd, label, ACCENT);
         Thread t = new Thread(() -> {
             try {
                 localService.rtc().requestQuality(session, w, h, fps);
@@ -616,18 +631,51 @@ public final class RtcViewerActivity extends Activity {
         stopThread.start();
     }
 
-    private Button actionButton(String icon, String label) {
-        Button b = new Button(this);
-        b.setText(icon + "\n" + label);
-        b.setTextColor(Color.WHITE);
-        b.setTextSize(10);
-        b.setAllCaps(false);
-        b.setGravity(Gravity.CENTER);
-        b.setPadding(0, dp(6), 0, dp(6));
-        b.setMinHeight(0);
-        b.setMinWidth(0);
-        b.setBackground(roundBackground(0x332C3C45, dp(15), 0x334F6670));
-        return b;
+    private LinearLayout vectorTile(int iconRes, String labelText, int tintColor) {
+        LinearLayout tile = new LinearLayout(this);
+        tile.setOrientation(LinearLayout.VERTICAL);
+        tile.setGravity(Gravity.CENTER);
+        tile.setPadding(dp(4), dp(6), dp(4), dp(5));
+        tile.setClickable(true);
+        tile.setFocusable(true);
+        tile.setContentDescription(labelText);
+        tile.setBackground(HiveUi.rippleCard(0x401E293B, dp(14), 0x44475569, dp(1)));
+
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(iconRes);
+        icon.setImageTintList(android.content.res.ColorStateList.valueOf(tintColor));
+        icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        int ip = dp(18);
+        tile.addView(icon, new LinearLayout.LayoutParams(ip, ip));
+
+        TextView text = new TextView(this);
+        text.setText(labelText);
+        text.setTextColor(Color.WHITE);
+        text.setTextSize(9);
+        text.setGravity(Gravity.CENTER);
+        text.setMaxLines(1);
+        text.setPadding(0, dp(2), 0, 0);
+        tile.addView(text);
+        return tile;
+    }
+
+    private void updateVectorTile(LinearLayout tile, int iconRes, String labelText, int tintColor) {
+        if (tile == null || tile.getChildCount() < 2) return;
+        if (tile.getChildAt(0) instanceof ImageView) {
+            ImageView icon = (ImageView) tile.getChildAt(0);
+            icon.setImageResource(iconRes);
+            icon.setImageTintList(android.content.res.ColorStateList.valueOf(tintColor));
+        }
+        if (tile.getChildAt(1) instanceof TextView) {
+            ((TextView) tile.getChildAt(1)).setText(labelText);
+        }
+        tile.setContentDescription(labelText);
+    }
+
+    private LinearLayout.LayoutParams tileParams() {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+        p.bottomMargin = dp(5);
+        return p;
     }
 
     private LinearLayout.LayoutParams railParams(int width, float weight) {

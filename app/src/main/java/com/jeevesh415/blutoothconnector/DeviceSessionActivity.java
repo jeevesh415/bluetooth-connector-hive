@@ -33,6 +33,7 @@ import com.jeevesh415.blutoothconnector.security.SessionAuthenticator;
 import com.jeevesh415.blutoothconnector.transport.DeviceSession;
 import com.jeevesh415.blutoothconnector.transport.MultiDeviceManager;
 import com.jeevesh415.blutoothconnector.transport.WifiAwarePathManager;
+import com.jeevesh415.blutoothconnector.ui.HiveUi;
 
 import org.json.JSONObject;
 
@@ -124,11 +125,11 @@ public final class DeviceSessionActivity extends Activity {
     }
 
     private void buildUi() {
-        final int border = Color.parseColor("#243B5C");
-        final int blueFill = Color.parseColor("#1D4ED8");
+        getWindow().setStatusBarColor(HiveUi.BG);
+        getWindow().setNavigationBarColor(HiveUi.BG);
 
         ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(bg);
+        scroll.setBackgroundColor(HiveUi.BG);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -138,18 +139,10 @@ public final class DeviceSessionActivity extends Activity {
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
 
-        Button backBtn = new Button(this);
-        backBtn.setText("‹");
-        backBtn.setTextSize(26);
-        backBtn.setTextColor(textPrimary);
-        backBtn.setPadding(0, 0, 0, 0);
-        GradientDrawable backBg = new GradientDrawable();
-        backBg.setShape(GradientDrawable.OVAL);
-        backBg.setColor(panel2);
-        backBg.setStroke(dp(1), border);
-        backBtn.setBackground(backBg);
-        backBtn.setOnClickListener(v -> finish());
-        LinearLayout.LayoutParams backLp = new LinearLayout.LayoutParams(dp(44), dp(44));
+        android.widget.FrameLayout backBtn = HiveUi.circleIconButton(
+                this, R.drawable.ic_back, 42, 22, HiveUi.CARD_ELEVATED, HiveUi.BORDER,
+                HiveUi.TEXT, "Back", v -> finish());
+        LinearLayout.LayoutParams backLp = new LinearLayout.LayoutParams(dp(42), dp(42));
         backLp.rightMargin = dp(12);
         topBar.addView(backBtn, backLp);
 
@@ -157,11 +150,11 @@ public final class DeviceSessionActivity extends Activity {
         titleCol.setOrientation(LinearLayout.VERTICAL);
         titleCol.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
 
-        TextView title = text("Control", 24, textPrimary);
+        TextView title = text("Control", 23, HiveUi.TEXT);
         title.setTypeface(null, Typeface.BOLD);
         titleCol.addView(title);
 
-        peerInfo = text("Connecting…", 12, green);
+        peerInfo = text("Connecting…", 12, android.graphics.Color.parseColor("#34D399"));
         titleCol.addView(peerInfo);
         topBar.addView(titleCol);
         root.addView(topBar);
@@ -172,58 +165,69 @@ public final class DeviceSessionActivity extends Activity {
         peerList.setOrientation(LinearLayout.VERTICAL);
         root.addView(peerList);
 
-        addSection(root, "REMOTE");
-        root.addView(tileRow(
-                iconTile("🖥️", "Screen", blueFill, accent, textPrimary, v -> openViewer()),
-                iconTile("📡", "Share", panel2, border, textPrimary, v -> startScreenStream()),
-                iconTile("⏹️", "Stop", panel2, border, red, v -> stopStream())));
-        addGap(root, dp(10));
-        root.addView(tileRow(
-                iconTile("📷", "Camera", panel2, border, accent, v -> promptRemoteCamera()),
-                iconTile("🔄", "Flip Cam", panel2, border, textPrimary, v -> switchRemoteCamera()),
-                iconTile("🔦", "Torch", panel2, border, accent, v -> toggleRemoteTorch())));
-        addGap(root, dp(10));
-        root.addView(tileRow(
-                iconTile("🔋", "Status", panel2, border, textPrimary, v -> queryDevice()),
-                iconTile("🚀", "Apps", panel2, border, textPrimary, v -> launchApp()),
-                iconTile("📁", "Files", panel2, border, textPrimary, v -> chooseFile())));
-        addGap(root, dp(10));
-        root.addView(tileRow(
-                iconTile("🎤", "Listen", panel2, border, accent, v -> startRemoteAudio()),
-                iconTile("📊", "Sensors", panel2, border, textPrimary, v -> readRemoteSensors()),
-                iconTile("⌨️", "Text", panel2, border, textPrimary, v -> sendRemoteText())));
-        addGap(root, dp(10));
-        root.addView(tileRow(
-                iconTile("📋", "Clip", panel2, border, textPrimary, v -> showClipboardDialog()),
-                iconTile("🔔", "Ring", panel2, border, accent, v -> showRingDialog()),
-                iconTile("📂", "Browse", panel2, border, textPrimary, v -> browseRemoteFiles())));
-        addGap(root, dp(10));
-        root.addView(twoTileRow(
-                compactTile("⚡", "Wi-Fi Direct", panel2, border, accent, v -> startWifiDirect()),
-                compactTile("📶", "Wi-Fi Aware", panel2, border, textPrimary, v -> startWifiAware())));
+        root.addView(HiveUi.sectionHeader(this, "REMOTE CONTROL"));
+        root.addView(HiveUi.tileRow3(this,
+                HiveUi.appIconTile(this, R.drawable.ic_screen, "Screen", HiveUi.BLUE, true, v -> openViewer()),
+                HiveUi.appIconTile(this, R.drawable.ic_cast, "Share", HiveUi.INDIGO, false, v -> startScreenStream()),
+                HiveUi.appIconTile(this, R.drawable.ic_stop, "Stop", HiveUi.ROSE, false, v -> stopStream()),
+                104));
+        addGap(root, dp(9));
+        root.addView(HiveUi.tileRow3(this,
+                HiveUi.appIconTile(this, R.drawable.ic_camera, "Camera", HiveUi.CYAN, false, v -> promptRemoteCamera()),
+                HiveUi.appIconTile(this, R.drawable.ic_flip_cam, "Flip Cam", HiveUi.CYAN, false, v -> switchRemoteCamera()),
+                HiveUi.appIconTile(this, R.drawable.ic_torch, "Torch", HiveUi.AMBER, false, v -> toggleRemoteTorch()),
+                104));
+        addGap(root, dp(9));
+        root.addView(HiveUi.tileRow3(this,
+                HiveUi.appIconTile(this, R.drawable.ic_mic, "Listen", HiveUi.VIOLET, false, v -> startRemoteAudio()),
+                HiveUi.appIconTile(this, R.drawable.ic_sensors, "Sensors", HiveUi.TEAL, false, v -> readRemoteSensors()),
+                HiveUi.appIconTile(this, R.drawable.ic_battery, "Status", HiveUi.GREEN, false, v -> queryDevice()),
+                104));
+        addGap(root, dp(9));
+        root.addView(HiveUi.tileRow3(this,
+                HiveUi.appIconTile(this, R.drawable.ic_apps, "Apps", HiveUi.BLUE, false, v -> launchApp()),
+                HiveUi.appIconTile(this, R.drawable.ic_upload, "Files", HiveUi.INDIGO, false, v -> chooseFile()),
+                HiveUi.appIconTile(this, R.drawable.ic_folder, "Browse", HiveUi.INDIGO, false, v -> browseRemoteFiles()),
+                104));
+        addGap(root, dp(9));
+        root.addView(HiveUi.tileRow3(this,
+                HiveUi.appIconTile(this, R.drawable.ic_keyboard, "Text", HiveUi.SLATE, false, v -> sendRemoteText()),
+                HiveUi.appIconTile(this, R.drawable.ic_clipboard, "Clipboard", HiveUi.SLATE, false, v -> showClipboardDialog()),
+                HiveUi.appIconTile(this, R.drawable.ic_bell, "Ring", HiveUi.ROSE, false, v -> showRingDialog()),
+                104));
 
-        addSection(root, "PERMISSIONS");
-        root.addView(twoTileRow(
-                compactTile("✅", "Allow Touch", panel, border, green, v -> authorize(true)),
-                compactTile("🚫", "Block Touch", panel, border, textSecondary, v -> authorize(false))));
+        root.addView(HiveUi.sectionHeader(this, "FAST LINKS"));
+        root.addView(HiveUi.tileRow2(this,
+                HiveUi.pillChip(this, R.drawable.ic_bolt, "Wi-Fi Direct", HiveUi.AMBER, v -> startWifiDirect()),
+                HiveUi.pillChip(this, R.drawable.ic_wifi, "Wi-Fi Aware", HiveUi.CYAN, v -> startWifiAware()),
+                50));
+
+        root.addView(HiveUi.sectionHeader(this, "PERMISSIONS"));
+        root.addView(HiveUi.tileRow2(this,
+                HiveUi.pillChip(this, R.drawable.ic_check, "Allow Touch", HiveUi.GREEN, v -> authorize(true)),
+                HiveUi.pillChip(this, R.drawable.ic_block, "Block Touch", HiveUi.SLATE, v -> authorize(false)),
+                48));
         addGap(root, dp(8));
-        root.addView(twoTileRow(
-                compactTile("✅", "Allow Files", panel, border, green, v -> authorizeBulk(true)),
-                compactTile("🚫", "Block Files", panel, border, textSecondary, v -> authorizeBulk(false))));
+        root.addView(HiveUi.tileRow2(this,
+                HiveUi.pillChip(this, R.drawable.ic_check, "Allow Files", HiveUi.GREEN, v -> authorizeBulk(true)),
+                HiveUi.pillChip(this, R.drawable.ic_block, "Block Files", HiveUi.SLATE, v -> authorizeBulk(false)),
+                48));
         addGap(root, dp(8));
-        root.addView(twoTileRow(
-                compactTile("♿", "Accessibility", panel, border, textPrimary, v -> openAccessibility()),
-                compactTile("🔄", "Reset Pin", panel, border, red, v -> forgetPeerIdentityPin())));
+        root.addView(HiveUi.tileRow2(this,
+                HiveUi.pillChip(this, R.drawable.ic_accessibility, "Accessibility", HiveUi.BLUE, v -> openAccessibility()),
+                HiveUi.pillChip(this, R.drawable.ic_refresh, "Reset Pin", HiveUi.ROSE, v -> forgetPeerIdentityPin()),
+                48));
         addGap(root, dp(8));
-        root.addView(twoTileRow(
-                compactTile("🛡️", "Device Admin", panel, border, textPrimary, v -> openDeviceAdmin()),
-                compactTile("🔒", "Lock Phone A", panel, border, textSecondary, v -> {
+        root.addView(HiveUi.tileRow2(this,
+                HiveUi.pillChip(this, R.drawable.ic_shield, "Device Admin", HiveUi.TEAL, v -> openDeviceAdmin()),
+                HiveUi.pillChip(this, R.drawable.ic_lock, "Lock Phone A", HiveUi.SLATE, v -> {
                     ControllerAccessGate.lock(this);
                     finish();
-                })));
+                }),
+                48));
 
         addGap(root, dp(14));
-        status = text("● Ready", 12, textSecondary);
+        status = text("● Ready", 12, HiveUi.MUTED);
         status.setGravity(Gravity.CENTER);
         root.addView(status);
 
@@ -374,26 +378,24 @@ public final class DeviceSessionActivity extends Activity {
         }
 
         for (DeviceSession session : localPeers.sessions()) {
-            Button peer = new Button(this);
-            String badge = session.isIpSession() ? "🌐  " : "●  ";
-            peer.setText(badge + safeName(session) + "\n    " + session.address());
-            peer.setAllCaps(false);
-            peer.setGravity(Gravity.CENTER_VERTICAL);
-            peer.setTextColor(textPrimary);
-            peer.setTextSize(13);
-            peer.setPadding(dp(16), dp(6), dp(16), dp(6));
-            GradientDrawable shape = new GradientDrawable();
-            shape.setColor(panel2);
-            shape.setCornerRadius(dp(16));
             boolean isSel = selected != null && session.address().equals(selected.address());
-            shape.setStroke(dp(1), isSel ? accent : Color.parseColor("#243B5C"));
-            peer.setBackground(shape);
-            peer.setOnClickListener(v -> {
-                selected = session;
-                savedSelectedAddress = session.address();
-                rebuildPeerList();
-            });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(64));
+            boolean isIp = session.isIpSession();
+            int accentColor = isSel ? HiveUi.CYAN : (isIp ? HiveUi.BLUE : HiveUi.GREEN);
+            String meta = (isIp ? "IP  •  " : "Bluetooth  •  ")
+                    + String.format(Locale.US, "%.1f ms", session.metrics.ewmaMs());
+            LinearLayout peer = HiveUi.deviceCard(
+                    this,
+                    isIp ? R.drawable.ic_globe : R.drawable.ic_phone,
+                    accentColor,
+                    safeName(session),
+                    meta,
+                    isSel ? HiveUi.CYAN : HiveUi.MUTED,
+                    v -> {
+                        selected = session;
+                        savedSelectedAddress = session.address();
+                        rebuildPeerList();
+                    });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
             lp.bottomMargin = dp(8);
             peerList.addView(peer, lp);
         }

@@ -31,6 +31,7 @@ import com.jeevesh415.blutoothconnector.transport.DeviceSession;
 import com.jeevesh415.blutoothconnector.transport.MultiDeviceManager;
 import com.jeevesh415.blutoothconnector.transport.TcpControlTransport;
 import com.jeevesh415.blutoothconnector.transport.WifiAwarePathManager;
+import com.jeevesh415.blutoothconnector.ui.HiveUi;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -63,7 +64,8 @@ public final class MainActivity extends Activity {
     private TextView readinessSummary;
     private TextView roleBadge;
     private TextView hiveIdView;
-    private Button accessCodeButton;
+    private android.widget.FrameLayout accessCodeButton;
+    private android.widget.ImageView accessCodeIcon;
     private LinearLayout hiveDevicesContainer;
     private final ArrayList<BluetoothDevice> nearbyDevices = new ArrayList<>();
     private android.content.BroadcastReceiver discoveryReceiver;
@@ -352,19 +354,16 @@ public final class MainActivity extends Activity {
     }
 
     private void buildUi() {
-        final int bg = android.graphics.Color.parseColor("#08111F");
-        final int panel = android.graphics.Color.parseColor("#101D30");
-        final int panel2 = android.graphics.Color.parseColor("#14263D");
-        final int accent = android.graphics.Color.parseColor("#55D6FF");
-        final int textPrimary = android.graphics.Color.parseColor("#F4F8FF");
-        final int textSecondary = android.graphics.Color.parseColor("#9DB0C8");
+        final int bg = HiveUi.BG;
+        final int panel = HiveUi.CARD;
+        final int panel2 = HiveUi.CARD_ELEVATED;
+        final int border = HiveUi.BORDER;
+        final int textPrimary = HiveUi.TEXT;
+        final int textSecondary = HiveUi.MUTED;
 
         getWindow().setStatusBarColor(bg);
         getWindow().setNavigationBarColor(bg);
         getWindow().getDecorView().setSystemUiVisibility(0);
-
-        final int border = android.graphics.Color.parseColor("#243B5C");
-        final int accentFill = android.graphics.Color.parseColor("#1D4ED8");
 
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.setBackgroundColor(bg);
@@ -379,10 +378,16 @@ public final class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        // --- TOP BAR: Brand + Key & Sensor circular icon buttons ---
+        // --- TOP BAR: Brand logo mark + crisp circular vector icon buttons ---
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
+
+        android.widget.FrameLayout logoBadge = HiveUi.iconBadgeSolid(
+                this, R.drawable.ic_hive_logo, 44, 24, HiveUi.BLUE, android.graphics.Color.WHITE);
+        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(44), dp(44));
+        logoLp.rightMargin = dp(12);
+        topBar.addView(logoBadge, logoLp);
 
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
@@ -390,43 +395,44 @@ public final class MainActivity extends Activity {
 
         TextView title = new TextView(this);
         title.setText("Hive");
-        title.setTextSize(30);
+        title.setTextSize(24);
         title.setTypeface(null, android.graphics.Typeface.BOLD);
         title.setTextColor(textPrimary);
         titleCol.addView(title);
 
         hiveIdView = new TextView(this);
         hiveIdView.setText("ID  " + DeviceIdentity.getHiveId(this));
-        hiveIdView.setTextSize(12);
+        hiveIdView.setTextSize(11);
         hiveIdView.setTypeface(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD);
-        hiveIdView.setTextColor(accent);
+        hiveIdView.setTextColor(HiveUi.CYAN);
         titleCol.addView(hiveIdView);
         topBar.addView(titleCol);
 
-        Button visibleBtn = roundIconButton("👁", panel2, border, textPrimary);
-        visibleBtn.setContentDescription("Make device visible");
-        visibleBtn.setOnClickListener(v -> makeDiscoverable());
-        LinearLayout.LayoutParams visLp = new LinearLayout.LayoutParams(dp(48), dp(48));
+        android.widget.FrameLayout visibleBtn = HiveUi.circleIconButton(
+                this, R.drawable.ic_eye, 42, 20, panel2, border, textPrimary,
+                "Make device visible", v -> makeDiscoverable());
+        LinearLayout.LayoutParams visLp = new LinearLayout.LayoutParams(dp(42), dp(42));
         visLp.rightMargin = dp(8);
         topBar.addView(visibleBtn, visLp);
 
-        accessCodeButton = roundIconButton("🔑", panel2, border, textPrimary);
-        accessCodeButton.setContentDescription("Access Code");
-        accessCodeButton.setOnClickListener(v -> showAccessCodeDialog());
-        LinearLayout.LayoutParams keyLp = new LinearLayout.LayoutParams(dp(48), dp(48));
+        accessCodeButton = HiveUi.circleIconButton(
+                this, R.drawable.ic_key, 42, 20, panel2, border, HiveUi.AMBER,
+                "Access Code", v -> showAccessCodeDialog());
+        accessCodeIcon = (android.widget.ImageView) accessCodeButton.getChildAt(0);
+        LinearLayout.LayoutParams keyLp = new LinearLayout.LayoutParams(dp(42), dp(42));
         keyLp.rightMargin = dp(8);
         topBar.addView(accessCodeButton, keyLp);
 
-        Button sensorBtn = roundIconButton("◈", panel2, border, accent);
-        sensorBtn.setContentDescription("Sensors");
-        sensorBtn.setOnClickListener(v -> {
-            if (!requireControllerAccess()) return;
-            openSensorControlPanel();
-        });
-        topBar.addView(sensorBtn, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        android.widget.FrameLayout sensorBtn = HiveUi.circleIconButton(
+                this, R.drawable.ic_sensors, 42, 20, panel2, border, HiveUi.CYAN,
+                "Sensors", v -> {
+                    if (!requireControllerAccess()) return;
+                    openSensorControlPanel();
+                });
+        topBar.addView(sensorBtn, new LinearLayout.LayoutParams(dp(42), dp(42)));
         root.addView(topBar);
 
-        addGap(root, 12);
+        addGap(root, 14);
 
         // --- COMPACT ROLE PILL (tap to unlock/lock Phone A) ---
         roleBadge = new TextView(this);
@@ -434,100 +440,78 @@ public final class MainActivity extends Activity {
         roleBadge.setTypeface(null, android.graphics.Typeface.BOLD);
         roleBadge.setGravity(Gravity.CENTER);
         roleBadge.setPadding(dp(14), dp(10), dp(14), dp(10));
-        android.graphics.drawable.GradientDrawable roleBg =
-                new android.graphics.drawable.GradientDrawable();
-        roleBg.setColor(panel2);
-        roleBg.setCornerRadius(dp(99));
-        roleBg.setStroke(dp(1), border);
-        roleBadge.setBackground(roleBg);
+        roleBadge.setBackground(HiveUi.rippleCard(panel2, dp(99), border, dp(1)));
         roleBadge.setOnClickListener(v -> showAccessCodeDialog());
         LinearLayout.LayoutParams roleLp = new LinearLayout.LayoutParams(-1, -2);
-        roleLp.bottomMargin = dp(12);
+        roleLp.bottomMargin = dp(10);
         root.addView(roleBadge, roleLp);
 
-        // --- PERMISSION ICON CHIPS (tap to grant missing) ---
+        // --- PERMISSION STATUS BAR (tap to grant missing) ---
         readinessSummary = new TextView(this);
-        readinessSummary.setTextSize(12);
+        readinessSummary.setTextSize(11);
         readinessSummary.setTypeface(null, android.graphics.Typeface.BOLD);
         readinessSummary.setTextColor(textPrimary);
         readinessSummary.setGravity(Gravity.CENTER);
-        readinessSummary.setPadding(dp(12), dp(10), dp(12), dp(10));
-        android.graphics.drawable.GradientDrawable readyBg =
-                new android.graphics.drawable.GradientDrawable();
-        readyBg.setColor(panel);
-        readyBg.setCornerRadius(dp(14));
-        readyBg.setStroke(dp(1), border);
-        readinessSummary.setBackground(readyBg);
+        readinessSummary.setPadding(dp(12), dp(9), dp(12), dp(9));
+        readinessSummary.setBackground(HiveUi.rippleCard(panel, dp(14), border, dp(1)));
         readinessSummary.setOnClickListener(v -> requestAllSetupPermissions());
         LinearLayout.LayoutParams readyLp = new LinearLayout.LayoutParams(-1, -2);
-        readyLp.bottomMargin = dp(14);
+        readyLp.bottomMargin = dp(4);
         root.addView(readinessSummary, readyLp);
 
         // --- SECTION: DEVICES ---
-        TextView devicesHdr = new TextView(this);
-        devicesHdr.setText("DEVICES");
-        devicesHdr.setTextSize(11);
-        devicesHdr.setTypeface(null, android.graphics.Typeface.BOLD);
-        devicesHdr.setTextColor(textSecondary);
-        devicesHdr.setLetterSpacing(0.10f);
-        devicesHdr.setPadding(dp(4), 0, 0, dp(8));
-        root.addView(devicesHdr);
+        root.addView(HiveUi.sectionHeader(this, "DEVICES"));
 
         hiveDevicesContainer = new LinearLayout(this);
         hiveDevicesContainer.setOrientation(LinearLayout.VERTICAL);
         root.addView(hiveDevicesContainer);
 
-        addGap(root, 14);
+        // --- 2x2 BIG AIRMIRROR ACTION TILES ---
+        root.addView(HiveUi.sectionHeader(this, "QUICK ACTIONS"));
 
-        // --- 2x2 BIG AIRDROID ACTION TILES ---
-        TextView actionsHdr = new TextView(this);
-        actionsHdr.setText("ACTIONS");
-        actionsHdr.setTextSize(11);
-        actionsHdr.setTypeface(null, android.graphics.Typeface.BOLD);
-        actionsHdr.setTextColor(textSecondary);
-        actionsHdr.setLetterSpacing(0.10f);
-        actionsHdr.setPadding(dp(4), 0, 0, dp(8));
-        root.addView(actionsHdr);
-
-        LinearLayout row1 = new LinearLayout(this);
-        row1.setOrientation(LinearLayout.HORIZONTAL);
-        row1.addView(iconTile("🔍", "Scan", panel2, border, textPrimary,
-                v -> inspectBluetooth()), tileLp(true));
-        row1.addView(iconTile("⚡", "Connect", accentFill, accent, textPrimary,
-                v -> {
-                    if (!requireControllerAccess()) return;
-                    connectAll();
-                }), tileLp(false));
+        LinearLayout row1 = HiveUi.tileRow2(
+                this,
+                HiveUi.heroTile(this, R.drawable.ic_radar, "Scan", "Nearby",
+                        HiveUi.CYAN, false, v -> inspectBluetooth()),
+                HiveUi.heroTile(this, R.drawable.ic_bolt, "Connect", "Auto Link",
+                        HiveUi.BLUE, true, v -> {
+                            if (!requireControllerAccess()) return;
+                            connectAll();
+                        }),
+                122);
         root.addView(row1);
 
         addGap(root, 10);
 
-        LinearLayout row2 = new LinearLayout(this);
-        row2.setOrientation(LinearLayout.HORIZONTAL);
-        row2.addView(iconTile("📱", "Control", panel2, border, textPrimary,
-                v -> {
-                    if (!requireControllerAccess()) return;
-                    if (peers == null || peers.sessions().isEmpty()) {
-                        updateStatus("No device connected");
-                        return;
-                    }
-                    startActivity(new Intent(this, DeviceSessionActivity.class));
-                }), tileLp(true));
-        row2.addView(iconTile("📡", "Wi-Fi Fast", panel2, border, textPrimary,
-                v -> {
-                    if (!requireControllerAccess()) return;
-                    startWifiDirect();
-                }), tileLp(false));
+        LinearLayout row2 = HiveUi.tileRow2(
+                this,
+                HiveUi.heroTile(this, R.drawable.ic_screen, "Control", "Mirror & Cam",
+                        HiveUi.INDIGO, false, v -> {
+                            if (!requireControllerAccess()) return;
+                            if (peers == null || peers.sessions().isEmpty()) {
+                                updateStatus("No device connected");
+                                return;
+                            }
+                            startActivity(new Intent(this, DeviceSessionActivity.class));
+                        }),
+                HiveUi.heroTile(this, R.drawable.ic_wifi, "Wi-Fi Fast", "Direct Link",
+                        HiveUi.TEAL, false, v -> {
+                            if (!requireControllerAccess()) return;
+                            startWifiDirect();
+                        }),
+                122);
         root.addView(row2);
 
-        addGap(root, 10);
+        // --- REMOTE INTERNET ACCESS ---
+        root.addView(HiveUi.sectionHeader(this, "ANYWHERE"));
 
-        LinearLayout remoteRow = new LinearLayout(this);
-        remoteRow.setOrientation(LinearLayout.HORIZONTAL);
-        remoteRow.addView(miniIconTile("🌐", "IP / Tailscale", panel, border, accent,
-                v -> showRemoteIpDialog()), miniLp(true));
-        remoteRow.addView(miniIconTile("🛰", "TURN Relay", panel, border, textPrimary,
-                v -> showTurnRelayDialog()), miniLp(false));
+        LinearLayout remoteRow = HiveUi.tileRow2(
+                this,
+                HiveUi.pillChip(this, R.drawable.ic_globe, "IP / Tailscale",
+                        HiveUi.GREEN, v -> showRemoteIpDialog()),
+                HiveUi.pillChip(this, R.drawable.ic_relay, "TURN Relay",
+                        HiveUi.VIOLET, v -> showTurnRelayDialog()),
+                50);
         root.addView(remoteRow);
 
         addGap(root, 12);
@@ -535,25 +519,26 @@ public final class MainActivity extends Activity {
         // --- 4-ICON QUICK DOCK ---
         LinearLayout dock = new LinearLayout(this);
         dock.setOrientation(LinearLayout.HORIZONTAL);
-        dock.addView(miniIconTile("📶", "Ping", panel, border, textPrimary, v -> {
+        dock.addView(HiveUi.dockItem(this, R.drawable.ic_radar, "Ping", HiveUi.CYAN, v -> {
             if (!requireControllerAccess()) return;
             pingAll();
         }), miniLp(true));
-        dock.addView(miniIconTile("🔋", "State", panel, border, textPrimary, v -> {
+        dock.addView(HiveUi.dockItem(this, R.drawable.ic_battery, "State", HiveUi.GREEN, v -> {
             if (!requireControllerAccess()) return;
             queryAllDeviceState();
         }), miniLp(true));
-        dock.addView(miniIconTile("♿", "Touch", panel, border, textPrimary, v -> {
+        dock.addView(HiveUi.dockItem(this, R.drawable.ic_accessibility, "Touch", HiveUi.AMBER, v -> {
             try {
                 startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
             } catch (Exception error) {
                 updateStatus("Settings unavailable");
             }
         }), miniLp(true));
-        dock.addView(miniIconTile("🛡️", "Service", panel, border, textPrimary, v -> ensureConnectionService()), miniLp(false));
+        dock.addView(HiveUi.dockItem(this, R.drawable.ic_shield, "Service", HiveUi.INDIGO,
+                v -> ensureConnectionService()), miniLp(false));
         root.addView(dock);
 
-        addGap(root, 16);
+        addGap(root, 14);
 
         // --- COMPACT READ-ONLY STATUS LINE ---
         status = new TextView(this);
@@ -580,7 +565,8 @@ public final class MainActivity extends Activity {
     }
 
     private LinearLayout.LayoutParams miniLp(boolean addRightGap) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(72), 1f);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         if (addRightGap) lp.rightMargin = dp(8);
         return lp;
     }
@@ -1730,15 +1716,33 @@ public final class MainActivity extends Activity {
         boolean unlocked = ControllerAccessGate.isControllerUnlocked(this);
         boolean configured = ControllerAccessGate.isConfigured(this);
         if (unlocked) {
-            roleBadge.setText("★  CONTROLLER  •  PHONE A");
-            roleBadge.setTextColor(android.graphics.Color.parseColor("#4ADE80"));
-            accessCodeButton.setText("🔓");
+            roleBadge.setText("●  CONTROLLER  •  PHONE A");
+            roleBadge.setTextColor(android.graphics.Color.parseColor("#34D399"));
+            roleBadge.setBackground(HiveUi.rippleCard(
+                    HiveUi.withAlpha(HiveUi.GREEN, 38),
+                    dp(99),
+                    HiveUi.withAlpha(HiveUi.GREEN, 130),
+                    dp(1)));
+            if (accessCodeIcon != null) {
+                accessCodeIcon.setImageResource(R.drawable.ic_shield);
+                accessCodeIcon.setImageTintList(
+                        android.content.res.ColorStateList.valueOf(HiveUi.GREEN));
+            }
         } else {
             roleBadge.setText(configured
-                    ? "🔒  LOCKED  •  TAP FOR CODE"
-                    : "🔑  SET ACCESS CODE");
+                    ? "●  LOCKED  •  TAP FOR CODE"
+                    : "●  SET ACCESS CODE");
             roleBadge.setTextColor(android.graphics.Color.parseColor("#FBBF24"));
-            accessCodeButton.setText("🔑");
+            roleBadge.setBackground(HiveUi.rippleCard(
+                    HiveUi.CARD_ELEVATED,
+                    dp(99),
+                    HiveUi.BORDER,
+                    dp(1)));
+            if (accessCodeIcon != null) {
+                accessCodeIcon.setImageResource(R.drawable.ic_key);
+                accessCodeIcon.setImageTintList(
+                        android.content.res.ColorStateList.valueOf(HiveUi.AMBER));
+            }
         }
     }
 
@@ -1897,12 +1901,6 @@ public final class MainActivity extends Activity {
         if (hiveDevicesContainer == null) return;
         hiveDevicesContainer.removeAllViews();
 
-        final int rowBg = android.graphics.Color.parseColor("#14263D");
-        final int border = android.graphics.Color.parseColor("#243B5C");
-        final int textPrimary = android.graphics.Color.parseColor("#F4F8FF");
-        final int textSecondary = android.graphics.Color.parseColor("#9DB0C8");
-        final int ok = android.graphics.Color.parseColor("#4ADE80");
-
         boolean hasBt = peers != null && !peers.sessions().isEmpty();
         boolean hasDesktop;
         ArrayList<HiveBeaconListener.DiscoveredNode> desktopSnapshot;
@@ -1912,187 +1910,86 @@ public final class MainActivity extends Activity {
         }
 
         if (!hasBt && !hasDesktop && nearbyDevices.isEmpty()) {
-            LinearLayout emptyRow = new LinearLayout(this);
-            emptyRow.setOrientation(LinearLayout.HORIZONTAL);
-            emptyRow.setGravity(Gravity.CENTER_VERTICAL);
-            emptyRow.setPadding(dp(16), dp(14), dp(16), dp(14));
-            android.graphics.drawable.GradientDrawable bg =
-                    new android.graphics.drawable.GradientDrawable();
-            bg.setColor(android.graphics.Color.parseColor("#101D30"));
-            bg.setCornerRadius(dp(16));
-            bg.setStroke(dp(1), border);
-            emptyRow.setBackground(bg);
-
-            TextView icon = new TextView(this);
-            icon.setText("○");
-            icon.setTextSize(18);
-            icon.setTextColor(textSecondary);
-            icon.setPadding(0, 0, dp(12), 0);
-            emptyRow.addView(icon);
-
-            TextView label = new TextView(this);
-            label.setText("No devices connected • Tap Scan");
-            label.setTextSize(14);
-            label.setTextColor(textSecondary);
-            emptyRow.addView(label);
-            hiveDevicesContainer.addView(emptyRow);
+            hiveDevicesContainer.addView(HiveUi.emptyDevicesCard(
+                    this,
+                    "No devices connected",
+                    "Tap to scan nearby phones",
+                    v -> inspectBluetooth()));
             return;
         }
 
         if (hasBt) {
             for (DeviceSession session : peers.sessions()) {
-                LinearLayout row = new LinearLayout(this);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                row.setGravity(Gravity.CENTER_VERTICAL);
-                row.setPadding(dp(16), dp(14), dp(16), dp(14));
-                android.graphics.drawable.GradientDrawable bg =
-                        new android.graphics.drawable.GradientDrawable();
-                bg.setColor(rowBg);
-                bg.setCornerRadius(dp(18));
-                bg.setStroke(dp(1), ok);
-                row.setBackground(bg);
-                row.setElevation(dp(3));
-
+                boolean isIp = session.isIpSession();
+                String meta = (isIp ? "● IP  •  " : "● Live  •  ")
+                        + format(session.metrics.ewmaMs()) + " ms";
+                LinearLayout row = HiveUi.deviceCard(
+                        this,
+                        isIp ? R.drawable.ic_globe : R.drawable.ic_phone,
+                        isIp ? HiveUi.CYAN : HiveUi.GREEN,
+                        safeName(session),
+                        meta,
+                        android.graphics.Color.parseColor("#34D399"),
+                        v -> {
+                            if (!requireControllerAccess()) return;
+                            startActivity(new Intent(this, DeviceSessionActivity.class));
+                        });
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
                 lp.bottomMargin = dp(8);
-                row.setLayoutParams(lp);
-
-                TextView icon = new TextView(this);
-                icon.setText(session.isIpSession() ? "🌐" : "📱");
-                icon.setTextSize(26);
-                icon.setPadding(0, 0, dp(14), 0);
-                row.addView(icon);
-
-                LinearLayout info = new LinearLayout(this);
-                info.setOrientation(LinearLayout.VERTICAL);
-                info.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
-
-                TextView nameView = new TextView(this);
-                nameView.setText(safeName(session));
-                nameView.setTextSize(16);
-                nameView.setTypeface(null, android.graphics.Typeface.BOLD);
-                nameView.setTextColor(textPrimary);
-                info.addView(nameView);
-
-                TextView metaView = new TextView(this);
-                metaView.setText((session.isIpSession() ? "● IP • " : "● ")
-                        + format(session.metrics.ewmaMs()) + " ms");
-                metaView.setTextSize(12);
-                metaView.setTextColor(ok);
-                info.addView(metaView);
-                row.addView(info);
-
-                TextView arrow = new TextView(this);
-                arrow.setText("›");
-                arrow.setTextSize(26);
-                arrow.setTextColor(textSecondary);
-                row.addView(arrow);
-
-                row.setOnClickListener(v -> {
-                    if (!requireControllerAccess()) return;
-                    startActivity(new Intent(this, DeviceSessionActivity.class));
-                });
-                hiveDevicesContainer.addView(row);
+                hiveDevicesContainer.addView(row, lp);
             }
         }
 
-        final int accent = android.graphics.Color.parseColor("#55D6FF");
         for (BluetoothDevice found : nearbyDevices) {
             if (peers != null && peers.session(found.getAddress()) != null) continue;
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(16), dp(12), dp(16), dp(12));
-            android.graphics.drawable.GradientDrawable bg =
-                    new android.graphics.drawable.GradientDrawable();
-            bg.setColor(android.graphics.Color.parseColor("#101D30"));
-            bg.setCornerRadius(dp(16));
-            bg.setStroke(dp(1), accent);
-            row.setBackground(bg);
-
+            LinearLayout row = HiveUi.deviceCard(
+                    this,
+                    R.drawable.ic_phone,
+                    HiveUi.BLUE,
+                    safeName(found),
+                    "Tap to pair & connect",
+                    android.graphics.Color.parseColor("#60A5FA"),
+                    v -> {
+                        if (!hasBluetoothPermission()) {
+                            requestAllSetupPermissions();
+                            return;
+                        }
+                        try {
+                            stopDiscoveryReceiver();
+                            ensureDiscoveryReceiver();
+                            if (Build.VERSION.SDK_INT >= 31
+                                    && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                                        != PackageManager.PERMISSION_GRANTED) {
+                                requestAllSetupPermissions();
+                                return;
+                            }
+                            found.createBond();
+                            updateStatus("Pairing with " + safeName(found) + "…");
+                        } catch (SecurityException err) {
+                            updateStatus("Bluetooth permission required.");
+                        } catch (Exception err) {
+                            updateStatus("Pair failed: " + safeError(err));
+                        }
+                    });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
             lp.bottomMargin = dp(8);
-            row.setLayoutParams(lp);
-
-            TextView icon = new TextView(this);
-            icon.setText("📲");
-            icon.setTextSize(22);
-            icon.setPadding(0, 0, dp(12), 0);
-            row.addView(icon);
-
-            LinearLayout info = new LinearLayout(this);
-            info.setOrientation(LinearLayout.VERTICAL);
-            info.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
-
-            TextView nameView = new TextView(this);
-            nameView.setText(safeName(found));
-            nameView.setTextSize(14);
-            nameView.setTypeface(null, android.graphics.Typeface.BOLD);
-            nameView.setTextColor(textPrimary);
-            info.addView(nameView);
-
-            TextView sub = new TextView(this);
-            sub.setText("Tap to pair & connect");
-            sub.setTextSize(11);
-            sub.setTextColor(accent);
-            info.addView(sub);
-            row.addView(info);
-
-            row.setOnClickListener(v -> {
-                if (!hasBluetoothPermission()) {
-                    requestAllSetupPermissions();
-                    return;
-                }
-                try {
-                    stopDiscoveryReceiver();
-                    ensureDiscoveryReceiver();
-                    if (Build.VERSION.SDK_INT >= 31
-                            && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
-                                != PackageManager.PERMISSION_GRANTED) {
-                        requestAllSetupPermissions();
-                        return;
-                    }
-                    found.createBond();
-                    updateStatus("Pairing with " + safeName(found) + "…");
-                } catch (SecurityException err) {
-                    updateStatus("Bluetooth permission required.");
-                } catch (Exception err) {
-                    updateStatus("Pair failed: " + safeError(err));
-                }
-            });
-            hiveDevicesContainer.addView(row);
+            hiveDevicesContainer.addView(row, lp);
         }
 
         for (HiveBeaconListener.DiscoveredNode node : desktopSnapshot) {
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.VERTICAL);
-            row.setPadding(dp(16), dp(12), dp(16), dp(12));
-            android.graphics.drawable.GradientDrawable bg =
-                    new android.graphics.drawable.GradientDrawable();
-            bg.setColor(rowBg);
-            bg.setCornerRadius(dp(16));
-            row.setBackground(bg);
-
+            String meta = node.host + ":" + node.tcpPort
+                    + "  •  " + DeviceIdentity.formatDeviceId(node.name + "@" + node.host);
+            LinearLayout row = HiveUi.deviceCard(
+                    this,
+                    R.drawable.ic_screen,
+                    HiveUi.INDIGO,
+                    node.name + "  (" + node.kindLabel() + ")",
+                    meta,
+                    HiveUi.MUTED,
+                    v -> showRemoteIpDialog());
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
             lp.bottomMargin = dp(8);
-            row.setLayoutParams(lp);
-
-            TextView nameView = new TextView(this);
-            nameView.setText("◈  " + node.name + "  (" + node.kindLabel() + ")");
-            nameView.setTextSize(14);
-            nameView.setTypeface(null, android.graphics.Typeface.BOLD);
-            nameView.setTextColor(accent);
-            row.addView(nameView);
-
-            TextView metaView = new TextView(this);
-            metaView.setText(node.host + ":" + node.tcpPort
-                    + "  •  ID " + DeviceIdentity.formatDeviceId(node.name + "@" + node.host));
-            metaView.setTextSize(12);
-            metaView.setTextColor(textSecondary);
-            metaView.setPadding(0, dp(3), 0, 0);
-            row.addView(metaView);
-
-            hiveDevicesContainer.addView(row);
+            hiveDevicesContainer.addView(row, lp);
         }
     }
 
