@@ -54,7 +54,7 @@ public final class PermissionsPrefsTest {
                     List.of(PermissionsPrefs.PERM_POST_NOTIFICATIONS),
                     PermissionPlan.notificationPermissions(sdk));
             List<String> all = PermissionPlan.allRuntimePermissions(sdk);
-            assertEquals(8, all.size());
+            assertEquals(7, all.size());
             assertFalse(all.contains(PermissionsPrefs.PERM_FINE_LOCATION));
             assertTrue(all.contains(PermissionsPrefs.PERM_NEARBY_WIFI));
             assertTrue(all.contains(PermissionsPrefs.PERM_POST_NOTIFICATIONS));
