@@ -1,0 +1,9 @@
+[package]
+name = "hive-sim"
+version = "0.1.0"
+edition = "2021"
+description = "Messy real-world wireless/OS simulator and coordinator-abi-v1 dataset exporter for Bluetooth Connector Hive."
+license = "MIT"
+
+[dependencies]
+hive-core = { path = "../hive-core" }

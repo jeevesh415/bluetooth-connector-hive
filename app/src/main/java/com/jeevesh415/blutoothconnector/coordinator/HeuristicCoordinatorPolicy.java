@@ -43,14 +43,14 @@ public final class HeuristicCoordinatorPolicy implements CoordinatorPolicy {
                 continue;
             }
             float rateScore = (obs.throughputBps != null && obs.throughputBps > 0f)
-                    ? (float) Math.log1p(obs.throughputBps) * 0.25f
+                    ? (float) Math.log1p(obs.throughputBps) * 0.65f
                     : PRIOR_BULK[i];
             float rttMs = obs.rttMs != null ? obs.rttMs : 50f;
             float loss = obs.lossRate != null ? obs.lossRate : 0.02f;
             maxLoss = Math.max(maxLoss, loss);
             float qUtil = obs.queueUtil != null ? obs.queueUtil : 0f;
-            float failPenalty = 3.0f * obs.failureEwma + (obs.timeSinceAckMs > 1500f ? 2.0f : 0f);
-            if (obs.failureEwma > 0.45f || obs.timeSinceAckMs > 1500f) {
+            float failPenalty = 3.5f * obs.failureEwma + (obs.timeSinceAckMs >= 1000f ? 6.0f : 0f);
+            if (obs.failureEwma > 0.35f || obs.timeSinceAckMs >= 1000f) {
                 anyHighRisk = true;
             }
 

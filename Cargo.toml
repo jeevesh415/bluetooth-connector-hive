@@ -4,6 +4,7 @@ members = [
     "hive-core",
     "hive-agent",
     "hive-mcp",
+    "hive-sim",
 ]
 
 [profile.release]

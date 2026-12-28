@@ -19,3 +19,10 @@ version = "0.1.0"
 dependencies = [
  "hive-core",
 ]
+
+[[package]]
+name = "hive-sim"
+version = "0.1.0"
+dependencies = [
+ "hive-core",
+]
