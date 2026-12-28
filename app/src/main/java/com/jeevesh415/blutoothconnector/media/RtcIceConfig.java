@@ -26,11 +26,14 @@ public final class RtcIceConfig {
 
     public static boolean isValidRelayUrl(String url) {
         if (url == null) return false;
+        for (int i = 0; i < url.length(); i++) {
+            char c = url.charAt(i);
+            if (c < 0x20 || c == 0x7F) return false;
+        }
         String t = url.trim();
         if (t.isEmpty() || t.length() > MAX_FIELD_LEN) return false;
         for (int i = 0; i < t.length(); i++) {
-            char c = t.charAt(i);
-            if (c <= 0x20 || c == 0x7F) return false;
+            if (t.charAt(i) <= 0x20) return false;
         }
         int colon = t.indexOf(':');
         if (colon <= 0) return false;
