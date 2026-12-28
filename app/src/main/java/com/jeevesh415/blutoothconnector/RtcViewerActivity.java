@@ -276,11 +276,8 @@ public final class RtcViewerActivity extends Activity {
             }
         };
 
-        Intent intent = new Intent(this, ConnectionService.class);
         try {
-            if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(intent);
-            else startService(intent);
-            serviceBound = bindService(intent, connection, BIND_AUTO_CREATE);
+            serviceBound = ConnectionService.attach(this, connection);
         } catch (Exception error) {
             status.setText("Connection service error");
         }

@@ -351,11 +351,8 @@ public final class DeviceSessionActivity extends Activity {
             }
         };
 
-        Intent intent = new Intent(this, ConnectionService.class);
         try {
-            if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent);
-            else startService(intent);
-            serviceBound = bindService(intent, connection, BIND_AUTO_CREATE);
+            serviceBound = ConnectionService.attach(this, connection);
         } catch (Exception e) {
             peerInfo.setText("Connection service unavailable");
         }

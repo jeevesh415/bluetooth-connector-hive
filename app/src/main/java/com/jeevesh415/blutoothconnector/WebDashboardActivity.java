@@ -95,11 +95,8 @@ public final class WebDashboardActivity extends Activity {
         view.addJavascriptInterface(new Bridge(), "AndroidBridge");
         setContentView(view);
 
-        Intent intent = new Intent(this, ConnectionService.class);
         try {
-            if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(intent);
-            else startService(intent);
-            bindService(intent, connection, BIND_AUTO_CREATE);
+            ConnectionService.attach(this, connection);
         } catch (Exception ignored) {
             pushStatus();
         }

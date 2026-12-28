@@ -19,6 +19,7 @@ import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import com.jeevesh415.blutoothconnector.control.PermissionsPrefs;
 import com.jeevesh415.blutoothconnector.control.RemoteControlAuthorization;
 import com.jeevesh415.blutoothconnector.hive.ControllerAccessGate;
 import com.jeevesh415.blutoothconnector.hive.DeviceIdentity;
@@ -183,36 +184,20 @@ public final class MainActivity extends Activity {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         buildUi();
-        requestRequiredPermissions();
-    }
-
-    private void requestRequiredPermissions() {
-        ArrayList<String> permissions = new ArrayList<>();
-
-        if (Build.VERSION.SDK_INT >= 31) {
-            permissions.add(Manifest.permission.BLUETOOTH_SCAN);
-            permissions.add(Manifest.permission.BLUETOOTH_CONNECT);
-            permissions.add(Manifest.permission.BLUETOOTH_ADVERTISE);
-        }
-        if (Build.VERSION.SDK_INT >= 33) {
-            permissions.add(Manifest.permission.POST_NOTIFICATIONS);
-        }
-
-        ArrayList<String> missing = new ArrayList<>();
-        for (String permission : permissions) {
-            if (checkSelfPermission(permission)
-                    != PackageManager.PERMISSION_GRANTED) {
-                missing.add(permission);
-            }
-        }
-
-        if (missing.isEmpty()) {
+        if (state == null && !PermissionsPrefs.isSetupCompleted(this)) {
+            openPermissionsScreen(true);
             ensureConnectionService();
         } else {
-            requestPermissions(
-                    missing.toArray(new String[0]),
-                    REQUEST_BLUETOOTH_PERMISSIONS);
+            ensureConnectionService();
         }
+    }
+
+    private void openPermissionsScreen(boolean firstRun) {
+        Intent intent = new Intent(this, PermissionsActivity.class);
+        if (firstRun) {
+            intent.putExtra(PermissionsActivity.EXTRA_FIRST_RUN, true);
+        }
+        startActivity(intent);
     }
 
     private void requestLocalNetworkThenChooseFile() {
@@ -343,11 +328,8 @@ public final class MainActivity extends Activity {
                 updateStatus("BT receiver error: " + rxErr);
             }
         }
-        Intent intent = new Intent(this, ConnectionService.class);
         try {
-            if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent);
-            else startService(intent);
-            bindService(intent, serviceConnection, BIND_AUTO_CREATE);
+            bound = ConnectionService.attach(this, serviceConnection);
         } catch (Exception error) {
             status.setText("Could not start connection service: " + safeError(error));
         }
@@ -454,7 +436,7 @@ public final class MainActivity extends Activity {
         readinessSummary.setGravity(Gravity.CENTER);
         readinessSummary.setPadding(dp(12), dp(9), dp(12), dp(9));
         readinessSummary.setBackground(HiveUi.rippleCard(panel, dp(14), border, dp(1)));
-        readinessSummary.setOnClickListener(v -> requestAllSetupPermissions());
+        readinessSummary.setOnClickListener(v -> openPermissionsScreen(false));
         LinearLayout.LayoutParams readyLp = new LinearLayout.LayoutParams(-1, -2);
         readyLp.bottomMargin = dp(4);
         root.addView(readinessSummary, readyLp);
@@ -534,8 +516,8 @@ public final class MainActivity extends Activity {
                 updateStatus("Settings unavailable");
             }
         }), miniLp(true));
-        dock.addView(HiveUi.dockItem(this, R.drawable.ic_shield, "Service", HiveUi.INDIGO,
-                v -> ensureConnectionService()), miniLp(false));
+        dock.addView(HiveUi.dockItem(this, R.drawable.ic_shield, "Access", HiveUi.INDIGO,
+                v -> openPermissionsScreen(false)), miniLp(false));
         root.addView(dock);
 
         addGap(root, 14);
@@ -1705,6 +1687,9 @@ public final class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        if (service != null && hasBluetoothPermission()) {
+            service.ensureReceiverListening();
+        }
         refreshRoleUi();
         refreshReadiness();
         refreshHiveDevices();
@@ -1880,17 +1865,15 @@ public final class MainActivity extends Activity {
                 == PackageManager.PERMISSION_GRANTED
                 : checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
                 == PackageManager.PERMISSION_GRANTED;
+        boolean cam = checkSelfPermission(Manifest.permission.CAMERA)
+                == PackageManager.PERMISSION_GRANTED;
         boolean mic = checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                 == PackageManager.PERMISSION_GRANTED;
         boolean acc = isAccessibilityEnabled();
+        boolean standby = PermissionsPrefs.isStandbyEnabled(this);
 
-        StringBuilder sb = new StringBuilder();
-        sb.append(bt ? "✓ BT" : "! BT").append("   ");
-        sb.append(wifi ? "✓ Wi-Fi" : "! Wi-Fi").append("   ");
-        sb.append(notif ? "✓ Notify" : "! Notify").append("   ");
-        sb.append(mic ? "✓ Mic" : "○ Mic").append("   ");
-        sb.append(acc ? "✓ Touch" : "○ Touch");
-        readinessSummary.setText(sb.toString());
+        readinessSummary.setText(PermissionsPrefs.PermissionPlan.formatReadinessSummary(
+                bt, wifi, notif, cam, mic, acc, standby));
         boolean coreOk = bt && wifi && notif;
         readinessSummary.setTextColor(android.graphics.Color.parseColor(
                 coreOk ? "#4ADE80" : "#FBBF24"));

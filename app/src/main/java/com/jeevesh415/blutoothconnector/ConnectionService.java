@@ -29,6 +29,7 @@ import com.jeevesh415.blutoothconnector.capability.SensorControlCapability;
 import com.jeevesh415.blutoothconnector.capability.TransferFilesCapability;
 import com.jeevesh415.blutoothconnector.capability.UiInspectCapability;
 import com.jeevesh415.blutoothconnector.control.BulkTransferAuthorization;
+import com.jeevesh415.blutoothconnector.control.PermissionsPrefs;
 import com.jeevesh415.blutoothconnector.control.RemoteControlAuthorization;
 import com.jeevesh415.blutoothconnector.control.RemoteInputAccessibilityService;
 import com.jeevesh415.blutoothconnector.media.RtcPeerManager;
@@ -58,10 +59,30 @@ import java.util.concurrent.TimeUnit;
 public final class ConnectionService extends Service {
     public static final String ACTION_STOP_SHARING =
             "com.jeevesh415.blutoothconnector.ACTION_STOP_SHARING";
+    public static final String ACTION_START_STANDBY =
+            "com.jeevesh415.blutoothconnector.ACTION_START_STANDBY";
+    public static final String ACTION_STOP_STANDBY =
+            "com.jeevesh415.blutoothconnector.ACTION_STOP_STANDBY";
     private static final String CHANNEL = "connection";
     private static final int NOTIFICATION_ID = 7;
     private static final int COMMAND_WORKERS = 4;
     private static final int MAX_PENDING_COMMANDS = 64;
+
+    public static boolean attach(
+            android.content.Context context,
+            android.content.ServiceConnection connection) {
+        Intent intent = new Intent(context, ConnectionService.class);
+        if (PermissionsPrefs.isStandbyEnabled(context)) {
+            intent.setAction(ACTION_START_STANDBY);
+            try {
+                if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent);
+                else context.startService(intent);
+            } catch (Exception ignored) {
+                // Fall back to bound-only attachment when background FGS start is blocked.
+            }
+        }
+        return context.bindService(intent, connection, BIND_AUTO_CREATE);
+    }
 
     private final IBinder binder = new LocalBinder();
     private final CapabilityRegistry registry = new CapabilityRegistry();
@@ -79,6 +100,7 @@ public final class ConnectionService extends Service {
     private volatile String lastReceiverError;
     private volatile String lastTcpError;
     private volatile String lastServiceError;
+    private volatile boolean standbyActive;
     private final java.util.Set<String> activeScreenPeers =
             java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final java.util.Set<String> activeCameraPeers =
@@ -276,12 +298,49 @@ public final class ConnectionService extends Service {
                 || !activeAudioPeers.isEmpty();
     }
 
+    public boolean isStandbyRunning() {
+        return standbyActive;
+    }
+
+    public void setStandbyEnabled(boolean enabled) {
+        PermissionsPrefs.setStandbyEnabled(this, enabled);
+        standbyActive = enabled;
+        if (enabled) {
+            Intent intent = new Intent(this, ConnectionService.class)
+                    .setAction(ACTION_START_STANDBY);
+            try {
+                if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent);
+                else startService(intent);
+            } catch (Exception error) {
+                lastServiceError = formatError(error);
+            }
+            syncForegroundServiceTypeSafe();
+        } else {
+            if (!hasAnyActiveMediaShare()) {
+                stopForegroundCompat();
+                stopSelf();
+            } else {
+                syncForegroundServiceTypeSafe();
+            }
+        }
+    }
+
     private void syncForegroundServiceType() {
-        if (Build.VERSION.SDK_INT < 29) return;
+        if (!hasAnyActiveMediaShare() && !standbyActive) {
+            stopForegroundCompat();
+            return;
+        }
+        Notification notif = notification();
+        if (Build.VERSION.SDK_INT < 29) {
+            startForeground(NOTIFICATION_ID, notif);
+            return;
+        }
         int fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE;
         if (!activeScreenPeers.isEmpty()) {
-            fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                    | ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+            fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
+            if (Build.VERSION.SDK_INT >= 30) {
+                fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+            }
         }
         if (!activeCameraPeers.isEmpty() && Build.VERSION.SDK_INT >= 30) {
             fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
@@ -289,7 +348,17 @@ public final class ConnectionService extends Service {
         if (!activeAudioPeers.isEmpty() && Build.VERSION.SDK_INT >= 30) {
             fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
         }
-        startForeground(NOTIFICATION_ID, notification(), fgsType);
+        startForeground(NOTIFICATION_ID, notif, fgsType);
+    }
+
+    private void stopForegroundCompat() {
+        try {
+            if (Build.VERSION.SDK_INT >= 24) {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            } else {
+                stopForeground(true);
+            }
+        } catch (Exception ignored) {}
     }
 
     private void syncForegroundServiceTypeSafe() {
@@ -398,13 +467,9 @@ public final class ConnectionService extends Service {
         super.onCreate();
         createNotificationChannel();
 
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(
-                    NOTIFICATION_ID,
-                    notification(),
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
-        } else {
-            startForeground(NOTIFICATION_ID, notification());
+        standbyActive = PermissionsPrefs.isStandbyEnabled(this);
+        if (standbyActive) {
+            syncForegroundServiceTypeSafe();
         }
 
         registry.register(new DeviceInfoCapability());
@@ -465,6 +530,7 @@ public final class ConnectionService extends Service {
                 });
 
         // Defer socket accept startup off the main thread when possible via commandExecutor.
+        registerBluetoothStateMonitor();
         commandExecutor.execute(this::ensureReceiverListening);
         registerNetworkTopologyMonitor();
     }
@@ -1110,13 +1176,41 @@ public final class ConnectionService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_STOP_SHARING.equals(intent.getAction())) {
+        String action = intent == null ? null : intent.getAction();
+        if (ACTION_STOP_SHARING.equals(action)) {
             stopAllActiveShares();
+            if (!standbyActive && !PermissionsPrefs.isStandbyEnabled(this)) {
+                stopForegroundCompat();
+                stopSelf();
+                return START_NOT_STICKY;
+            }
             return START_STICKY;
         }
-        registerBluetoothStateMonitor();
-        commandExecutor.execute(this::ensureReceiverListening);
-        return START_STICKY;
+        if (ACTION_STOP_STANDBY.equals(action)) {
+            PermissionsPrefs.setStandbyEnabled(this, false);
+            standbyActive = false;
+            if (!hasAnyActiveMediaShare()) {
+                stopForegroundCompat();
+                stopSelf();
+            } else {
+                syncForegroundServiceTypeSafe();
+            }
+            return START_NOT_STICKY;
+        }
+        boolean wantStandby = ACTION_START_STANDBY.equals(action)
+                || PermissionsPrefs.isStandbyEnabled(this);
+        if (wantStandby) {
+            standbyActive = true;
+            syncForegroundServiceTypeSafe();
+            registerBluetoothStateMonitor();
+            commandExecutor.execute(this::ensureReceiverListening);
+            return START_STICKY;
+        }
+        if (!hasAnyActiveMediaShare()) {
+            stopForegroundCompat();
+            stopSelf();
+        }
+        return START_NOT_STICKY;
     }
 
     @Override public void onDestroy() {
