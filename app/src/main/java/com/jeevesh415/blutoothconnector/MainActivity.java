@@ -23,11 +23,13 @@ import com.jeevesh415.blutoothconnector.control.RemoteControlAuthorization;
 import com.jeevesh415.blutoothconnector.hive.ControllerAccessGate;
 import com.jeevesh415.blutoothconnector.hive.DeviceIdentity;
 import com.jeevesh415.blutoothconnector.hive.HiveBeaconListener;
+import com.jeevesh415.blutoothconnector.media.RtcIceConfig;
 import com.jeevesh415.blutoothconnector.protocol.Frame;
 import com.jeevesh415.blutoothconnector.protocol.Protocol;
 import com.jeevesh415.blutoothconnector.protocol.ReliableCommandClient;
 import com.jeevesh415.blutoothconnector.transport.DeviceSession;
 import com.jeevesh415.blutoothconnector.transport.MultiDeviceManager;
+import com.jeevesh415.blutoothconnector.transport.TcpControlTransport;
 import com.jeevesh415.blutoothconnector.transport.WifiAwarePathManager;
 
 import org.json.JSONArray;
@@ -83,7 +85,7 @@ public final class MainActivity extends Activity {
             runOnUiThread(() -> {
                 updateStatus(
                         "Connected peers: " + peerCount()
-                                + "\n" + safeName(session.device)
+                                + "\n" + safeName(session)
                                 + "\nRTT EWMA: " + format(session.metrics.ewmaMs()) + " ms"
                                 + "\np95: " + session.metrics.p95Ms() + " ms");
                 refreshHiveDevices();
@@ -96,7 +98,7 @@ public final class MainActivity extends Activity {
             runOnUiThread(() -> {
                 updateStatus(
                         "Peers: " + peerCount()
-                                + "\nLast: " + safeName(session.device)
+                                + "\nLast: " + safeName(session)
                                 + " -> " + frame.type
                                 + "\nRTT EWMA: " + format(session.metrics.ewmaMs()) + " ms"
                                 + "\np95: " + session.metrics.p95Ms() + " ms");
@@ -109,7 +111,7 @@ public final class MainActivity extends Activity {
             if (old != null) old.close();
             runOnUiThread(() -> {
                 updateStatus(
-                        "Reconnecting: " + safeName(session.device)
+                        "Reconnecting: " + safeName(session)
                                 + "\nConnected peers: " + peerCount());
                 refreshHiveDevices();
             });
@@ -117,7 +119,7 @@ public final class MainActivity extends Activity {
 
         @Override public void onConnectError(BluetoothDevice device, Exception error) {
             runOnUiThread(() -> updateStatus(
-                    "Connect error: " + safeName(device)
+                    "Connect error: " + (device == null ? "IP/TCP" : safeName(device))
                             + "\n" + safeError(error)));
         }
     };
@@ -518,7 +520,17 @@ public final class MainActivity extends Activity {
                 }), tileLp(false));
         root.addView(row2);
 
-        addGap(root, 14);
+        addGap(root, 10);
+
+        LinearLayout remoteRow = new LinearLayout(this);
+        remoteRow.setOrientation(LinearLayout.HORIZONTAL);
+        remoteRow.addView(miniIconTile("🌐", "IP / Tailscale", panel, border, accent,
+                v -> showRemoteIpDialog()), miniLp(true));
+        remoteRow.addView(miniIconTile("🛰", "TURN Relay", panel, border, textPrimary,
+                v -> showTurnRelayDialog()), miniLp(false));
+        root.addView(remoteRow);
+
+        addGap(root, 12);
 
         // --- 4-ICON QUICK DOCK ---
         LinearLayout dock = new LinearLayout(this);
@@ -866,7 +878,7 @@ public final class MainActivity extends Activity {
                         .show();
 
                 updateStatus("Sensor control ready for " + sensors.length()
-                        + " sensors on " + safeName(session.device) + ".");
+                        + " sensors on " + safeName(session) + ".");
             } catch (Exception parseError) {
                 updateStatus("Sensor panel error: " + safeError(parseError));
             }
@@ -1293,16 +1305,16 @@ public final class MainActivity extends Activity {
                 if (isFinishing() || isDestroyed()) return;
                 if (error != null) {
                     updateStatus("Device state failed for "
-                            + safeName(session.device) + ": "
+                            + safeName(session) + ": "
                             + safeError(error));
                 } else if (Protocol.ERROR.equals(frame.type)) {
                     updateStatus("State error from "
-                            + safeName(session.device) + ": "
+                            + safeName(session) + ": "
                             + frame.payload.optString("message", "ERROR"));
                 } else {
                     JSONObject res = frame.payload.optJSONObject("result");
                     if (res == null) res = frame.payload;
-                    updateStatus(safeName(session.device)
+                    updateStatus(safeName(session)
                             + " • " + res.optInt("batteryPercent", -1) + "%"
                             + (res.optBoolean("charging", false) ? " ⚡" : "")
                             + " • API " + res.optInt("androidApi", 0));
@@ -1634,7 +1646,7 @@ public final class MainActivity extends Activity {
                     if (done == total) file.delete();
                     runOnUiThread(() -> {
                         if (!isFinishing() && !isDestroyed()) {
-                            updateStatus("Transfer complete: " + safeName(peer.device)
+                            updateStatus("Transfer complete: " + safeName(peer)
                                     + " (" + bytes + " bytes), " + done + "/" + total);
                         }
                     });
@@ -1645,7 +1657,7 @@ public final class MainActivity extends Activity {
                     if (done == total) file.delete();
                     runOnUiThread(() -> {
                         if (!isFinishing() && !isDestroyed()) {
-                            updateStatus("Transfer failed: " + safeName(peer == null ? null : peer.device)
+                            updateStatus("Transfer failed: " + safeName(peer)
                                     + " - " + safeError(error) + " (" + done + "/" + total + ")");
                         }
                     });
@@ -1663,7 +1675,7 @@ public final class MainActivity extends Activity {
         try {
             RemoteControlAuthorization.authorize(this, first.address());
             if (service != null) service.refreshCapabilities();
-            updateStatus("Remote control authorized for " + safeName(first.device) + ".");
+            updateStatus("Remote control authorized for " + safeName(first) + ".");
         } catch (Exception error) {
             status.setText("Could not authorize peer: " + safeError(error));
         }
@@ -1678,7 +1690,7 @@ public final class MainActivity extends Activity {
         try {
             RemoteControlAuthorization.revoke(this, first.address());
             if (service != null) service.refreshCapabilities();
-            updateStatus("Remote control revoked for " + safeName(first.device) + ".");
+            updateStatus("Remote control revoked for " + safeName(first) + ".");
         } catch (Exception error) {
             status.setText("Could not revoke peer: " + safeError(error));
         }
@@ -1946,7 +1958,7 @@ public final class MainActivity extends Activity {
                 row.setLayoutParams(lp);
 
                 TextView icon = new TextView(this);
-                icon.setText("📱");
+                icon.setText(session.isIpSession() ? "🌐" : "📱");
                 icon.setTextSize(26);
                 icon.setPadding(0, 0, dp(14), 0);
                 row.addView(icon);
@@ -1956,14 +1968,15 @@ public final class MainActivity extends Activity {
                 info.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
 
                 TextView nameView = new TextView(this);
-                nameView.setText(safeName(session.device));
+                nameView.setText(safeName(session));
                 nameView.setTextSize(16);
                 nameView.setTypeface(null, android.graphics.Typeface.BOLD);
                 nameView.setTextColor(textPrimary);
                 info.addView(nameView);
 
                 TextView metaView = new TextView(this);
-                metaView.setText("● " + format(session.metrics.ewmaMs()) + " ms");
+                metaView.setText((session.isIpSession() ? "● IP • " : "● ")
+                        + format(session.metrics.ewmaMs()) + " ms");
                 metaView.setTextSize(12);
                 metaView.setTextColor(ok);
                 info.addView(metaView);
@@ -2117,6 +2130,169 @@ public final class MainActivity extends Activity {
         } catch (Exception error) {
             updateStatus("Auto-connect skipped: " + safeError(error));
         }
+    }
+
+    private void showRemoteIpDialog() {
+        if (isFinishing() || isDestroyed()) return;
+        ConnectionService localService = service;
+        boolean listening = localService != null && localService.isTcpListening();
+        int activePort = localService == null ? 0 : localService.tcpPort();
+
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(dp(20), dp(12), dp(20), dp(4));
+
+        TextView info = new TextView(this);
+        info.setText(listening
+                ? "● IP listener active on port " + activePort + "\nEnter peer Tailscale / WireGuard / LAN IP to connect."
+                : "Listener stopped. Start it on Phone B, then connect from Phone A using its Tailscale / LAN IP.");
+        info.setTextSize(12);
+        info.setPadding(0, 0, 0, dp(10));
+        wrap.addView(info);
+
+        final android.widget.EditText hostInput = new android.widget.EditText(this);
+        hostInput.setHint("Peer IP or hostname (e.g. 100.x.y.z)");
+        hostInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_URI);
+        wrap.addView(hostInput);
+
+        final android.widget.EditText portInput = new android.widget.EditText(this);
+        portInput.setHint("Port (default " + TcpControlTransport.DEFAULT_PORT + ")");
+        portInput.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        portInput.setText(String.valueOf(TcpControlTransport.DEFAULT_PORT));
+        wrap.addView(portInput);
+
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Remote IP / Tailscale")
+                .setView(wrap)
+                .setPositiveButton("Connect", (d, w) -> {
+                    if (!requireControllerAccess()) return;
+                    ensureConnectionService();
+                    ConnectionService svc = service;
+                    if (svc == null) {
+                        updateStatus("Connection service starting; try Connect again.");
+                        return;
+                    }
+                    String host = hostInput.getText() == null ? "" : hostInput.getText().toString().trim();
+                    int port = parsePort(portInput.getText() == null ? "" : portInput.getText().toString());
+                    if (!TcpControlTransport.isValidHost(host) || port < 1 || port > 65535) {
+                        updateStatus("Invalid IP/host or port.");
+                        return;
+                    }
+                    updateStatus("Connecting to " + host + ":" + port + "…");
+                    try {
+                        svc.connectTcp(host, port);
+                    } catch (Exception error) {
+                        updateStatus("IP connect failed: " + safeError(error));
+                    }
+                })
+                .setNeutralButton("Start Listener", (d, w) -> {
+                    ensureConnectionService();
+                    ConnectionService svc = service;
+                    if (svc == null) {
+                        updateStatus("Connection service starting; try Start Listener again.");
+                        return;
+                    }
+                    int port = parsePort(portInput.getText() == null ? "" : portInput.getText().toString());
+                    if (port < 1 || port > 65535) {
+                        updateStatus("Invalid TCP port.");
+                        return;
+                    }
+                    Thread t = new Thread(() -> {
+                        try {
+                            svc.startTcpReceiver(port);
+                            int boundPort = svc.tcpPort();
+                            runOnUiThread(() -> {
+                                if (!isFinishing() && !isDestroyed()) {
+                                    updateStatus("● Listening on TCP port " + boundPort);
+                                }
+                            });
+                        } catch (Exception error) {
+                            runOnUiThread(() -> {
+                                if (!isFinishing() && !isDestroyed()) {
+                                    updateStatus("TCP listener failed: " + safeError(error));
+                                }
+                            });
+                        }
+                    }, "hive-tcp-start");
+                    t.setDaemon(true);
+                    t.start();
+                })
+                .setNegativeButton("Close", null)
+                .show();
+    }
+
+    private void showTurnRelayDialog() {
+        if (isFinishing() || isDestroyed()) return;
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(dp(20), dp(12), dp(20), dp(4));
+
+        TextView note = new TextView(this);
+        note.setText("Optional STUN/TURN relay for WebRTC across strict mobile NATs. Stored locally on this device.");
+        note.setTextSize(12);
+        note.setPadding(0, 0, 0, dp(10));
+        wrap.addView(note);
+
+        final android.widget.EditText urlInput = new android.widget.EditText(this);
+        urlInput.setHint("turn:relay.example.com:3478");
+        urlInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_URI);
+        urlInput.setText(RtcIceConfig.configuredUrl(this));
+        wrap.addView(urlInput);
+
+        final android.widget.EditText userInput = new android.widget.EditText(this);
+        userInput.setHint("Username (optional)");
+        userInput.setText(RtcIceConfig.configuredUsername(this));
+        wrap.addView(userInput);
+
+        final android.widget.EditText passInput = new android.widget.EditText(this);
+        passInput.setHint("Password (optional)");
+        passInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        wrap.addView(passInput);
+
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("TURN / STUN Relay")
+                .setView(wrap)
+                .setPositiveButton("Save", (d, w) -> {
+                    try {
+                        String url = urlInput.getText() == null ? "" : urlInput.getText().toString();
+                        String user = userInput.getText() == null ? "" : userInput.getText().toString();
+                        String pass = passInput.getText() == null ? "" : passInput.getText().toString();
+                        RtcIceConfig.save(this, url, user, pass);
+                        updateStatus(url.trim().isEmpty()
+                                ? "TURN relay cleared; using default STUN."
+                                : "TURN relay saved for next WebRTC session.");
+                    } catch (Exception error) {
+                        updateStatus("Invalid relay settings: " + safeError(error));
+                    }
+                })
+                .setNeutralButton("Clear", (d, w) -> {
+                    RtcIceConfig.clear(this);
+                    updateStatus("TURN relay cleared; using default STUN.");
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private static int parsePort(String raw) {
+        String s = raw == null ? "" : raw.trim();
+        if (s.isEmpty()) return TcpControlTransport.DEFAULT_PORT;
+        try {
+            return Integer.parseInt(s);
+        } catch (NumberFormatException ignored) {
+            return -1;
+        }
+    }
+
+    private static String safeName(DeviceSession session) {
+        if (session == null) return "unknown";
+        if (session.isIpSession()) {
+            String name = session.displayName();
+            return name == null || name.isEmpty() ? session.address() : name;
+        }
+        return safeName(session.device);
     }
 
     @android.annotation.SuppressLint("MissingPermission")

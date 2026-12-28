@@ -57,7 +57,7 @@ public final class BulkTransferAuthorization {
     }
 
     private static boolean validAddress(String address) {
-        return address != null
-                && address.matches("(?i)[0-9A-F]{2}(:[0-9A-F]{2}){5}");
+        return com.jeevesh415.blutoothconnector.security.SessionAuthenticator
+                .isValidPeerAddress(address);
     }
 }

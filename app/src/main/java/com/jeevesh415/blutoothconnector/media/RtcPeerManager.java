@@ -586,6 +586,19 @@ public final class RtcPeerManager implements AutoCloseable {
         }
     }
 
+    public void stopAll() {
+        sessionIds.clear();
+        inboundControl.clear();
+        outboundControl.clear();
+        lastRemoteVideos.clear();
+        java.util.ArrayList<LowLatencyRtcEngine> active =
+                new java.util.ArrayList<>(engines.values());
+        engines.clear();
+        for (LowLatencyRtcEngine engine : active) {
+            try { engine.close(); } catch (Exception ignored) {}
+        }
+    }
+
     @Override public void close() {
         closed.set(true);
         sessionIds.clear();

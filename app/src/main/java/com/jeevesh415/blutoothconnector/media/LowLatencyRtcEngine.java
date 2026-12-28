@@ -23,7 +23,6 @@ import org.webrtc.VideoSource;
 import org.webrtc.VideoTrack;
 
 import java.util.ArrayDeque;
-import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -104,10 +103,7 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
                                 eglBase.getEglBaseContext()))
                 .createPeerConnectionFactory();
 
-        List<PeerConnection.IceServer> iceServers =
-                Collections.singletonList(
-                        PeerConnection.IceServer.builder(
-                                "stun:stun.l.google.com:19302").createIceServer());
+        List<PeerConnection.IceServer> iceServers = RtcIceConfig.iceServers(this.context);
 
         PeerConnection.RTCConfiguration configuration =
                 new PeerConnection.RTCConfiguration(iceServers);

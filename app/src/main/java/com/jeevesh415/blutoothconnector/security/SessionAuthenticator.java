@@ -276,8 +276,22 @@ public final class SessionAuthenticator {
         }
     }
 
+    public static boolean isValidPeerAddress(String address) {
+        if (address == null) return false;
+        String trimmed = address.trim();
+        if (trimmed.matches("(?i)[0-9A-F]{2}(:[0-9A-F]{2}){5}")) return true;
+        if (!trimmed.startsWith("ip:")) return false;
+        String rest = trimmed.substring(3);
+        if (rest.isEmpty() || rest.length() > 260) return false;
+        for (int i = 0; i < rest.length(); i++) {
+            char c = rest.charAt(i);
+            if (c <= 0x20 || c == 0x7F || c == '/' || c == '\\') return false;
+        }
+        return true;
+    }
+
     private static boolean validAddress(String address) {
-        return address != null && address.matches("(?i)[0-9A-F]{2}(:[0-9A-F]{2}){5}");
+        return isValidPeerAddress(address);
     }
 
     private static void validateNonce(byte[] nonce) {

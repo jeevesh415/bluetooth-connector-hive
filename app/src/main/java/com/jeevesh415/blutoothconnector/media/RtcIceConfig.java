@@ -1,0 +1,104 @@
+package com.jeevesh415.blutoothconnector.media;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+import org.webrtc.PeerConnection;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Optional user-configured STUN/TURN relay settings so WebRTC camera/screen/mic
+ * can traverse strict carrier NATs (CGNAT) across the internet.
+ *
+ * Defaults to Google's public STUN server only; no TURN credentials are hardcoded.
+ */
+public final class RtcIceConfig {
+    private static final String PREFS = "rtc_ice_config";
+    private static final String KEY_TURN_URL = "turn_url";
+    private static final String KEY_TURN_USER = "turn_user";
+    private static final String KEY_TURN_PASS = "turn_pass";
+    private static final String DEFAULT_STUN = "stun:stun.l.google.com:19302";
+    private static final int MAX_FIELD_LEN = 512;
+
+    private RtcIceConfig() {}
+
+    public static boolean isValidRelayUrl(String url) {
+        if (url == null) return false;
+        String t = url.trim();
+        if (t.isEmpty() || t.length() > MAX_FIELD_LEN) return false;
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            if (c <= 0x20 || c == 0x7F) return false;
+        }
+        String lower = t.toLowerCase(java.util.Locale.US);
+        return lower.startsWith("turn:")
+                || lower.startsWith("turns:")
+                || lower.startsWith("stun:")
+                || lower.startsWith("stuns:");
+    }
+
+    public static void save(Context context, String turnUrl, String username, String password) {
+        if (context == null) throw new IllegalArgumentException("context");
+        SharedPreferences prefs = context.getApplicationContext()
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String url = turnUrl == null ? "" : turnUrl.trim();
+        if (!url.isEmpty() && !isValidRelayUrl(url)) {
+            throw new IllegalArgumentException("Relay URL must start with turn:, turns:, stun:, or stuns:");
+        }
+        String user = username == null ? "" : username.trim();
+        String pass = password == null ? "" : password;
+        if (user.length() > MAX_FIELD_LEN || pass.length() > MAX_FIELD_LEN) {
+            throw new IllegalArgumentException("TURN credentials too long");
+        }
+        prefs.edit()
+                .putString(KEY_TURN_URL, url)
+                .putString(KEY_TURN_USER, user)
+                .putString(KEY_TURN_PASS, pass)
+                .commit();
+    }
+
+    public static void clear(Context context) {
+        if (context == null) return;
+        context.getApplicationContext()
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .clear()
+                .commit();
+    }
+
+    public static String configuredUrl(Context context) {
+        if (context == null) return "";
+        return context.getApplicationContext()
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_TURN_URL, "");
+    }
+
+    public static String configuredUsername(Context context) {
+        if (context == null) return "";
+        return context.getApplicationContext()
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_TURN_USER, "");
+    }
+
+    public static List<PeerConnection.IceServer> iceServers(Context context) {
+        List<PeerConnection.IceServer> servers = new ArrayList<>();
+        servers.add(PeerConnection.IceServer.builder(DEFAULT_STUN).createIceServer());
+        if (context != null) {
+            SharedPreferences prefs = context.getApplicationContext()
+                    .getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            String url = prefs.getString(KEY_TURN_URL, "");
+            if (isValidRelayUrl(url)) {
+                PeerConnection.IceServer.Builder b = PeerConnection.IceServer.builder(url.trim());
+                String user = prefs.getString(KEY_TURN_USER, "");
+                String pass = prefs.getString(KEY_TURN_PASS, "");
+                if (!user.isEmpty() && !pass.isEmpty()) {
+                    b.setUsername(user).setPassword(pass);
+                }
+                servers.add(b.createIceServer());
+            }
+        }
+        return servers;
+    }
+}

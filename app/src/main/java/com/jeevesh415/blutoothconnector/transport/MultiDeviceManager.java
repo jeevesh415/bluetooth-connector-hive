@@ -57,6 +57,7 @@ public final class MultiDeviceManager implements AutoCloseable {
     }
 
     private final BluetoothTransport transport;
+    private final TcpControlTransport tcpTransport;
     private final BluetoothCapabilityProfile bluetoothCapabilities;
     private final Context bulkContext;
     private final SpectralPathScheduler persistentScheduler = new SpectralPathScheduler();
@@ -113,6 +114,20 @@ public final class MultiDeviceManager implements AutoCloseable {
             }
         });
 
+        this.tcpTransport = new TcpControlTransport(new TcpControlTransport.Listener() {
+            @Override public void onConnected(String peerKey, String displayName,
+                                              java.net.Socket socket, boolean incoming) {
+                attachTcp(peerKey, displayName, socket, incoming);
+            }
+
+            @Override public void onError(String peerKey, Exception error) {
+                if (peerKey != null) {
+                    connecting.remove(peerKey);
+                }
+                notifyConnectError(null, error);
+            }
+        });
+
         scheduler.scheduleAtFixedRate(
                 this::healthTick, HEARTBEAT_MS, HEARTBEAT_MS, TimeUnit.MILLISECONDS);
     }
@@ -144,6 +159,37 @@ public final class MultiDeviceManager implements AutoCloseable {
 
     public boolean isReceiverListening() {
         return transport.isListening();
+    }
+
+    public void startTcpReceiver(int port) throws Exception {
+        tcpTransport.startServer(port);
+    }
+
+    public boolean isTcpListening() {
+        return tcpTransport.isListening();
+    }
+
+    public int tcpPort() {
+        return tcpTransport.listeningPort();
+    }
+
+    public void connectTcp(String host, int port) {
+        if (closed) return;
+        String safeHost = host == null ? "" : host.trim();
+        int safePort = port <= 0 ? TcpControlTransport.DEFAULT_PORT : port;
+        if (!TcpControlTransport.isValidHost(safeHost) || safePort < 1 || safePort > 65535) {
+            throw new IllegalArgumentException("Invalid IP/host or port");
+        }
+        String key = TcpControlTransport.formatPeerKey(safeHost, safePort);
+        synchronized (admissionLock) {
+            if (closed) return;
+            if (sessions.size() >= MAX_CLASSIC_PEERS && !sessions.containsKey(key)) {
+                throw new IllegalStateException("Application peer limit reached: " + MAX_CLASSIC_PEERS);
+            }
+            if (connecting.putIfAbsent(key, Boolean.TRUE) == null) {
+                tcpTransport.connect(safeHost, safePort);
+            }
+        }
     }
 
     public void connect(BluetoothDevice device) {
@@ -225,12 +271,14 @@ public final class MultiDeviceManager implements AutoCloseable {
             long rttMs = rttNanos / 1_000_000L;
             if (rttMs >= 0 && rttMs < 300_000L) {
                 session.metrics.observe(rttMs);
-                BluetoothL2capBulkTransport.observeRtt(session.address(), rttNanos);
-                telemetryHub.observeRtt(
-                        session.address(),
-                        CoordinatorTypes.LinkSlot.BT_RFCOMM,
-                        rttMs,
-                        session.metrics.standardDeviationMs());
+                if (!session.isIpSession()) {
+                    BluetoothL2capBulkTransport.observeRtt(session.address(), rttNanos);
+                    telemetryHub.observeRtt(
+                            session.address(),
+                            CoordinatorTypes.LinkSlot.BT_RFCOMM,
+                            rttMs,
+                            session.metrics.standardDeviationMs());
+                }
             }
         }
     }
@@ -283,7 +331,7 @@ public final class MultiDeviceManager implements AutoCloseable {
                     }
 
                     Exception l2capFailure = null;
-                    if (bluetooth != null) {
+                    if (bluetooth != null && session.device != null) {
                         byte[] token = BulkTransferProtocol.decodeToken(bluetooth.tokenBase64);
                         long startNs = System.nanoTime();
                         try {
@@ -489,12 +537,122 @@ public final class MultiDeviceManager implements AutoCloseable {
         }
     }
 
+    private void attachTcp(String peerKey, String displayName,
+                           java.net.Socket socket, boolean incoming) {
+        if (!incoming) {
+            connecting.remove(peerKey);
+        }
+
+        final DeviceSession[] sessionHolder = new DeviceSession[1];
+        final FramedConnection[] connHolder = new FramedConnection[1];
+        synchronized (admissionLock) {
+            if (closed) {
+                closeQuietly(socket);
+                return;
+            }
+            if (sessions.size() >= MAX_CLASSIC_PEERS && !sessions.containsKey(peerKey)) {
+                closeQuietly(socket);
+                notifyConnectError(null, new IllegalStateException(
+                        "Application peer limit reached: " + MAX_CLASSIC_PEERS));
+                return;
+            }
+            DeviceSession old = sessions.get(peerKey);
+            if (old != null) {
+                if (old.tcpSocket == socket) {
+                    return;
+                }
+                long ageMs = System.currentTimeMillis() - old.lastRxMs;
+                if (old.tcpSocket != null && !old.tcpSocket.isClosed() && ageMs < DEAD_AFTER_MS) {
+                    closeQuietly(socket);
+                    return;
+                }
+                sessions.remove(peerKey, old);
+                try { old.connection.close(); } catch (Exception ignored) {}
+                closeQuietly(old.tcpSocket);
+            }
+
+            try {
+                connHolder[0] = new FramedConnection(
+                        socket.getInputStream(),
+                        socket.getOutputStream(),
+                        new FramedConnection.Listener() {
+                            @Override public void onFrame(Frame frame) {
+                                DeviceSession current = sessions.get(peerKey);
+                                if (current == null || current != sessionHolder[0]) return;
+                                if (frame.sequence <= 0 || frame.sequence <= current.lastRxSequence) {
+                                    if (!Protocol.HELLO.equals(frame.type)
+                                            && !Protocol.AUTH.equals(frame.type)
+                                            && !Protocol.AUTH_OK.equals(frame.type)) {
+                                        return;
+                                    }
+                                    if (frame.sequence < current.lastRxSequence) return;
+                                }
+                                if (frame.sequence > current.lastRxSequence) {
+                                    current.lastRxSequence = frame.sequence;
+                                }
+                                current.lastRxMs = System.currentTimeMillis();
+                                notifyFrame(current, frame);
+                            }
+
+                            @Override public void onClosed(Exception error) {
+                                DeviceSession current = sessionHolder[0];
+                                if (current != null && sessions.remove(peerKey, current)) {
+                                    closeQuietly(socket);
+                                    current.state = DeviceSession.State.CLOSED;
+                                    notifyDisconnected(current, error);
+                                }
+                            }
+                        });
+
+                DeviceSession session = new DeviceSession(peerKey, displayName, socket, connHolder[0]);
+                sessionHolder[0] = session;
+                sessions.put(peerKey, session);
+                retryAttempts.remove(peerKey);
+            } catch (Exception e) {
+                closeQuietly(socket);
+                notifyConnectError(null, e);
+                return;
+            }
+        }
+
+        DeviceSession session = sessionHolder[0];
+        try {
+            connHolder[0].startReader();
+            String localName = android.os.Build.MODEL;
+            if (localName == null || localName.isEmpty()) localName = "Android";
+            JSONObject hello = new JSONObject()
+                    .put("role", "peer")
+                    .put("transport", "tcp-ip")
+                    .put("maxPeers", MAX_CLASSIC_PEERS)
+                    .put("device", localName);
+
+            if (bulkContext != null) {
+                hello.put("identityKey", SessionAuthenticator.publicKeyBase64(bulkContext));
+                hello.put("authNonce", java.util.Base64.getEncoder().encodeToString(session.localAuthNonce));
+            }
+            session.sendSequenced(Protocol.VERSION, Protocol.HELLO, System.currentTimeMillis(), hello);
+            notifyConnected(session);
+        } catch (Exception e) {
+            if (sessions.remove(peerKey, session)) {
+                try { connHolder[0].close(); } catch (Exception ignored) {}
+            }
+            closeQuietly(socket);
+            notifyConnectError(null, e);
+        }
+    }
+
     private void closeAndForget(String address, BluetoothSocket socket) {
         closeQuietly(socket);
         transport.forgetSocket(address, socket);
     }
 
     private static void closeQuietly(BluetoothSocket socket) {
+        if (socket != null) {
+            try { socket.close(); } catch (IOException ignored) {}
+        }
+    }
+
+    private static void closeQuietly(java.net.Socket socket) {
         if (socket != null) {
             try { socket.close(); } catch (IOException ignored) {}
         }
@@ -526,12 +684,21 @@ public final class MultiDeviceManager implements AutoCloseable {
     private void closeSession(DeviceSession session, Exception error) {
         String address = session.address();
         if (sessions.remove(address, session)) {
-            BluetoothL2capBulkTransport.forgetPeer(address);
-            session.state = DeviceSession.State.RECONNECTING;
+            if (!session.isIpSession()) {
+                BluetoothL2capBulkTransport.forgetPeer(address);
+                session.state = DeviceSession.State.RECONNECTING;
+            } else {
+                session.state = DeviceSession.State.CLOSED;
+            }
             try { session.connection.close(); } catch (Exception ignored) {}
-            transport.forgetSocket(address, session.socket);
+            if (session.socket != null) {
+                transport.forgetSocket(address, session.socket);
+            }
+            closeQuietly(session.tcpSocket);
             notifyDisconnected(session, error);
-            retryLater(session.device);
+            if (session.device != null) {
+                retryLater(session.device);
+            }
         }
     }
 
@@ -597,12 +764,16 @@ public final class MultiDeviceManager implements AutoCloseable {
         bulkExecutor.shutdownNow();
         telemetryRecorder.close();
         for (DeviceSession session : sessions.values()) {
-            BluetoothL2capBulkTransport.forgetPeer(session.address());
+            if (!session.isIpSession()) {
+                BluetoothL2capBulkTransport.forgetPeer(session.address());
+            }
             session.state = DeviceSession.State.CLOSED;
             try { session.connection.close(); } catch (Exception ignored) {}
+            closeQuietly(session.tcpSocket);
         }
         sessions.clear();
         transport.close();
+        tcpTransport.close();
         knownDevices.clear();
         retryAttempts.clear();
         connecting.clear();

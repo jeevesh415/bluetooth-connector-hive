@@ -375,7 +375,8 @@ public final class DeviceSessionActivity extends Activity {
 
         for (DeviceSession session : localPeers.sessions()) {
             Button peer = new Button(this);
-            peer.setText("●  " + safeName(session.device) + "\n    " + session.address());
+            String badge = session.isIpSession() ? "🌐  " : "●  ";
+            peer.setText(badge + safeName(session) + "\n    " + session.address());
             peer.setAllCaps(false);
             peer.setGravity(Gravity.CENTER_VERTICAL);
             peer.setTextColor(textPrimary);
@@ -416,8 +417,9 @@ public final class DeviceSessionActivity extends Activity {
     private void showSelected() {
         if (selected == null) return;
         peerInfo.setText(String.format(Locale.US,
-                "●  %s\n%s\nRTT %.1f ms • p95 %d ms",
-                safeName(selected.device),
+                "%s  %s\n%s\nRTT %.1f ms • p95 %d ms",
+                selected.isIpSession() ? "🌐" : "●",
+                safeName(selected),
                 selected.address(),
                 selected.metrics.ewmaMs(),
                 selected.metrics.p95Ms()));
@@ -431,6 +433,15 @@ public final class DeviceSessionActivity extends Activity {
         selected = localPeers.sessions().iterator().next();
         savedSelectedAddress = selected.address();
         return selected;
+    }
+
+    private String safeName(DeviceSession session) {
+        if (session == null) return "Unknown device";
+        if (session.isIpSession()) {
+            String name = session.displayName();
+            return name == null || name.isEmpty() ? session.address() : name;
+        }
+        return safeName(session.device);
     }
 
     private String safeName(android.bluetooth.BluetoothDevice device) {
@@ -545,6 +556,8 @@ public final class DeviceSessionActivity extends Activity {
                             runOnUiThread(() -> {
                                 if (!isFinishing() && !isDestroyed()) {
                                     status.setText("Authorized mic stream requested.");
+                                    startActivity(new Intent(this, RtcViewerActivity.class)
+                                            .putExtra("peer_address", session.address()));
                                 }
                             });
                         } catch (Exception e) {

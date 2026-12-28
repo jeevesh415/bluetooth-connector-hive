@@ -19,6 +19,9 @@ public final class DeviceSession {
 
     public final BluetoothDevice device;
     public final BluetoothSocket socket;
+    public final java.net.Socket tcpSocket;
+    private final String peerKey;
+    private final String displayName;
     public final FramedConnection connection;
     public final ConnectionMetrics metrics = new ConnectionMetrics();
     public final List<BulkEndpointInfo> bulkEndpoints = new CopyOnWriteArrayList<>();
@@ -50,10 +53,35 @@ public final class DeviceSession {
                          FramedConnection connection) {
         this.device = device;
         this.socket = socket;
+        this.tcpSocket = null;
+        this.peerKey = device.getAddress();
+        this.displayName = null;
         this.connection = connection;
         this.connectedAtMs = System.currentTimeMillis();
         this.lastRxMs = this.connectedAtMs;
         this.lastTxMs = this.connectedAtMs;
+    }
+
+    public DeviceSession(String peerKey, String displayName, java.net.Socket tcpSocket,
+                         FramedConnection connection) {
+        if (peerKey == null || peerKey.isEmpty()) throw new IllegalArgumentException("peerKey");
+        this.device = null;
+        this.socket = null;
+        this.tcpSocket = tcpSocket;
+        this.peerKey = peerKey;
+        this.displayName = displayName == null || displayName.isEmpty() ? peerKey : displayName;
+        this.connection = connection;
+        this.connectedAtMs = System.currentTimeMillis();
+        this.lastRxMs = this.connectedAtMs;
+        this.lastTxMs = this.connectedAtMs;
+    }
+
+    public boolean isIpSession() {
+        return tcpSocket != null || device == null;
+    }
+
+    public String displayName() {
+        return displayName;
     }
 
     public long nextSequence() {
@@ -82,5 +110,5 @@ public final class DeviceSession {
         }
     }
 
-    public String address() { return device.getAddress(); }
+    public String address() { return peerKey; }
 }

@@ -56,6 +56,8 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 public final class ConnectionService extends Service {
+    public static final String ACTION_STOP_SHARING =
+            "com.jeevesh415.blutoothconnector.ACTION_STOP_SHARING";
     private static final String CHANNEL = "connection";
     private static final int NOTIFICATION_ID = 7;
     private static final int COMMAND_WORKERS = 4;
@@ -75,6 +77,7 @@ public final class ConnectionService extends Service {
     private ConnectivityManager.NetworkCallback networkCallback;
     private android.content.BroadcastReceiver bluetoothStateReceiver;
     private volatile String lastReceiverError;
+    private volatile String lastTcpError;
     private volatile String lastServiceError;
     private volatile boolean screenShareActive;
     private volatile boolean audioShareActive;
@@ -122,7 +125,7 @@ public final class ConnectionService extends Service {
                             if ("closed".equalsIgnoreCase(state)
                                     || "failed".equalsIgnoreCase(state)
                                     || "stopped".equalsIgnoreCase(state)) {
-                                if (screenShareActive) {
+                                if (screenShareActive || audioShareActive) {
                                     downgradeForegroundServiceType();
                                 }
                             }
@@ -166,6 +169,7 @@ public final class ConnectionService extends Service {
             throw new SecurityException("Peer session is not authenticated");
         }
 
+        screenShareActive = true;
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(
                     NOTIFICATION_ID,
@@ -174,7 +178,6 @@ public final class ConnectionService extends Service {
                             | ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
                             | ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
         }
-        screenShareActive = true;
         try {
             rtc().startPublisher(target, projectionData, 1280, 720, 30);
         } catch (RuntimeException error) {
@@ -213,6 +216,7 @@ public final class ConnectionService extends Service {
         int safeH = Math.max(240, Math.min(1080, height));
         int safeFps = Math.max(10, Math.min(30, fps));
 
+        screenShareActive = true;
         if (Build.VERSION.SDK_INT >= 30) {
             int fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
                     | ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
@@ -226,7 +230,6 @@ public final class ConnectionService extends Service {
                     notification(),
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
         }
-        screenShareActive = true;
         try {
             rtc().startCameraPublisher(target, preferBack, includeMic, safeW, safeH, safeFps);
         } catch (RuntimeException error) {
@@ -439,7 +442,7 @@ public final class ConnectionService extends Service {
                         if (localRtc != null) {
                             localRtc.stop(session.address());
                         }
-                        if (screenShareActive) {
+                        if (screenShareActive || audioShareActive) {
                             downgradeForegroundServiceType();
                         }
                     }
@@ -850,6 +853,9 @@ public final class ConnectionService extends Service {
             JSONArray transports = new JSONArray()
                     .put("bluetooth-rfcomm")
                     .put("tcp-local");
+            if (isTcpListening() || session.isIpSession()) {
+                transports.put("tcp-ip");
+            }
             if (localDirect != null) {
                 transports.put("wifi-direct");
             }
@@ -978,12 +984,28 @@ public final class ConnectionService extends Service {
         } else {
             contentText = "Multi-device connection service is active";
         }
-        return new Notification.Builder(this, CHANNEL)
+        Notification.Builder builder = new Notification.Builder(this, CHANNEL)
                 .setContentTitle("Bluetooth Connector Hive")
                 .setContentText(contentText)
                 .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-                .setOngoing(true)
-                .build();
+                .setOngoing(true);
+        if (screenShareActive || audioShareActive) {
+            Intent stopIntent = new Intent(this, ConnectionService.class)
+                    .setAction(ACTION_STOP_SHARING);
+            android.app.PendingIntent stopPending = android.app.PendingIntent.getService(
+                    this,
+                    1,
+                    stopIntent,
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                            | android.app.PendingIntent.FLAG_IMMUTABLE);
+            Notification.Action stopAction = new Notification.Action.Builder(
+                    android.graphics.drawable.Icon.createWithResource(
+                            this, android.R.drawable.ic_media_pause),
+                    "Stop Sharing",
+                    stopPending).build();
+            builder.addAction(stopAction);
+        }
+        return builder.build();
     }
 
     public boolean isReceiverListening() {
@@ -993,6 +1015,10 @@ public final class ConnectionService extends Service {
 
     public String lastReceiverError() {
         return lastReceiverError;
+    }
+
+    public String lastTcpError() {
+        return lastTcpError;
     }
 
     public synchronized void ensureReceiverListening() {
@@ -1008,6 +1034,47 @@ public final class ConnectionService extends Service {
         } catch (Exception error) {
             lastReceiverError = formatError(error);
         }
+    }
+
+    public synchronized void startTcpReceiver(int port) throws Exception {
+        MultiDeviceManager manager = peers;
+        if (manager == null) {
+            throw new IllegalStateException("Connection service not ready");
+        }
+        try {
+            manager.startTcpReceiver(port);
+            lastTcpError = null;
+            refreshCapabilities();
+        } catch (Exception error) {
+            lastTcpError = formatError(error);
+            throw error;
+        }
+    }
+
+    public boolean isTcpListening() {
+        MultiDeviceManager manager = peers;
+        return manager != null && manager.isTcpListening();
+    }
+
+    public int tcpPort() {
+        MultiDeviceManager manager = peers;
+        return manager == null ? 0 : manager.tcpPort();
+    }
+
+    public void connectTcp(String host, int port) {
+        MultiDeviceManager manager = peers;
+        if (manager == null) {
+            throw new IllegalStateException("Connection service not ready");
+        }
+        manager.connectTcp(host, port);
+    }
+
+    private void stopAllActiveShares() {
+        RtcPeerManager localRtc = rtc;
+        if (localRtc != null) {
+            localRtc.stopAll();
+        }
+        downgradeForegroundServiceType();
     }
 
     private synchronized void registerBluetoothStateMonitor() {
@@ -1037,6 +1104,10 @@ public final class ConnectionService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && ACTION_STOP_SHARING.equals(intent.getAction())) {
+            stopAllActiveShares();
+            return START_STICKY;
+        }
         registerBluetoothStateMonitor();
         commandExecutor.execute(this::ensureReceiverListening);
         return START_STICKY;
