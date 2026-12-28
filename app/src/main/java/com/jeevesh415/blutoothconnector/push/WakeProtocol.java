@@ -441,7 +441,9 @@ public final class WakeProtocol {
                 out.write(buf, 0, n);
                 remaining -= n;
             }
-            return out.toString(StandardCharsets.UTF_8).replaceAll("[\\r\\n]+", " ").trim();
+            return new String(out.toByteArray(), StandardCharsets.UTF_8)
+                    .replaceAll("[\\r\\n]+", " ")
+                    .trim();
         } catch (Exception ignored) {
             return "";
         }
