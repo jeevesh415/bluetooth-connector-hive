@@ -125,15 +125,15 @@ public final class DeviceSessionActivity extends Activity {
     }
 
     private void buildUi() {
-        getWindow().setStatusBarColor(HiveUi.BG);
-        getWindow().setNavigationBarColor(HiveUi.BG);
+        HiveUi.styleSystemBars(this, HiveUi.BG);
 
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(HiveUi.BG);
+        scroll.setClipToPadding(false);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(18), dp(20), dp(18), dp(28));
+        HiveUi.applyEdgeToEdgeInsets(root, 18, 20, 18, 28);
 
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);

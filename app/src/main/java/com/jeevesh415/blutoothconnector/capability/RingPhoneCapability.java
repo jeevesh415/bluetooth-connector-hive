@@ -53,6 +53,13 @@ public final class RingPhoneCapability implements Capability {
             if (uri == null) throw new IllegalStateException("No ringtone available");
             Ringtone r = RingtoneManager.getRingtone(context, uri);
             if (r == null) throw new IllegalStateException("Could not create Ringtone");
+            r.setAudioAttributes(new android.media.AudioAttributes.Builder()
+                    .setUsage(android.media.AudioAttributes.USAGE_ALARM)
+                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build());
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                r.setLooping(true);
+            }
             r.play();
             activeRingtone = r;
             ringing = true;

@@ -5,7 +5,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
-import java.net.InetAddress;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -177,55 +176,14 @@ public final class WakeProtocol {
         }
         String scheme = uri.getScheme();
         if (scheme == null) return false;
-        String lowerScheme = scheme.toLowerCase(Locale.US);
-        if (!"https".equals(lowerScheme) && !"http".equals(lowerScheme)) return false;
+        // Android 10-17 blocks plaintext http:// by default (and Android 17 deprecates
+        // usesCleartextTraffic); require HTTPS for UnifiedPush relays including self-hosted ones.
+        if (!"https".equalsIgnoreCase(scheme)) return false;
         if (uri.getRawUserInfo() != null || uri.getRawFragment() != null) return false;
         String host = uri.getHost();
         if (host == null || host.isEmpty()) return false;
         int port = uri.getPort();
-        if (port != -1 && (port < 1 || port > 65535)) return false;
-        // Allow plaintext HTTP only for local/private/Tailscale self-hosted relays.
-        if ("http".equals(lowerScheme) && !isPrivateOrTailscaleHost(host)) {
-            return false;
-        }
-        return true;
-    }
-
-    private static boolean isPrivateOrTailscaleHost(String host) {
-        String h = host.toLowerCase(Locale.US);
-        if ("localhost".equals(h) || "127.0.0.1".equals(h) || "::1".equals(h)) {
-            return true;
-        }
-        String stripped = h.startsWith("[") && h.endsWith("]")
-                ? h.substring(1, h.length() - 1)
-                : h;
-        // Parse IPv4 literals strictly without triggering DNS lookup.
-        String[] parts = stripped.split("\\.");
-        if (parts.length == 4) {
-            try {
-                int a = Integer.parseInt(parts[0]);
-                int b = Integer.parseInt(parts[1]);
-                int c = Integer.parseInt(parts[2]);
-                int d = Integer.parseInt(parts[3]);
-                if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255) {
-                    return false;
-                }
-                if (a == 10 || a == 127) return true;
-                if (a == 192 && b == 168) return true;
-                if (a == 172 && b >= 16 && b <= 31) return true;
-                if (a == 100 && b >= 64 && b <= 127) return true; // Tailscale / CGNAT
-                return false;
-            } catch (NumberFormatException ignored) {
-                return false;
-            }
-        }
-        try {
-            if (stripped.contains(":")) {
-                InetAddress addr = InetAddress.getByName(stripped);
-                return addr.isLoopbackAddress() || addr.isLinkLocalAddress() || addr.isSiteLocalAddress();
-            }
-        } catch (Exception ignored) {}
-        return false;
+        return port == -1 || (port >= 1 && port <= 65535);
     }
 
     public static boolean isValidCallbackHost(String host) {

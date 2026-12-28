@@ -77,11 +77,16 @@ public final class RtcViewerActivity extends Activity {
             peerAddress = requestedPeer;
         }
 
+        HiveUi.styleSystemBars(this, Color.BLACK);
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
 
         renderer = new SurfaceViewRenderer(this);
         root.addView(renderer, new FrameLayout.LayoutParams(-1, -1));
+
+        FrameLayout overlay = new FrameLayout(this);
+        HiveUi.applyEdgeToEdgeInsets(overlay, 0, 0, 0, 0);
+        root.addView(overlay, new FrameLayout.LayoutParams(-1, -1));
 
         LinearLayout peerCard = new LinearLayout(this);
         peerCard.setOrientation(LinearLayout.VERTICAL);
@@ -101,8 +106,8 @@ public final class RtcViewerActivity extends Activity {
 
         FrameLayout.LayoutParams peerCardParams =
                 new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
-        peerCardParams.setMargins(dp(16), dp(24), dp(16), 0);
-        root.addView(peerCard, peerCardParams);
+        peerCardParams.setMargins(dp(16), dp(14), dp(16), 0);
+        overlay.addView(peerCard, peerCardParams);
 
         LinearLayout livePill = new LinearLayout(this);
         livePill.setGravity(Gravity.CENTER_VERTICAL);
@@ -119,8 +124,8 @@ public final class RtcViewerActivity extends Activity {
 
         FrameLayout.LayoutParams liveParams =
                 new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        liveParams.topMargin = dp(28);
-        root.addView(livePill, liveParams);
+        liveParams.topMargin = dp(18);
+        overlay.addView(livePill, liveParams);
 
         LinearLayout palette = new LinearLayout(this);
         palette.setOrientation(LinearLayout.VERTICAL);
@@ -181,7 +186,7 @@ public final class RtcViewerActivity extends Activity {
         FrameLayout.LayoutParams paletteParams =
                 new FrameLayout.LayoutParams(dp(72), -2, Gravity.END | Gravity.CENTER_VERTICAL);
         paletteParams.setMargins(0, dp(72), dp(10), dp(86));
-        root.addView(paletteScroll, paletteParams);
+        overlay.addView(paletteScroll, paletteParams);
 
         LinearLayout rail = new LinearLayout(this);
         rail.setGravity(Gravity.CENTER_VERTICAL);
@@ -203,7 +208,7 @@ public final class RtcViewerActivity extends Activity {
         FrameLayout.LayoutParams railLayout =
                 new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
         railLayout.setMargins(dp(12), 0, dp(12), dp(14));
-        root.addView(rail, railLayout);
+        overlay.addView(rail, railLayout);
 
         setContentView(root);
 

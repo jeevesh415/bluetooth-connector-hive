@@ -93,7 +93,13 @@ public final class WebDashboardActivity extends Activity {
             }
         });
         view.addJavascriptInterface(new Bridge(), "AndroidBridge");
-        setContentView(view);
+        com.jeevesh415.blutoothconnector.ui.HiveUi.styleSystemBars(
+                this, com.jeevesh415.blutoothconnector.ui.HiveUi.BG);
+        android.widget.FrameLayout shell = new android.widget.FrameLayout(this);
+        shell.setBackgroundColor(com.jeevesh415.blutoothconnector.ui.HiveUi.BG);
+        com.jeevesh415.blutoothconnector.ui.HiveUi.applyEdgeToEdgeInsets(shell, 0, 0, 0, 0);
+        shell.addView(view, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        setContentView(shell);
 
         try {
             ConnectionService.attach(this, connection);

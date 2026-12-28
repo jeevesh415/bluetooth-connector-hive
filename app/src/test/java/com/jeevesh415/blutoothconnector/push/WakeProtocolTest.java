@@ -13,18 +13,17 @@ import org.junit.Test;
 public final class WakeProtocolTest {
     private static final long BASE_MS = 1_800_000_000_000L;
 
-    @Test public void endpointValidationAcceptsHttpsAndPrivateHttpOnly() {
+    @Test public void endpointValidationAcceptsHttpsOnly() {
         assertTrue(WakeProtocol.isValidEndpointUrl("https://ntfy.sh/upAbCdEf123456"));
         assertTrue(WakeProtocol.isValidEndpointUrl("https://push.example.org:8443/up/token?foo=bar"));
-        assertTrue(WakeProtocol.isValidEndpointUrl("http://127.0.0.1:8080/up123"));
-        assertTrue(WakeProtocol.isValidEndpointUrl("http://192.168.1.25:8080/up123"));
-        assertTrue(WakeProtocol.isValidEndpointUrl("http://100.88.12.34:8080/up123"));
-        assertTrue(WakeProtocol.isValidEndpointUrl("http://10.0.0.5:8080/up123"));
+        assertTrue(WakeProtocol.isValidEndpointUrl("https://100.88.12.34:8443/up123"));
 
         assertFalse(WakeProtocol.isValidEndpointUrl(null));
         assertFalse(WakeProtocol.isValidEndpointUrl(""));
-        assertFalse(WakeProtocol.isValidEndpointUrl("http://ntfy.sh/up123")); // public plaintext blocked
-        assertFalse(WakeProtocol.isValidEndpointUrl("http://100.63.0.1/up123")); // outside CGNAT
+        assertFalse(WakeProtocol.isValidEndpointUrl("http://ntfy.sh/up123")); // plaintext blocked
+        assertFalse(WakeProtocol.isValidEndpointUrl("http://127.0.0.1:8080/up123")); // Android blocks cleartext by default
+        assertFalse(WakeProtocol.isValidEndpointUrl("http://192.168.1.25:8080/up123"));
+        assertFalse(WakeProtocol.isValidEndpointUrl("http://100.63.0.1/up123"));
         assertFalse(WakeProtocol.isValidEndpointUrl("https://user:pass@ntfy.sh/up123"));
         assertFalse(WakeProtocol.isValidEndpointUrl("https://ntfy.sh/up123#frag"));
         assertFalse(WakeProtocol.isValidEndpointUrl("https://ntfy.sh/up123\r\nX-Evil: 1"));

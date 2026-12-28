@@ -108,6 +108,21 @@ public final class UnifiedPushClient {
         return token;
     }
 
+    /** Re-registers the existing distributor/token on app startup per AND_3.1.0. */
+    public static void refreshIfRegistered(Context context) {
+        if (context == null) return;
+        String pkg = UnifiedPushStore.distributorPackage(context);
+        String token = UnifiedPushStore.connectionToken(context);
+        if (pkg.isEmpty() || token.isEmpty()) return;
+        Intent intent = new Intent(ACTION_REGISTER);
+        intent.setPackage(pkg);
+        intent.putExtra(EXTRA_TOKEN, token);
+        intent.putExtra(EXTRA_MESSAGE_FOR_DISTRIBUTOR, "Bluetooth Connector Hive wake signal");
+        try {
+            sendWithIdentity(context, intent);
+        } catch (Exception ignored) {}
+    }
+
     public static void unregister(Context context) {
         String pkg = UnifiedPushStore.distributorPackage(context);
         String token = UnifiedPushStore.connectionToken(context);

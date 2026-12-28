@@ -28,6 +28,7 @@ import com.jeevesh415.blutoothconnector.media.RtcIceConfig;
 import com.jeevesh415.blutoothconnector.protocol.Frame;
 import com.jeevesh415.blutoothconnector.protocol.Protocol;
 import com.jeevesh415.blutoothconnector.protocol.ReliableCommandClient;
+import com.jeevesh415.blutoothconnector.push.UnifiedPushClient;
 import com.jeevesh415.blutoothconnector.push.UnifiedPushStore;
 import com.jeevesh415.blutoothconnector.push.WakeProtocol;
 import com.jeevesh415.blutoothconnector.transport.DeviceSession;
@@ -186,6 +187,9 @@ public final class MainActivity extends Activity {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         buildUi();
+        if (state == null) {
+            UnifiedPushClient.refreshIfRegistered(this);
+        }
         if (state == null && !PermissionsPrefs.isSetupCompleted(this)) {
             openPermissionsScreen(true);
             ensureConnectionService();
@@ -345,16 +349,15 @@ public final class MainActivity extends Activity {
         final int textPrimary = HiveUi.TEXT;
         final int textSecondary = HiveUi.MUTED;
 
-        getWindow().setStatusBarColor(bg);
-        getWindow().setNavigationBarColor(bg);
-        getWindow().getDecorView().setSystemUiVisibility(0);
+        HiveUi.styleSystemBars(this, bg);
 
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.setBackgroundColor(bg);
+        scroll.setClipToPadding(false);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(18), dp(20), dp(18), dp(28));
+        HiveUi.applyEdgeToEdgeInsets(root, 18, 20, 18, 28);
 
         // A ScrollView renders only its direct child. Without this attachment,
         // the controls are built off-screen and the launcher appears completely blank.

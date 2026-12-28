@@ -383,6 +383,70 @@ public final class HiveUi {
         return row;
     }
 
+    /**
+     * Styles system bars for dark UI cleanly across Android 10–17+:
+     * uses WindowInsetsController on API 30+ and skips deprecated color setters on API 35+.
+     */
+    @SuppressWarnings("deprecation")
+    public static void styleSystemBars(android.app.Activity activity, int bgColor) {
+        if (activity == null) return;
+        android.view.Window window = activity.getWindow();
+        if (window == null) return;
+        if (android.os.Build.VERSION.SDK_INT < 35) {
+            window.setStatusBarColor(bgColor);
+            window.setNavigationBarColor(bgColor);
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            android.view.WindowInsetsController ctrl = window.getInsetsController();
+            if (ctrl != null) {
+                ctrl.setSystemBarsAppearance(
+                        0,
+                        android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+            }
+        } else {
+            window.getDecorView().setSystemUiVisibility(0);
+        }
+    }
+
+    /**
+     * Applies safe system-bar and display-cutout insets on top of base padding so UI never
+     * overlaps the status bar, camera cutout, or gesture bar under forced edge-to-edge (API 35+).
+     */
+    @SuppressWarnings("deprecation")
+    public static void applyEdgeToEdgeInsets(
+            View target, int leftDp, int topDp, int rightDp, int bottomDp) {
+        if (target == null) return;
+        final int baseL = dp(target.getContext(), leftDp);
+        final int baseT = dp(target.getContext(), topDp);
+        final int baseR = dp(target.getContext(), rightDp);
+        final int baseB = dp(target.getContext(), bottomDp);
+        target.setPadding(baseL, baseT, baseR, baseB);
+        target.setOnApplyWindowInsetsListener((v, insets) -> {
+            int l;
+            int t;
+            int r;
+            int b;
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets sys = insets.getInsets(
+                        android.view.WindowInsets.Type.systemBars()
+                                | android.view.WindowInsets.Type.displayCutout());
+                l = sys.left;
+                t = sys.top;
+                r = sys.right;
+                b = sys.bottom;
+            } else {
+                l = insets.getSystemWindowInsetLeft();
+                t = insets.getSystemWindowInsetTop();
+                r = insets.getSystemWindowInsetRight();
+                b = insets.getSystemWindowInsetBottom();
+            }
+            v.setPadding(baseL + l, baseT + t, baseR + r, baseB + b);
+            return insets;
+        });
+        target.requestApplyInsets();
+    }
+
     private static int lighten(int color, float amount) {
         int r = Math.min(255, Math.round(Color.red(color) + (255 - Color.red(color)) * amount));
         int g = Math.min(255, Math.round(Color.green(color) + (255 - Color.green(color)) * amount));
