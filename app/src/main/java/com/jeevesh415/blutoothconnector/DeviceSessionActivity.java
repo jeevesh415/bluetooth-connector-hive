@@ -846,9 +846,8 @@ public final class DeviceSessionActivity extends Activity {
         return activeClients.computeIfAbsent(
                 session.address(),
                 ignored -> new ReliableCommandClient(
-                        session::sendFrame,
-                        session.metrics::adaptiveTimeoutMs,
-                        session::nextSequence));
+                        session::sendSequenced,
+                        session.metrics::adaptiveTimeoutMs));
     }
 
     private void closeActiveClients() {

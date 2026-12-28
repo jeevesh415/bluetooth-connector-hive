@@ -22,6 +22,11 @@ public final class ReliableCommandClient implements AutoCloseable {
         void send(Frame frame) throws Exception;
     }
 
+    /** Atomically allocates the next wire sequence number and transmits under the session TX lock. */
+    public interface SequencedSender {
+        long send(int version, String type, long timestampMs, JSONObject payload) throws Exception;
+    }
+
     private static final long DEFAULT_FINAL_TIMEOUT_MS = 8000;
     private static final long MIN_FINAL_TIMEOUT_MS = 3000;
     private static final long MAX_FINAL_TIMEOUT_MS = 30000;
@@ -29,6 +34,7 @@ public final class ReliableCommandClient implements AutoCloseable {
     private static final int MAX_ATTEMPTS = 4;
 
     private final Sender sender;
+    private final SequencedSender sequencedSender;
     private final LongSupplier timeoutSupplier;
     private final LongSupplier sequenceSupplier;
     private final Map<String, Pending> pending = new ConcurrentHashMap<>();
@@ -81,10 +87,23 @@ public final class ReliableCommandClient implements AutoCloseable {
             LongSupplier sequenceSupplier) {
         if (sender == null) throw new IllegalArgumentException("sender");
         this.sender = sender;
+        this.sequencedSender = null;
         this.timeoutSupplier = timeoutSupplier == null
                 ? () -> DEFAULT_FINAL_TIMEOUT_MS
                 : timeoutSupplier;
         this.sequenceSupplier = sequenceSupplier;
+    }
+
+    public ReliableCommandClient(
+            SequencedSender sequencedSender,
+            LongSupplier timeoutSupplier) {
+        if (sequencedSender == null) throw new IllegalArgumentException("sequencedSender");
+        this.sender = null;
+        this.sequencedSender = sequencedSender;
+        this.timeoutSupplier = timeoutSupplier == null
+                ? () -> DEFAULT_FINAL_TIMEOUT_MS
+                : timeoutSupplier;
+        this.sequenceSupplier = null;
     }
 
     public CompletableFuture<Frame> execute(
@@ -186,13 +205,21 @@ public final class ReliableCommandClient implements AutoCloseable {
                     .put("operation", state.operation)
                     .put("arguments", state.arguments);
 
-            long seq = nextSequence(state, firstAttempt);
-            sender.send(new Frame(
-                    Protocol.VERSION,
-                    Protocol.COMMAND,
-                    seq,
-                    System.currentTimeMillis(),
-                    payload));
+            if (sequencedSender != null) {
+                sequencedSender.send(
+                        Protocol.VERSION,
+                        Protocol.COMMAND,
+                        System.currentTimeMillis(),
+                        payload);
+            } else {
+                long seq = nextSequence(state, firstAttempt);
+                sender.send(new Frame(
+                        Protocol.VERSION,
+                        Protocol.COMMAND,
+                        seq,
+                        System.currentTimeMillis(),
+                        payload));
+            }
         } catch (Exception e) {
             if (attempt >= MAX_ATTEMPTS) {
                 Pending removed = pending.remove(requestId);

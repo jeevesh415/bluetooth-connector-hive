@@ -1,6 +1,6 @@
 //! Adaptive multi-path Hive scheduler (bounded paths, total_cmp sorting, safe observations).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::math::{optimal_inflight_window, spectral_high_freq_ratio, RttEstimator};
 use crate::photon::{compute_link_budget, Band, LinkBudget};
@@ -161,7 +161,7 @@ pub struct Allocation {
 
 #[derive(Debug, Default)]
 pub struct HiveScheduler {
-    paths: HashMap<String, PathState>,
+    paths: BTreeMap<String, PathState>,
     total_observations: u64,
 }
 
@@ -295,5 +295,29 @@ mod tests {
         }
         let best = sched.best_control_path().unwrap();
         assert_eq!(best.id, "bt0");
+    }
+
+    #[test]
+    fn allocation_and_control_selection_are_insertion_order_deterministic() {
+        let mut a = HiveScheduler::new();
+        a.observe("bt0", LinkKind::BluetoothControl, 200_000.0, 20.0);
+        a.observe("l2cap1", LinkKind::BluetoothL2cap, 200_000.0, 20.0);
+        a.observe("wfd2", LinkKind::WifiDirect, 50_000_000.0, 20.0);
+        a.observe("aware3", LinkKind::WifiAware, 50_000_000.0, 20.0);
+
+        let mut b = HiveScheduler::new();
+        b.observe("aware3", LinkKind::WifiAware, 50_000_000.0, 20.0);
+        b.observe("wfd2", LinkKind::WifiDirect, 50_000_000.0, 20.0);
+        b.observe("l2cap1", LinkKind::BluetoothL2cap, 200_000.0, 20.0);
+        b.observe("bt0", LinkKind::BluetoothControl, 200_000.0, 20.0);
+
+        assert_eq!(a.best_control_path().unwrap().id, b.best_control_path().unwrap().id);
+        let aa = a.allocate(1_048_576, 1, 8);
+        let ab = b.allocate(1_048_576, 1, 8);
+        assert_eq!(aa.len(), ab.len());
+        for (x, y) in aa.iter().zip(ab.iter()) {
+            assert_eq!(x.path_id, y.path_id);
+            assert_eq!(x.fraction.to_bits(), y.fraction.to_bits());
+        }
     }
 }

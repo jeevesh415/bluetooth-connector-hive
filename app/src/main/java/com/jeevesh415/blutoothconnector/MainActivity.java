@@ -1686,9 +1686,8 @@ public final class MainActivity extends Activity {
         commandClients.computeIfAbsent(
                 session.address(),
                 ignored -> new ReliableCommandClient(
-                        session::sendFrame,
-                        session.metrics::adaptiveTimeoutMs,
-                        session::nextSequence));
+                        session::sendSequenced,
+                        session.metrics::adaptiveTimeoutMs));
     }
 
     private int peerCount() {

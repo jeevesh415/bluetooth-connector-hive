@@ -70,7 +70,7 @@ public final class TransferFilesCapability implements Capability {
 
         if ("delete".equals(op)) {
             String name = args.optString("name", "");
-            if (name.isEmpty() || name.contains("/") || name.contains("\\") || name.contains("..")) {
+            if (!isSafeSingleFilename(name)) {
                 throw new SecurityException("Invalid filename");
             }
             File target = new File(root, name);
@@ -87,5 +87,18 @@ public final class TransferFilesCapability implements Capability {
         }
 
         throw new IllegalArgumentException("Unsupported files.manage operation: " + op);
+    }
+
+    static boolean isSafeSingleFilename(String name) {
+        if (name == null || name.isEmpty() || ".".equals(name) || "..".equals(name)) {
+            return false;
+        }
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c == '\0' || c == '/' || c == '\\') {
+                return false;
+            }
+        }
+        return true;
     }
 }

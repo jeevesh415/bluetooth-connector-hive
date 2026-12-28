@@ -32,11 +32,51 @@ public final class RtcIceConfig {
             char c = t.charAt(i);
             if (c <= 0x20 || c == 0x7F) return false;
         }
-        String lower = t.toLowerCase(java.util.Locale.US);
-        return lower.startsWith("turn:")
-                || lower.startsWith("turns:")
-                || lower.startsWith("stun:")
-                || lower.startsWith("stuns:");
+        int colon = t.indexOf(':');
+        if (colon <= 0) return false;
+        String scheme = t.substring(0, colon).toLowerCase(java.util.Locale.US);
+        if (!"turn".equals(scheme)
+                && !"turns".equals(scheme)
+                && !"stun".equals(scheme)
+                && !"stuns".equals(scheme)) {
+            return false;
+        }
+        String rest = t.substring(colon + 1);
+        int q = rest.indexOf('?');
+        String hostPort = q >= 0 ? rest.substring(0, q) : rest;
+        if (hostPort.isEmpty() || hostPort.startsWith("/") || hostPort.contains("@")) {
+            return false;
+        }
+        String host;
+        if (hostPort.startsWith("[")) {
+            int close = hostPort.indexOf(']');
+            if (close <= 1) return false;
+            host = hostPort.substring(1, close);
+            if (close + 1 < hostPort.length()) {
+                if (hostPort.charAt(close + 1) != ':' || !isValidPort(hostPort.substring(close + 2))) {
+                    return false;
+                }
+            }
+        } else {
+            int pColon = hostPort.lastIndexOf(':');
+            if (pColon >= 0) {
+                host = hostPort.substring(0, pColon);
+                if (!isValidPort(hostPort.substring(pColon + 1))) return false;
+            } else {
+                host = hostPort;
+            }
+        }
+        return !host.isEmpty() && !host.contains(":") && !host.contains("/");
+    }
+
+    private static boolean isValidPort(String raw) {
+        if (raw.isEmpty() || raw.length() > 5) return false;
+        try {
+            int p = Integer.parseInt(raw);
+            return p >= 1 && p <= 65535;
+        } catch (NumberFormatException ignored) {
+            return false;
+        }
     }
 
     public static void save(Context context, String turnUrl, String username, String password) {
