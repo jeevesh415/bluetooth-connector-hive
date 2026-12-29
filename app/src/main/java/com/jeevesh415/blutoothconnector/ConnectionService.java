@@ -97,6 +97,7 @@ public final class ConnectionService extends Service {
     private final CommandRouter router = new CommandRouter(registry);
 
     private volatile MultiDeviceManager peers;
+    private volatile BluetoothAdapter bluetoothAdapter;
     private volatile TcpBulkEndpoint bulk;
     private volatile BluetoothL2capBulkTransport bluetoothBulk;
     private volatile WifiDirectPathManager wifiDirect;
@@ -483,6 +484,66 @@ public final class ConnectionService extends Service {
         }
     }
 
+    public boolean hasBluetoothConnectPermission() {
+        return Build.VERSION.SDK_INT < 31
+                || checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+    }
+
+    @SuppressWarnings("deprecation")
+    private BluetoothAdapter resolveBluetoothAdapter() {
+        try {
+            android.bluetooth.BluetoothManager bm =
+                    getSystemService(android.bluetooth.BluetoothManager.class);
+            if (bm != null) {
+                BluetoothAdapter adapter = bm.getAdapter();
+                if (adapter != null) return adapter;
+            }
+        } catch (RuntimeException error) {
+            lastServiceError = formatError(error);
+        }
+        try {
+            return BluetoothAdapter.getDefaultAdapter();
+        } catch (RuntimeException error) {
+            lastServiceError = formatError(error);
+            return null;
+        }
+    }
+
+    private void registerCapabilitySafe(
+            java.util.function.Supplier<com.jeevesh415.blutoothconnector.capability.Capability> factory) {
+        try {
+            registry.register(factory.get());
+        } catch (RuntimeException error) {
+            android.util.Log.w("HiveService", "Capability unavailable: " + formatError(error));
+            lastServiceError = formatError(error);
+        }
+    }
+
+    private synchronized void ensureBluetoothBulkStarted() {
+        if (!hasBluetoothConnectPermission()) return;
+        BluetoothAdapter adapter = bluetoothAdapter;
+        if (adapter == null) return;
+        if (bluetoothBulk != null && bluetoothBulk.available()) return;
+        if (bluetoothBulk != null) {
+            try { bluetoothBulk.close(); } catch (Exception ignored) {}
+        }
+        bluetoothBulk = new BluetoothL2capBulkTransport(adapter);
+        try {
+            bluetoothBulk.start(
+                    new File(getFilesDir(), "transfers"),
+                    new BluetoothL2capBulkTransport.Listener() {
+                        @Override public void onTransferComplete(File file) {}
+
+                        @Override public void onError(Exception error) {
+                            lastServiceError = formatError(error);
+                        }
+                    });
+        } catch (RuntimeException error) {
+            lastServiceError = formatError(error);
+        }
+    }
+
     @Override public void onCreate() {
         super.onCreate();
         createNotificationChannel();
@@ -492,74 +553,75 @@ public final class ConnectionService extends Service {
             syncForegroundServiceTypeSafe();
         }
 
-        registry.register(new DeviceInfoCapability());
-        registry.register(new DeviceStateCapability(this));
-        registry.register(new RemoteControlCapability());
-        registry.register(new AppControlCapability(this));
-        registry.register(new DevicePolicyCapability(this));
-        registry.register(new UiInspectCapability());
-        registry.register(new SensorControlCapability(this));
-        registry.register(new FlashlightCapability(this));
-        registry.register(new ClipboardCapability(this));
-        registry.register(new RingPhoneCapability(this));
-        registry.register(new TransferFilesCapability(this));
+        registerCapabilitySafe(DeviceInfoCapability::new);
+        registerCapabilitySafe(() -> new DeviceStateCapability(this));
+        registerCapabilitySafe(RemoteControlCapability::new);
+        registerCapabilitySafe(() -> new AppControlCapability(this));
+        registerCapabilitySafe(() -> new DevicePolicyCapability(this));
+        registerCapabilitySafe(UiInspectCapability::new);
+        registerCapabilitySafe(() -> new SensorControlCapability(this));
+        registerCapabilitySafe(() -> new FlashlightCapability(this));
+        registerCapabilitySafe(() -> new ClipboardCapability(this));
+        registerCapabilitySafe(() -> new RingPhoneCapability(this));
+        registerCapabilitySafe(() -> new TransferFilesCapability(this));
 
-        BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
-        if (adapter == null) return;
-
+        BluetoothAdapter adapter = resolveBluetoothAdapter();
+        this.bluetoothAdapter = adapter;
         ensureBulkEndpoint();
+        if (adapter == null) {
+            lastServiceError = "Bluetooth adapter unavailable";
+            registerNetworkTopologyMonitor();
+            return;
+        }
 
-        bluetoothBulk = new BluetoothL2capBulkTransport(adapter);
-        bluetoothBulk.start(
-                new File(getFilesDir(), "transfers"),
-                new BluetoothL2capBulkTransport.Listener() {
-                    @Override public void onTransferComplete(File file) {}
-
-                    @Override public void onError(Exception error) {
-                        lastServiceError = formatError(error);
-                    }
-                });
-
-        peers = new MultiDeviceManager(
-                this,
-                adapter,
-                new MultiDeviceManager.Listener() {
-                    @Override public void onConnected(DeviceSession session) {
-                        wakeHandler.removeCallbacks(wakeStopRunnable);
-                        // Capabilities are withheld until the signed handshake completes.
-                    }
-
-                    @Override public void onFrame(DeviceSession session, Frame frame) {
-                        handleFrame(session, frame);
-                    }
-
-                    @Override public void onDisconnected(
-                            DeviceSession session,
-                            Exception error) {
-                        RtcPeerManager localRtc = rtc;
-                        if (localRtc != null) {
-                            localRtc.stop(session.address());
+        try {
+            peers = new MultiDeviceManager(
+                    this,
+                    adapter,
+                    new MultiDeviceManager.Listener() {
+                        @Override public void onConnected(DeviceSession session) {
+                            wakeHandler.removeCallbacks(wakeStopRunnable);
+                            // Capabilities are withheld until the signed handshake completes.
                         }
-                        clearPeerMediaState(session.address());
-                        if (wakeSessionActive && !standbyActive && !hasAnyActiveMediaShare()) {
-                            MultiDeviceManager mgr = peers;
-                            if (mgr == null || mgr.sessions().isEmpty()) {
-                                wakeHandler.removeCallbacks(wakeStopRunnable);
-                                wakeHandler.postDelayed(wakeStopRunnable, WAKE_DISCONNECT_GRACE_MS);
+
+                        @Override public void onFrame(DeviceSession session, Frame frame) {
+                            handleFrame(session, frame);
+                        }
+
+                        @Override public void onDisconnected(
+                                DeviceSession session,
+                                Exception error) {
+                            RtcPeerManager localRtc = rtc;
+                            if (localRtc != null) {
+                                localRtc.stop(session.address());
+                            }
+                            clearPeerMediaState(session.address());
+                            if (wakeSessionActive && !standbyActive && !hasAnyActiveMediaShare()) {
+                                MultiDeviceManager mgr = peers;
+                                if (mgr == null || mgr.sessions().isEmpty()) {
+                                    wakeHandler.removeCallbacks(wakeStopRunnable);
+                                    wakeHandler.postDelayed(wakeStopRunnable, WAKE_DISCONNECT_GRACE_MS);
+                                }
                             }
                         }
-                    }
 
-                    @Override public void onConnectError(
-                            BluetoothDevice device,
-                            Exception error) {
-                        lastServiceError = formatError(error);
-                    }
-                });
+                        @Override public void onConnectError(
+                                BluetoothDevice device,
+                                Exception error) {
+                            lastServiceError = formatError(error);
+                        }
+                    });
+        } catch (RuntimeException error) {
+            android.util.Log.e("HiveService", "MultiDeviceManager init failed", error);
+            lastServiceError = formatError(error);
+            peers = null;
+        }
 
-        // Defer socket accept startup off the main thread when possible via commandExecutor.
+        // Defer Bluetooth socket accept startup until runtime permission is granted.
         registerBluetoothStateMonitor();
-        commandExecutor.execute(this::ensureReceiverListening);
+        if (hasBluetoothConnectPermission()) {
+            commandExecutor.execute(this::ensureReceiverListening);
+        }
         registerNetworkTopologyMonitor();
     }
 
@@ -1065,12 +1127,16 @@ public final class ConnectionService extends Service {
     }
 
     private void createNotificationChannel() {
-        NotificationManager nm = getSystemService(NotificationManager.class);
-        if (nm == null) return;
-        nm.createNotificationChannel(new NotificationChannel(
-                CHANNEL,
-                "Bluetooth connection",
-                NotificationManager.IMPORTANCE_LOW));
+        try {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm == null) return;
+            nm.createNotificationChannel(new NotificationChannel(
+                    CHANNEL,
+                    "Bluetooth connection",
+                    NotificationManager.IMPORTANCE_LOW));
+        } catch (RuntimeException error) {
+            lastServiceError = formatError(error);
+        }
     }
 
     private Notification notification() {
@@ -1124,6 +1190,11 @@ public final class ConnectionService extends Service {
     }
 
     public synchronized void ensureReceiverListening() {
+        if (!hasBluetoothConnectPermission()) {
+            lastReceiverError = null;
+            return;
+        }
+        ensureBluetoothBulkStarted();
         MultiDeviceManager manager = peers;
         if (manager == null) return;
         if (manager.isReceiverListening()) {
@@ -1181,21 +1252,27 @@ public final class ConnectionService extends Service {
 
     private synchronized void registerBluetoothStateMonitor() {
         if (bluetoothStateReceiver != null) return;
-        bluetoothStateReceiver = new android.content.BroadcastReceiver() {
+        android.content.BroadcastReceiver receiver = new android.content.BroadcastReceiver() {
             @Override public void onReceive(android.content.Context ctx, Intent intent) {
                 if (!BluetoothAdapter.ACTION_STATE_CHANGED.equals(intent.getAction())) return;
                 int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
-                if (state == BluetoothAdapter.STATE_ON) {
+                if (state == BluetoothAdapter.STATE_ON && hasBluetoothConnectPermission()) {
                     commandExecutor.execute(ConnectionService.this::ensureReceiverListening);
                 }
             }
         };
         android.content.IntentFilter filter =
                 new android.content.IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED);
-        if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(bluetoothStateReceiver, filter, RECEIVER_EXPORTED);
-        } else {
-            registerReceiver(bluetoothStateReceiver, filter);
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(receiver, filter, RECEIVER_EXPORTED);
+            } else {
+                registerReceiver(receiver, filter);
+            }
+            bluetoothStateReceiver = receiver;
+        } catch (RuntimeException error) {
+            lastServiceError = formatError(error);
+            bluetoothStateReceiver = null;
         }
     }
 

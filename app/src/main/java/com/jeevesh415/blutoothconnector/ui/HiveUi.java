@@ -384,28 +384,29 @@ public final class HiveUi {
     }
 
     /**
-     * Styles system bars for dark UI cleanly across Android 10–17+:
-     * uses WindowInsetsController on API 30+ and skips deprecated color setters on API 35+.
+     * Styles system bars for dark UI cleanly across Android 10–17+.
+     * Must be called after setContentView() so the DecorView is already installed.
      */
     @SuppressWarnings("deprecation")
     public static void styleSystemBars(android.app.Activity activity, int bgColor) {
         if (activity == null) return;
-        android.view.Window window = activity.getWindow();
-        if (window == null) return;
-        if (android.os.Build.VERSION.SDK_INT < 35) {
-            window.setStatusBarColor(bgColor);
-            window.setNavigationBarColor(bgColor);
-        }
-        if (android.os.Build.VERSION.SDK_INT >= 30) {
-            android.view.WindowInsetsController ctrl = window.getInsetsController();
-            if (ctrl != null) {
-                ctrl.setSystemBarsAppearance(
-                        0,
-                        android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                                | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+        try {
+            android.view.Window window = activity.getWindow();
+            if (window == null) return;
+            if (android.os.Build.VERSION.SDK_INT < 35) {
+                window.setStatusBarColor(bgColor);
+                window.setNavigationBarColor(bgColor);
             }
-        } else {
-            window.getDecorView().setSystemUiVisibility(0);
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                Api30Insets.clearLightSystemBars(window);
+            } else {
+                View decor = window.peekDecorView();
+                if (decor != null) {
+                    decor.setSystemUiVisibility(0);
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Avoid crashing app launch over OEM-specific system-bar styling quirks.
         }
     }
 
@@ -423,28 +424,126 @@ public final class HiveUi {
         final int baseB = dp(target.getContext(), bottomDp);
         target.setPadding(baseL, baseT, baseR, baseB);
         target.setOnApplyWindowInsetsListener((v, insets) -> {
-            int l;
-            int t;
-            int r;
-            int b;
+            if (insets == null) return null;
+            int[] pad;
             if (android.os.Build.VERSION.SDK_INT >= 30) {
-                android.graphics.Insets sys = insets.getInsets(
-                        android.view.WindowInsets.Type.systemBars()
-                                | android.view.WindowInsets.Type.displayCutout());
-                l = sys.left;
-                t = sys.top;
-                r = sys.right;
-                b = sys.bottom;
+                pad = Api30Insets.systemBarAndCutoutInsets(insets);
             } else {
-                l = insets.getSystemWindowInsetLeft();
-                t = insets.getSystemWindowInsetTop();
-                r = insets.getSystemWindowInsetRight();
-                b = insets.getSystemWindowInsetBottom();
+                pad = new int[] {
+                    insets.getSystemWindowInsetLeft(),
+                    insets.getSystemWindowInsetTop(),
+                    insets.getSystemWindowInsetRight(),
+                    insets.getSystemWindowInsetBottom()
+                };
             }
-            v.setPadding(baseL + l, baseT + t, baseR + r, baseB + b);
+            v.setPadding(baseL + pad[0], baseT + pad[1], baseR + pad[2], baseB + pad[3]);
             return insets;
         });
-        target.requestApplyInsets();
+        if (target.isAttachedToWindow()) {
+            target.requestApplyInsets();
+        } else {
+            target.post(target::requestApplyInsets);
+        }
+    }
+
+    /**
+     * Shows a copyable diagnostic screen instead of crashing silently back to the home screen
+     * if an unexpected runtime error occurs during Activity startup.
+     */
+    public static void showStartupError(
+            android.app.Activity activity, String screenName, Throwable error) {
+        if (activity == null) return;
+        try {
+            java.io.StringWriter sw = new java.io.StringWriter();
+            java.io.PrintWriter pw = new java.io.PrintWriter(sw);
+            if (error != null) {
+                error.printStackTrace(pw);
+            } else {
+                pw.println("Unknown startup error");
+            }
+            pw.flush();
+            final String details = "Screen: " + screenName
+                    + "\nDevice: " + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL
+                    + "\nAndroid API: " + android.os.Build.VERSION.SDK_INT
+                    + " (" + android.os.Build.VERSION.RELEASE + ")\n\n"
+                    + sw.toString();
+
+            android.widget.ScrollView scroll = new android.widget.ScrollView(activity);
+            scroll.setBackgroundColor(BG);
+            LinearLayout root = new LinearLayout(activity);
+            root.setOrientation(LinearLayout.VERTICAL);
+            root.setPadding(dp(activity, 18), dp(activity, 28), dp(activity, 18), dp(activity, 28));
+
+            TextView title = new TextView(activity);
+            title.setText("Hive Startup Error");
+            title.setTextSize(20);
+            title.setTypeface(null, Typeface.BOLD);
+            title.setTextColor(ROSE);
+            root.addView(title);
+
+            TextView hint = new TextView(activity);
+            hint.setText("Copy and share this exact error so it can be fixed:");
+            hint.setTextSize(12);
+            hint.setTextColor(MUTED);
+            hint.setPadding(0, dp(activity, 6), 0, dp(activity, 12));
+            root.addView(hint);
+
+            TextView copyBtn = new TextView(activity);
+            copyBtn.setText("Copy Error");
+            copyBtn.setTextSize(14);
+            copyBtn.setTypeface(null, Typeface.BOLD);
+            copyBtn.setTextColor(Color.WHITE);
+            copyBtn.setGravity(Gravity.CENTER);
+            copyBtn.setPadding(dp(activity, 16), dp(activity, 12), dp(activity, 16), dp(activity, 12));
+            copyBtn.setBackground(rippleCard(BLUE, dp(activity, 14), 0, 0));
+            copyBtn.setOnClickListener(v -> {
+                try {
+                    android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                            activity.getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(android.content.ClipData.newPlainText("Hive Error", details));
+                        copyBtn.setText("Copied");
+                    }
+                } catch (RuntimeException ignored) {}
+            });
+            root.addView(copyBtn, new LinearLayout.LayoutParams(-1, -2));
+
+            TextView trace = new TextView(activity);
+            trace.setText(details);
+            trace.setTextSize(11);
+            trace.setTypeface(Typeface.MONOSPACE);
+            trace.setTextColor(TEXT);
+            trace.setTextIsSelectable(true);
+            trace.setPadding(0, dp(activity, 14), 0, 0);
+            root.addView(trace);
+
+            scroll.addView(root, new android.widget.ScrollView.LayoutParams(-1, -2));
+            activity.setContentView(scroll);
+            applyEdgeToEdgeInsets(root, 18, 28, 18, 28);
+            styleSystemBars(activity, BG);
+        } catch (RuntimeException ignored) {}
+    }
+
+    /** Isolated API 30+ helper so API 29 ART never resolves WindowInsets.Type/Controller. */
+    @android.annotation.TargetApi(30)
+    private static final class Api30Insets {
+        static void clearLightSystemBars(android.view.Window window) {
+            if (window.peekDecorView() == null) return;
+            android.view.WindowInsetsController ctrl = window.getInsetsController();
+            if (ctrl != null) {
+                ctrl.setSystemBarsAppearance(
+                        0,
+                        android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+            }
+        }
+
+        static int[] systemBarAndCutoutInsets(android.view.WindowInsets insets) {
+            android.graphics.Insets sys = insets.getInsets(
+                    android.view.WindowInsets.Type.systemBars()
+                            | android.view.WindowInsets.Type.displayCutout());
+            return new int[] { sys.left, sys.top, sys.right, sys.bottom };
+        }
     }
 
     private static int lighten(int color, float amount) {

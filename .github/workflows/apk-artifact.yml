@@ -58,7 +58,20 @@ jobs:
               "Launcher UI content must be attached as the ScrollView's direct child."
           )
           assert "setContentView(shell);" in source, "Launcher shell must be installed as the Activity content view."
-          print("Launcher UI attachment check passed.")
+          for rel in [
+              "app/src/main/java/com/jeevesh415/blutoothconnector/MainActivity.java",
+              "app/src/main/java/com/jeevesh415/blutoothconnector/PermissionsActivity.java",
+              "app/src/main/java/com/jeevesh415/blutoothconnector/DeviceSessionActivity.java",
+              "app/src/main/java/com/jeevesh415/blutoothconnector/RtcViewerActivity.java",
+              "app/src/main/java/com/jeevesh415/blutoothconnector/WebDashboardActivity.java",
+          ]:
+              text = Path(rel).read_text()
+              scv = text.find("setContentView(")
+              ssb = text.find("styleSystemBars(")
+              assert scv != -1, f"Missing setContentView in {rel}"
+              assert ssb != -1, f"Missing styleSystemBars in {rel}"
+              assert ssb > scv, f"{rel}: styleSystemBars() must run AFTER setContentView()!"
+          print("Launcher UI attachment and system-bar ordering checks passed.")
           PY
 
       - name: Install Android NDK

@@ -137,11 +137,11 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
             return server != null;
         }
         if (directory == null) throw new IllegalArgumentException("directory");
-        if (!directory.exists() && !directory.mkdirs()) {
-            throw new IllegalStateException("Cannot create Bluetooth bulk directory");
-        }
 
         try {
+            if (!directory.exists() && !directory.mkdirs() && !directory.isDirectory()) {
+                throw new IllegalStateException("Cannot create Bluetooth bulk directory");
+            }
             BluetoothServerSocket candidate =
                     adapter.listenUsingL2capChannel();
             this.server = candidate;

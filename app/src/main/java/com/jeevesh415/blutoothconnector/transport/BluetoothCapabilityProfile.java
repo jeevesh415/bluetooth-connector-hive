@@ -29,18 +29,32 @@ public final class BluetoothCapabilityProfile {
     public static BluetoothCapabilityProfile fromAdapter(Context context, BluetoothAdapter a) {
         if (a==null) throw new IllegalArgumentException("Bluetooth adapter");
         if (context == null) throw new IllegalArgumentException("context");
+        PackageManager pm = context.getPackageManager();
         boolean classic = Build.VERSION.SDK_INT >= 5
-                && context.getPackageManager().hasSystemFeature(
-                        PackageManager.FEATURE_BLUETOOTH);
+                && pm != null
+                && safeQuery(() -> pm.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH));
         boolean le = Build.VERSION.SDK_INT >= 21
-                && context.getPackageManager().hasSystemFeature(
-                        PackageManager.FEATURE_BLUETOOTH_LE);
+                && pm != null
+                && safeQuery(() -> pm.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE));
         boolean l2cap = Build.VERSION.SDK_INT >= 29 && le;
-        boolean twoM=Build.VERSION.SDK_INT>=26 && a.isLe2MPhySupported();
-        boolean coded=Build.VERSION.SDK_INT>=26 && a.isLeCodedPhySupported();
-        boolean extended=Build.VERSION.SDK_INT>=26 && a.isLeExtendedAdvertisingSupported();
-        boolean periodic=Build.VERSION.SDK_INT>=26 && a.isLePeriodicAdvertisingSupported();
+        boolean twoM = Build.VERSION.SDK_INT >= 26 && safeQuery(a::isLe2MPhySupported);
+        boolean coded = Build.VERSION.SDK_INT >= 26 && safeQuery(a::isLeCodedPhySupported);
+        boolean extended = Build.VERSION.SDK_INT >= 26 && safeQuery(a::isLeExtendedAdvertisingSupported);
+        boolean periodic = Build.VERSION.SDK_INT >= 26 && safeQuery(a::isLePeriodicAdvertisingSupported);
         return new BluetoothCapabilityProfile(Build.VERSION.SDK_INT,classic,le,l2cap,twoM,coded,extended,periodic);
+    }
+
+    interface BooleanQuery {
+        boolean get();
+    }
+
+    static boolean safeQuery(BooleanQuery query) {
+        if (query == null) return false;
+        try {
+            return query.get();
+        } catch (RuntimeException ignored) {
+            return false;
+        }
     }
 
     public static BluetoothCapabilityProfile forTesting(boolean classic, boolean le, boolean l2cap,

@@ -70,14 +70,19 @@ public final class PermissionsActivity extends Activity {
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
-        firstRun = getIntent().getBooleanExtra(EXTRA_FIRST_RUN, false);
-        buildUi();
         try {
-            serviceBound = ConnectionService.attach(this, serviceConnection);
-        } catch (Exception ignored) {
-            serviceBound = false;
+            firstRun = getIntent().getBooleanExtra(EXTRA_FIRST_RUN, false);
+            buildUi();
+            try {
+                serviceBound = ConnectionService.attach(this, serviceConnection);
+            } catch (Exception ignored) {
+                serviceBound = false;
+            }
+            refreshUi();
+        } catch (RuntimeException error) {
+            android.util.Log.e("HivePerms", "Startup failed", error);
+            HiveUi.showStartupError(this, "PermissionsActivity", error);
         }
-        refreshUi();
     }
 
     @Override protected void onResume() {
@@ -118,8 +123,6 @@ public final class PermissionsActivity extends Activity {
     }
 
     private void buildUi() {
-        HiveUi.styleSystemBars(this, HiveUi.BG);
-
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(HiveUi.BG);
         scroll.setClipToPadding(false);
@@ -234,6 +237,7 @@ public final class PermissionsActivity extends Activity {
 
         scroll.addView(root, new ScrollView.LayoutParams(-1, -2));
         setContentView(scroll);
+        HiveUi.styleSystemBars(this, HiveUi.BG);
     }
 
     private void refreshUi() {

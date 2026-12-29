@@ -125,8 +125,6 @@ public final class DeviceSessionActivity extends Activity {
     }
 
     private void buildUi() {
-        HiveUi.styleSystemBars(this, HiveUi.BG);
-
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(HiveUi.BG);
         scroll.setClipToPadding(false);
@@ -233,6 +231,7 @@ public final class DeviceSessionActivity extends Activity {
 
         scroll.addView(root, new ScrollView.LayoutParams(-1, -2));
         setContentView(scroll);
+        HiveUi.styleSystemBars(this, HiveUi.BG);
     }
 
     private LinearLayout tileRow(View a, View b, View c) {

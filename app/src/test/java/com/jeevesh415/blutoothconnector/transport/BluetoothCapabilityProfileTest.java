@@ -27,4 +27,14 @@ public class BluetoothCapabilityProfileTest {
         BluetoothCapabilityProfile b=BluetoothCapabilityProfile.forTesting(true,false,false,false,false,false,false);
         assertEquals("none",a.negotiateBulk(b));
     }
+    @Test public void safeQueryReturnsFalseOnPermissionOrBinderRuntimeErrors() {
+        assertTrue(BluetoothCapabilityProfile.safeQuery(() -> true));
+        assertFalse(BluetoothCapabilityProfile.safeQuery(() -> {
+            throw new SecurityException("BLUETOOTH_CONNECT denied");
+        }));
+        assertFalse(BluetoothCapabilityProfile.safeQuery(() -> {
+            throw new NullPointerException("Bluetooth service unavailable");
+        }));
+        assertFalse(BluetoothCapabilityProfile.safeQuery(null));
+    }
 }

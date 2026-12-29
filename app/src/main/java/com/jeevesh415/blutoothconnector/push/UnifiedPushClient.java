@@ -111,14 +111,14 @@ public final class UnifiedPushClient {
     /** Re-registers the existing distributor/token on app startup per AND_3.1.0. */
     public static void refreshIfRegistered(Context context) {
         if (context == null) return;
-        String pkg = UnifiedPushStore.distributorPackage(context);
-        String token = UnifiedPushStore.connectionToken(context);
-        if (pkg.isEmpty() || token.isEmpty()) return;
-        Intent intent = new Intent(ACTION_REGISTER);
-        intent.setPackage(pkg);
-        intent.putExtra(EXTRA_TOKEN, token);
-        intent.putExtra(EXTRA_MESSAGE_FOR_DISTRIBUTOR, "Bluetooth Connector Hive wake signal");
         try {
+            String pkg = UnifiedPushStore.distributorPackage(context);
+            String token = UnifiedPushStore.connectionToken(context);
+            if (pkg.isEmpty() || token.isEmpty()) return;
+            Intent intent = new Intent(ACTION_REGISTER);
+            intent.setPackage(pkg);
+            intent.putExtra(EXTRA_TOKEN, token);
+            intent.putExtra(EXTRA_MESSAGE_FOR_DISTRIBUTOR, "Bluetooth Connector Hive wake signal");
             sendWithIdentity(context, intent);
         } catch (Exception ignored) {}
     }
@@ -150,10 +150,7 @@ public final class UnifiedPushClient {
 
     private static void sendWithIdentity(Context context, Intent intent) {
         if (Build.VERSION.SDK_INT >= 34) {
-            Bundle options = BroadcastOptions.makeBasic()
-                    .setShareIdentityEnabled(true)
-                    .toBundle();
-            context.sendBroadcast(intent, null, options);
+            Api34BroadcastHelper.sendWithSharedIdentity(context, intent);
         } else {
             PendingIntent pi = PendingIntent.getBroadcast(
                     context,
@@ -162,6 +159,17 @@ public final class UnifiedPushClient {
                     PendingIntent.FLAG_IMMUTABLE);
             intent.putExtra(EXTRA_PENDING_INTENT, pi);
             context.sendBroadcast(intent);
+        }
+    }
+
+    /** Isolated API 34+ helper so API 29-33 ART never resolves BroadcastOptions.setShareIdentityEnabled. */
+    @android.annotation.TargetApi(34)
+    private static final class Api34BroadcastHelper {
+        static void sendWithSharedIdentity(Context context, Intent intent) {
+            Bundle options = BroadcastOptions.makeBasic()
+                    .setShareIdentityEnabled(true)
+                    .toBundle();
+            context.sendBroadcast(intent, null, options);
         }
     }
 }

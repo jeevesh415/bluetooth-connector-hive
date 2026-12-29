@@ -77,7 +77,6 @@ public final class RtcViewerActivity extends Activity {
             peerAddress = requestedPeer;
         }
 
-        HiveUi.styleSystemBars(this, Color.BLACK);
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
 
@@ -211,6 +210,7 @@ public final class RtcViewerActivity extends Activity {
         overlay.addView(rail, railLayout);
 
         setContentView(root);
+        HiveUi.styleSystemBars(this, Color.BLACK);
 
         eglBase = EglBase.create();
         renderer.init(eglBase.getEglBaseContext(), null);

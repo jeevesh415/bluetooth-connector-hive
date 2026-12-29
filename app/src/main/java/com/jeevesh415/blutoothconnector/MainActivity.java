@@ -186,24 +186,33 @@ public final class MainActivity extends Activity {
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
-        buildUi();
-        if (state == null) {
-            UnifiedPushClient.refreshIfRegistered(this);
-        }
-        if (state == null && !PermissionsPrefs.isSetupCompleted(this)) {
-            openPermissionsScreen(true);
-            ensureConnectionService();
-        } else {
-            ensureConnectionService();
+        try {
+            buildUi();
+            if (state == null) {
+                UnifiedPushClient.refreshIfRegistered(this);
+            }
+            if (state == null && !PermissionsPrefs.isSetupCompleted(this)) {
+                openPermissionsScreen(true);
+                ensureConnectionService();
+            } else {
+                ensureConnectionService();
+            }
+        } catch (RuntimeException error) {
+            android.util.Log.e("HiveMain", "Startup failed", error);
+            HiveUi.showStartupError(this, "MainActivity", error);
         }
     }
 
     private void openPermissionsScreen(boolean firstRun) {
-        Intent intent = new Intent(this, PermissionsActivity.class);
-        if (firstRun) {
-            intent.putExtra(PermissionsActivity.EXTRA_FIRST_RUN, true);
+        try {
+            Intent intent = new Intent(this, PermissionsActivity.class);
+            if (firstRun) {
+                intent.putExtra(PermissionsActivity.EXTRA_FIRST_RUN, true);
+            }
+            startActivity(intent);
+        } catch (Exception error) {
+            updateStatus("Could not open Permissions: " + safeError(error));
         }
-        startActivity(intent);
     }
 
     private void requestLocalNetworkThenChooseFile() {
@@ -348,8 +357,6 @@ public final class MainActivity extends Activity {
         final int border = HiveUi.BORDER;
         final int textPrimary = HiveUi.TEXT;
         final int textSecondary = HiveUi.MUTED;
-
-        HiveUi.styleSystemBars(this, bg);
 
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.setBackgroundColor(bg);
@@ -552,6 +559,7 @@ public final class MainActivity extends Activity {
         android.widget.FrameLayout shell = new android.widget.FrameLayout(this);
         shell.addView(scroll, new android.widget.FrameLayout.LayoutParams(-1, -1));
         setContentView(shell);
+        HiveUi.styleSystemBars(this, bg);
     }
 
     private LinearLayout.LayoutParams tileLp(boolean addRightGap) {
