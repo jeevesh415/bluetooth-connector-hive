@@ -1093,7 +1093,11 @@ public final class MainActivity extends Activity {
         }
         if (!adapter.isEnabled()) {
             updateStatus("Enable Bluetooth");
-            startActivity(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE));
+            try {
+                startActivity(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE));
+            } catch (Exception error) {
+                updateStatus("Could not open Bluetooth prompt: " + safeError(error));
+            }
             return;
         }
 
@@ -1161,6 +1165,7 @@ public final class MainActivity extends Activity {
         if (discoveryRegistered) return;
         discoveryReceiver = new android.content.BroadcastReceiver() {
             @Override public void onReceive(android.content.Context ctx, Intent intent) {
+                if (intent == null) return;
                 String action = intent.getAction();
                 BluetoothDevice found = extractBluetoothDevice(intent);
                 if (found == null || found.getAddress() == null) return;
@@ -1199,12 +1204,17 @@ public final class MainActivity extends Activity {
         android.content.IntentFilter filter = new android.content.IntentFilter();
         filter.addAction(BluetoothDevice.ACTION_FOUND);
         filter.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
-        if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(discoveryReceiver, filter, RECEIVER_EXPORTED);
-        } else {
-            registerReceiver(discoveryReceiver, filter);
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(discoveryReceiver, filter, RECEIVER_EXPORTED);
+            } else {
+                registerReceiver(discoveryReceiver, filter);
+            }
+            discoveryRegistered = true;
+        } catch (RuntimeException error) {
+            discoveryRegistered = false;
+            updateStatus("Discovery receiver error: " + safeError(error));
         }
-        discoveryRegistered = true;
     }
 
     @android.annotation.SuppressLint("MissingPermission")

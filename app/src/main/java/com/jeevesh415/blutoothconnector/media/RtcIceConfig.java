@@ -46,6 +46,9 @@ public final class RtcIceConfig {
         }
         String rest = t.substring(colon + 1);
         int q = rest.indexOf('?');
+        if (q >= 0 && q + 1 >= rest.length()) {
+            return false;
+        }
         String hostPort = q >= 0 ? rest.substring(0, q) : rest;
         if (hostPort.isEmpty() || hostPort.startsWith("/") || hostPort.contains("@")) {
             return false;
@@ -73,6 +76,20 @@ public final class RtcIceConfig {
         return !host.isEmpty() && (ipv6 || !host.contains(":")) && !host.contains("/");
     }
 
+    static boolean isTurnScheme(String url) {
+        if (url == null) return false;
+        String lower = url.trim().toLowerCase(java.util.Locale.US);
+        return lower.startsWith("turn:") || lower.startsWith("turns:");
+    }
+
+    static boolean hasValidRelayCredentials(String url, String username, String password) {
+        if (!isTurnScheme(url)) return true;
+        boolean hasUser = username != null && !username.trim().isEmpty();
+        boolean hasPass = password != null && !password.isEmpty();
+        // Either both username and password are supplied (standard TURN auth) or neither (private no-auth coturn).
+        return hasUser == hasPass;
+    }
+
     private static boolean isValidPort(String raw) {
         if (raw.isEmpty() || raw.length() > 5) return false;
         try {
@@ -95,6 +112,9 @@ public final class RtcIceConfig {
         String pass = password == null ? "" : password;
         if (user.length() > MAX_FIELD_LEN || pass.length() > MAX_FIELD_LEN) {
             throw new IllegalArgumentException("TURN credentials too long");
+        }
+        if (!url.isEmpty() && !hasValidRelayCredentials(url, user, pass)) {
+            throw new IllegalArgumentException("TURN requires both username and password (or leave both blank for no-auth)");
         }
         prefs.edit()
                 .putString(KEY_TURN_URL, url)
@@ -134,9 +154,12 @@ public final class RtcIceConfig {
                     .getSharedPreferences(PREFS, Context.MODE_PRIVATE);
             String url = prefs.getString(KEY_TURN_URL, "");
             if (isValidRelayUrl(url)) {
-                PeerConnection.IceServer.Builder b = PeerConnection.IceServer.builder(url.trim());
                 String user = prefs.getString(KEY_TURN_USER, "");
                 String pass = prefs.getString(KEY_TURN_PASS, "");
+                if (!hasValidRelayCredentials(url, user, pass)) {
+                    return servers;
+                }
+                PeerConnection.IceServer.Builder b = PeerConnection.IceServer.builder(url.trim());
                 if (!user.isEmpty() && !pass.isEmpty()) {
                     b.setUsername(user).setPassword(pass);
                 }

@@ -283,6 +283,13 @@ public final class MultipathCrypto {
         if (token == null || token.length != TOKEN_BYTES) {
             throw new IllegalArgumentException("Invalid BCL3 secret");
         }
+        int or = 0;
+        for (byte b : token) {
+            or |= (b & 0xFF);
+        }
+        if (or == 0) {
+            throw new IllegalArgumentException("Invalid BCL3 secret");
+        }
     }
 
     private static void validateIv(byte[] iv) {

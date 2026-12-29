@@ -85,7 +85,7 @@ public final class MultipathReceiver {
                 || expectedToken.length != MultipathCrypto.TOKEN_BYTES) {
             throw new SecurityException("Invalid expected token");
         }
-        if (!directory.exists() && !directory.mkdirs()) {
+        if (!directory.exists() && !directory.mkdirs() && !directory.isDirectory()) {
             throw new java.io.IOException("Cannot create transfer directory");
         }
 

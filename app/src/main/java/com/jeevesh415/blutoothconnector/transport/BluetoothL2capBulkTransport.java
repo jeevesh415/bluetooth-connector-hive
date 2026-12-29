@@ -302,8 +302,6 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
             }
 
             try (RandomAccessFile output = new RandomAccessFile(partial, "rw")) {
-                output.setLength(fileSize);
-
                 for (int expectedIndex = 0;
                         expectedIndex < chunkCount;
                         expectedIndex++) {
@@ -311,13 +309,9 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
                     int plaintextLength = in.readInt();
                     int ciphertextLength = in.readInt();
 
-                    if (index != expectedIndex
-                            || plaintextLength < 1
-                            || plaintextLength > chunkSize
-                            || ciphertextLength != plaintextLength
-                                    + MultipathCrypto.GCM_TAG_BYTES) {
-                        throw new IOException("Invalid Bluetooth chunk");
-                    }
+                    validateChunkHeader(
+                            index, expectedIndex, plaintextLength, ciphertextLength,
+                            chunkSize, fileSize);
 
                     byte[] iv = new byte[MultipathCrypto.GCM_IV_BYTES];
                     byte[] authorization = new byte[MultipathCrypto.HASH_BYTES];
@@ -328,12 +322,6 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
                     in.readFully(ciphertext);
 
                     long offset = (long) index * chunkSize;
-                    long expectedLength = Math.min(chunkSize, fileSize - offset);
-                    if (offset < 0
-                            || offset >= fileSize
-                            || plaintextLength != expectedLength) {
-                        throw new IOException("Invalid Bluetooth chunk offset");
-                    }
 
                     if (!MultipathCrypto.verifyAuthorizationTag(
                             sessionToken, authorization, transferId, fileSize, offset,
@@ -389,7 +377,7 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
         if (Build.VERSION.SDK_INT < 29) {
             throw new UnsupportedOperationException("Bluetooth LE L2CAP requires API 29+");
         }
-        if (device == null || remotePsm <= 0) {
+        if (device == null || !isValidPsm(remotePsm)) {
             throw new IllegalArgumentException("Bluetooth L2CAP endpoint");
         }
         if (token == null || token.length != MultipathCrypto.TOKEN_BYTES) {
@@ -414,7 +402,7 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
         validateChunkCount(computedChunkCount);
         int chunkCount = (int) computedChunkCount;
 
-        BluetoothSocket socket = device.createL2capChannel(remotePsm);
+        BluetoothSocket socket = connectWithRetry(device, remotePsm, 2, CONNECT_TIMEOUT_MS);
         final String deviceAddress = device.getAddress();
         final BluetoothThroughputOptimizer transferOptimizer =
                 OPTIMIZERS.computeIfAbsent(
@@ -422,7 +410,6 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
                         ignored -> new BluetoothThroughputOptimizer());
         java.util.concurrent.ScheduledFuture<?> watchdog = null;
         try (BluetoothSocket closeable = socket) {
-            connectWithTimeout(closeable, CONNECT_TIMEOUT_MS);
             final long transferStartedNanos = System.nanoTime();
 
             int packet = safePacketSize(
@@ -541,6 +528,37 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
         }
     }
 
+    @SuppressLint("MissingPermission")
+    private static BluetoothSocket connectWithRetry(
+            BluetoothDevice device, int remotePsm, int maxAttempts, long timeoutMs) throws Exception {
+        Exception lastError = null;
+        int attempts = Math.max(1, maxAttempts);
+        for (int attempt = 0; attempt < attempts; attempt++) {
+            if (attempt > 0) {
+                try {
+                    Thread.sleep(300L * attempt);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Bluetooth L2CAP connect interrupted", interrupted);
+                }
+            }
+            BluetoothSocket candidate = device.createL2capChannel(remotePsm);
+            try {
+                connectWithTimeout(candidate, timeoutMs);
+                return candidate;
+            } catch (Exception error) {
+                lastError = error;
+                closeQuietly(candidate);
+                if (error instanceof SecurityException) {
+                    throw error;
+                }
+            }
+        }
+        throw lastError == null
+                ? new IOException("Bluetooth L2CAP connect failed")
+                : lastError;
+    }
+
     private static void connectWithTimeout(
             BluetoothSocket socket, long timeoutMs) throws Exception {
         Future<?> future = CONNECT_EXECUTOR.submit(
@@ -568,15 +586,16 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
         final java.util.concurrent.ScheduledFuture<?>[] holder =
                 new java.util.concurrent.ScheduledFuture<?>[1];
         holder[0] = WATCHDOG.scheduleAtFixedRate(() -> {
+            java.util.concurrent.ScheduledFuture<?> self = holder[0];
             if (!socket.isConnected()) {
-                holder[0].cancel(false);
+                if (self != null) self.cancel(false);
                 return;
             }
             long idleMs = TimeUnit.NANOSECONDS.toMillis(
                     System.nanoTime() - lastActivity.get());
             if (idleMs > IO_TIMEOUT_MS) {
                 try { socket.close(); } catch (Exception ignored) {}
-                holder[0].cancel(false);
+                if (self != null) self.cancel(false);
             }
         }, WATCHDOG_PERIOD_MS, WATCHDOG_PERIOD_MS, TimeUnit.MILLISECONDS);
         return holder[0];
@@ -613,6 +632,36 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
         @Override public void write(byte[] b, int off, int len) throws IOException {
             out.write(b, off, len);
             activity.set(System.nanoTime());
+        }
+    }
+
+    static boolean isValidPsm(int psm) {
+        return psm >= 1 && psm <= 65535;
+    }
+
+    static void validateChunkHeader(
+            int index,
+            int expectedIndex,
+            int plaintextLength,
+            int ciphertextLength,
+            int chunkSize,
+            long fileSize) throws IOException {
+        if (index != expectedIndex
+                || index < 0
+                || chunkSize < 1
+                || fileSize < 1
+                || plaintextLength < 1
+                || plaintextLength > chunkSize
+                || ciphertextLength != plaintextLength + MultipathCrypto.GCM_TAG_BYTES) {
+            throw new IOException("Invalid Bluetooth chunk");
+        }
+        long offset = (long) index * chunkSize;
+        if (offset < 0 || offset >= fileSize) {
+            throw new IOException("Invalid Bluetooth chunk offset");
+        }
+        long expectedLength = Math.min(chunkSize, fileSize - offset);
+        if (plaintextLength != expectedLength) {
+            throw new IOException("Invalid Bluetooth chunk offset");
         }
     }
 

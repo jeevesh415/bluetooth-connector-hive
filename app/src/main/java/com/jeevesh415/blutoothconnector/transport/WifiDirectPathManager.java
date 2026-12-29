@@ -74,63 +74,82 @@ public final class WifiDirectPathManager implements AutoCloseable {
                         "Wi-Fi Direct framework channel lost")));
     }
 
+    private final android.os.Handler retryHandler = new android.os.Handler(Looper.getMainLooper());
+    private static final int MAX_NETWORK_RETRIES = 3;
+    private static final long NETWORK_RETRY_DELAY_MS = 500L;
+
     @SuppressLint("MissingPermission")
     public synchronized void start() {
         if (closed || started) return;
 
-        installReceiver();
+        try {
+            installReceiver();
 
-        Map<String, String> txt = new HashMap<>();
-        txt.put("proto", "3");
-        txt.put("service", "blutooth-connector");
+            Map<String, String> txt = new HashMap<>();
+            txt.put("proto", "3");
+            txt.put("service", "blutooth-connector");
 
-        localService = WifiP2pDnsSdServiceInfo.newInstance(
-                SERVICE_INSTANCE, SERVICE_TYPE, txt);
-        manager.addLocalService(
-                channel, localService, actionListener("addLocalService"));
+            localService = WifiP2pDnsSdServiceInfo.newInstance(
+                    SERVICE_INSTANCE, SERVICE_TYPE, txt);
+            manager.addLocalService(
+                    channel, localService, actionListener("addLocalService"));
 
-        serviceRequest = WifiP2pDnsSdServiceRequest.newInstance(
-                null, SERVICE_TYPE);
-        manager.addServiceRequest(
-                channel, serviceRequest, actionListener("addServiceRequest"));
+            serviceRequest = WifiP2pDnsSdServiceRequest.newInstance(
+                    null, SERVICE_TYPE);
+            manager.addServiceRequest(
+                    channel, serviceRequest, actionListener("addServiceRequest"));
 
-        manager.setDnsSdResponseListeners(
-                channel,
-                (instanceName, registrationType, device) -> {
-                    if (!SERVICE_INSTANCE.equals(instanceName)) return;
-                    rememberPeer(device);
-                },
-                (fullDomainName, record, device) -> {
-                    if (!"3".equals(record.get("proto"))) return;
-                    rememberPeer(device);
-                });
+            manager.setDnsSdResponseListeners(
+                    channel,
+                    (instanceName, registrationType, device) -> {
+                        if (!SERVICE_INSTANCE.equals(instanceName)) return;
+                        rememberPeer(device);
+                    },
+                    (fullDomainName, record, device) -> {
+                        if (record == null || !"3".equals(record.get("proto"))) return;
+                        rememberPeer(device);
+                    });
 
-        manager.discoverServices(
-                channel, actionListener("discoverServices"));
-        manager.discoverPeers(
-                channel, actionListener("discoverPeers"));
+            manager.discoverServices(
+                    channel, actionListener("discoverServices"));
+            manager.discoverPeers(
+                    channel, actionListener("discoverPeers"));
 
-        started = true;
+            started = true;
+        } catch (SecurityException denied) {
+            notifyError(new SecurityException("Wi-Fi Direct permission not granted", denied));
+        } catch (RuntimeException error) {
+            notifyError(error);
+        }
     }
 
     @SuppressLint("MissingPermission")
     public synchronized void refreshPeers() {
         if (!started || closed) return;
-        manager.requestPeers(
-                channel,
-                (WifiP2pDeviceList list) -> {
-                    synchronized (WifiDirectPathManager.this) {
-                        peers.clear();
-                        for (WifiP2pDevice device : list.getDeviceList()) {
-                            peers.put(device.deviceAddress, device);
+        try {
+            manager.requestPeers(
+                    channel,
+                    (WifiP2pDeviceList list) -> {
+                        if (list == null) return;
+                        synchronized (WifiDirectPathManager.this) {
+                            peers.clear();
+                            for (WifiP2pDevice device : list.getDeviceList()) {
+                                if (device != null && device.deviceAddress != null) {
+                                    peers.put(device.deviceAddress, device);
+                                }
+                            }
                         }
-                    }
-                    if (listener != null) {
-                        for (WifiP2pDevice device : list.getDeviceList()) {
-                            listener.onPeerDiscovered(device);
+                        if (listener != null) {
+                            for (WifiP2pDevice device : list.getDeviceList()) {
+                                if (device != null) listener.onPeerDiscovered(device);
+                            }
                         }
-                    }
-                });
+                    });
+        } catch (SecurityException denied) {
+            notifyError(new SecurityException("Wi-Fi Direct permission not granted", denied));
+        } catch (RuntimeException error) {
+            notifyError(error);
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -157,9 +176,15 @@ public final class WifiDirectPathManager implements AutoCloseable {
             return;
         }
 
-        WifiP2pConfig config = new WifiP2pConfig();
-        config.deviceAddress = deviceAddress;
-        manager.connect(channel, config, actionListener("connect"));
+        try {
+            WifiP2pConfig config = new WifiP2pConfig();
+            config.deviceAddress = deviceAddress;
+            manager.connect(channel, config, actionListener("connect"));
+        } catch (SecurityException denied) {
+            notifyError(new SecurityException("Wi-Fi Direct permission not granted", denied));
+        } catch (RuntimeException error) {
+            notifyError(error);
+        }
     }
 
     public synchronized Network network() {
@@ -181,11 +206,12 @@ public final class WifiDirectPathManager implements AutoCloseable {
 
         receiver = new BroadcastReceiver() {
             @Override public void onReceive(Context ctx, Intent intent) {
+                if (intent == null) return;
                 String action = intent.getAction();
                 if (WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION.equals(action)) {
                     refreshPeers();
                 } else if (WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION.equals(action)) {
-                    requestConnectionInfo();
+                    requestConnectionInfo(0);
                 } else if (WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION.equals(action)) {
                     int state = intent.getIntExtra(
                             WifiP2pManager.EXTRA_WIFI_STATE, -1);
@@ -205,44 +231,55 @@ public final class WifiDirectPathManager implements AutoCloseable {
     }
 
     @SuppressLint("MissingPermission")
-    private void requestConnectionInfo() {
+    private void requestConnectionInfo(final int attempt) {
         if (!started || closed) return;
 
-        manager.requestConnectionInfo(channel, (WifiP2pInfo info) -> {
-            if (closed || info == null || !info.groupFormed || info.groupOwnerAddress == null) {
-                clearCurrentPath();
-                return;
-            }
+        try {
+            manager.requestConnectionInfo(channel, (WifiP2pInfo info) -> {
+                if (closed || info == null || !info.groupFormed || info.groupOwnerAddress == null) {
+                    clearCurrentPath();
+                    return;
+                }
 
-            InetAddress owner = info.groupOwnerAddress;
-            String ipv4 = owner instanceof Inet4Address ? owner.getHostAddress() : null;
-            Network selected = null;
+                InetAddress owner = info.groupOwnerAddress;
+                String ipv4 = owner instanceof Inet4Address ? owner.getHostAddress() : null;
+                Network selected = null;
 
-            if (ipv4 != null) {
-                try {
-                    NetworkPathCatalog catalog = new NetworkPathCatalog(context);
-                    for (NetworkPathCatalog.Path path : catalog.snapshot()) {
-                        if ("wifi-direct".equals(path.kind) && path.canRouteTo(ipv4)) {
-                            selected = path.network;
-                            break;
+                if (ipv4 != null) {
+                    try {
+                        NetworkPathCatalog catalog = new NetworkPathCatalog(context);
+                        for (NetworkPathCatalog.Path path : catalog.snapshot()) {
+                            if ("wifi-direct".equals(path.kind) && path.canRouteTo(ipv4)) {
+                                selected = path.network;
+                                break;
+                            }
                         }
-                    }
-                } catch (Exception ignored) {}
-            }
+                    } catch (Exception ignored) {}
+                }
 
-            synchronized (WifiDirectPathManager.this) {
-                if (closed) return;
-                currentNetwork = selected;
-                currentPeerIpv4 = ipv4;
-            }
+                synchronized (WifiDirectPathManager.this) {
+                    if (closed) return;
+                    currentNetwork = selected;
+                    currentPeerIpv4 = ipv4;
+                }
 
-            if (listener != null) {
-                listener.onConnected(info, selected, ipv4);
-            }
-        });
+                if (selected == null && ipv4 != null && attempt < MAX_NETWORK_RETRIES) {
+                    retryHandler.postDelayed(() -> requestConnectionInfo(attempt + 1), NETWORK_RETRY_DELAY_MS);
+                }
+
+                if (listener != null) {
+                    listener.onConnected(info, selected, ipv4);
+                }
+            });
+        } catch (SecurityException denied) {
+            notifyError(new SecurityException("Wi-Fi Direct permission not granted", denied));
+        } catch (RuntimeException error) {
+            notifyError(error);
+        }
     }
 
     private void clearCurrentPath() {
+        retryHandler.removeCallbacksAndMessages(null);
         boolean wasConnected;
         synchronized (this) {
             wasConnected = currentNetwork != null || currentPeerIpv4 != null;
@@ -252,6 +289,21 @@ public final class WifiDirectPathManager implements AutoCloseable {
         if (wasConnected && listener != null) listener.onDisconnected();
     }
 
+    static String describeFailureReason(int reason) {
+        switch (reason) {
+            case WifiP2pManager.P2P_UNSUPPORTED:
+                return "P2P_UNSUPPORTED";
+            case WifiP2pManager.BUSY:
+                return "BUSY (framework busy, retry shortly)";
+            case WifiP2pManager.NO_SERVICE_REQUESTS:
+                return "NO_SERVICE_REQUESTS";
+            case WifiP2pManager.ERROR:
+                return "ERROR (internal Wi-Fi Direct failure)";
+            default:
+                return "reason=" + reason;
+        }
+    }
+
     private WifiP2pManager.ActionListener actionListener(final String operation) {
         return new WifiP2pManager.ActionListener() {
             @Override public void onSuccess() {}
@@ -259,7 +311,7 @@ public final class WifiDirectPathManager implements AutoCloseable {
             @Override public void onFailure(int reason) {
                 if (!closed) {
                     notifyError(new IllegalStateException(
-                            operation + " failed, reason=" + reason));
+                            operation + " failed: " + describeFailureReason(reason)));
                 }
             }
         };
@@ -274,6 +326,7 @@ public final class WifiDirectPathManager implements AutoCloseable {
         if (closed) return;
         closed = true;
         started = false;
+        retryHandler.removeCallbacksAndMessages(null);
 
         if (channel != null) {
             try { manager.stopPeerDiscovery(channel, null); } catch (Exception ignored) {}

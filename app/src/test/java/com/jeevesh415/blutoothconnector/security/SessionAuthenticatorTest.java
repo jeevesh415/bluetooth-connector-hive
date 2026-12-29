@@ -55,6 +55,35 @@ public final class SessionAuthenticatorTest {
         SessionAuthenticator.requireConsistentPin(pinned, replacement);
     }
 
+    @Test(expected = SecurityException.class)
+    public void rejectsSelfReflectionWithIdenticalKeys() {
+        byte[] key = bytes(65, (byte) 0x11);
+        SessionAuthenticator.transcript(
+                key, bytes(SessionAuthenticator.NONCE_BYTES, (byte) 0x21),
+                key.clone(), bytes(SessionAuthenticator.NONCE_BYTES, (byte) 0x42));
+    }
+
+    @Test(expected = SecurityException.class)
+    public void rejectsSelfReflectionWithIdenticalNonces() {
+        byte[] nonce = bytes(SessionAuthenticator.NONCE_BYTES, (byte) 0x21);
+        SessionAuthenticator.transcript(
+                bytes(65, (byte) 0x11), nonce,
+                bytes(65, (byte) 0x77), nonce.clone());
+    }
+
+    @Test public void validatesPeerAddressesAndRejectsInvalidVerifyInputs() throws Exception {
+        assertEquals(true, SessionAuthenticator.isValidPeerAddress("AA:BB:CC:DD:EE:FF"));
+        assertEquals(true, SessionAuthenticator.isValidPeerAddress("ip:100.64.0.1:47823"));
+        assertFalse(SessionAuthenticator.isValidPeerAddress(null));
+        assertFalse(SessionAuthenticator.isValidPeerAddress(""));
+        assertFalse(SessionAuthenticator.isValidPeerAddress("ip:bad/path"));
+        assertFalse(SessionAuthenticator.isValidPeerAddress("not-an-address"));
+
+        assertFalse(SessionAuthenticator.verify(null, new byte[10], new byte[10]));
+        assertFalse(SessionAuthenticator.verify(new byte[0], new byte[10], new byte[10]));
+        assertFalse(SessionAuthenticator.verify(new byte[65], new byte[10], new byte[0]));
+    }
+
     private static byte[] bytes(int count, byte value) {
         byte[] out = new byte[count];
         Arrays.fill(out, value);

@@ -122,4 +122,71 @@ public final class MultipathCryptoTest {
                 "transfer-2", 256, 128, plaintext.length,
                 hash, 1, 2, "data.bin", iv));
     }
+
+    @Test public void rejectsCrossTokenSubstitutionAndCrossTransferReplay() throws Exception {
+        byte[] tokenA = new byte[MultipathCrypto.TOKEN_BYTES];
+        byte[] tokenB = new byte[MultipathCrypto.TOKEN_BYTES];
+        byte[] hash = new byte[MultipathCrypto.HASH_BYTES];
+        Arrays.fill(tokenA, (byte) 0x11);
+        Arrays.fill(tokenB, (byte) 0x22);
+        Arrays.fill(hash, (byte) 0x33);
+
+        byte[] headerTagA = MultipathCrypto.transferHeaderTag(
+                tokenA, "tx-a", 1024L, 512 * 1024, 1, hash, "a.bin");
+        assertFalse(MultipathCrypto.verifyTransferHeaderTag(
+                tokenB, headerTagA, "tx-a", 1024L, 512 * 1024, 1, hash, "a.bin"));
+        assertFalse(MultipathCrypto.verifyTransferHeaderTag(
+                tokenA, headerTagA, "tx-b", 1024L, 512 * 1024, 1, hash, "a.bin"));
+        assertFalse(MultipathCrypto.verifyTransferHeaderTag(
+                tokenA, null, "tx-a", 1024L, 512 * 1024, 1, hash, "a.bin"));
+        assertFalse(MultipathCrypto.verifyTransferHeaderTag(
+                tokenA, new byte[16], "tx-a", 1024L, 512 * 1024, 1, hash, "a.bin"));
+
+        byte[] iv = MultipathCrypto.deterministicIv("tx-a", 0);
+        byte[] plaintext = "secret-bytes".getBytes(StandardCharsets.UTF_8);
+        byte[] aad = MultipathCrypto.descriptor("tx-a", 1024L, 0, plaintext.length, hash, 0, 1, "a.bin", iv);
+        byte[] tagA = MultipathCrypto.authorizationTag(
+                tokenA, "tx-a", 1024L, 0, plaintext.length, hash, 0, 1, "a.bin", iv);
+        byte[] ct = MultipathCrypto.encrypt(tokenA, "tx-a", 0, plaintext, aad, iv);
+
+        assertFalse(MultipathCrypto.verifyAuthorizationTag(
+                tokenB, tagA, "tx-a", 1024L, 0, plaintext.length, hash, 0, 1, "a.bin", iv));
+        assertFalse(MultipathCrypto.verifyAuthorizationTag(
+                tokenA, null, "tx-a", 1024L, 0, plaintext.length, hash, 0, 1, "a.bin", iv));
+
+        boolean wrongTokenDecryptFailed = false;
+        try {
+            MultipathCrypto.decrypt(tokenB, "tx-a", 0, ct, aad, iv);
+        } catch (Exception expected) {
+            wrongTokenDecryptFailed = true;
+        }
+        assertTrue(wrongTokenDecryptFailed);
+
+        boolean ivSwapFailed = false;
+        try {
+            MultipathCrypto.decrypt(tokenA, "tx-a", 1, ct, aad, iv);
+        } catch (IllegalArgumentException expected) {
+            ivSwapFailed = true;
+        }
+        assertTrue(ivSwapFailed);
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void rejectsAllZeroWipedToken() throws Exception {
+        byte[] zeroToken = new byte[MultipathCrypto.TOKEN_BYTES];
+        byte[] hash = new byte[MultipathCrypto.HASH_BYTES];
+        Arrays.fill(hash, (byte) 0x01);
+        MultipathCrypto.transferHeaderTag(
+                zeroToken, "tx-zero", 1024L, 512 * 1024, 1, hash, "file.bin");
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void rejectsShortToken() throws Exception {
+        byte[] shortToken = new byte[MultipathCrypto.TOKEN_BYTES - 1];
+        Arrays.fill(shortToken, (byte) 0x07);
+        byte[] hash = new byte[MultipathCrypto.HASH_BYTES];
+        Arrays.fill(hash, (byte) 0x01);
+        MultipathCrypto.transferHeaderTag(
+                shortToken, "tx-short", 1024L, 512 * 1024, 1, hash, "file.bin");
+    }
 }
