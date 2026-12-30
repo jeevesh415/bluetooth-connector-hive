@@ -2419,23 +2419,6 @@ public final class MainActivity extends Activity {
         }, "hive-pair-wait").start();
     }
 
-    private void showRendezvousDialog() {
-        android.widget.EditText input = new android.widget.EditText(this);
-        input.setHint("relay.example:47824");
-        input.setText(com.jeevesh415.blutoothconnector.internet.PairingStore.rendezvous(this));
-        new android.app.AlertDialog.Builder(this)
-                .setTitle("Internet relay")
-                .setMessage("Needed when both devices are behind NAT/CGNAT. Deploy hive-rendezvous, then paste host:port.")
-                .setView(input)
-                .setPositiveButton("Save", (d, w) -> {
-                    com.jeevesh415.blutoothconnector.internet.PairingStore.setRendezvous(
-                            this, input.getText() == null ? "" : input.getText().toString());
-                    updateStatus("Internet relay saved.");
-                })
-                .setNegativeButton("Cancel", null)
-                .show();
-    }
-
     private void showRemoteIpDialog() {
         showRemoteIpDialog("", TcpControlTransport.DEFAULT_PORT);
     }

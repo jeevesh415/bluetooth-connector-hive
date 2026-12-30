@@ -229,30 +229,24 @@ public final class TcpBulkEndpoint implements AutoCloseable {
         long size = in.readLong();
         long offset = in.readLong();
         long length = in.readLong();
+        String sha256 = in.readUTF();
         if (size < 0 || offset < 0 || length < 0 || offset + length > size) {
             throw new java.io.IOException("invalid range");
         }
-        File part = new File(directory, name + ".part");
-        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(part, "rw")) {
-            raf.setLength(size);
-            raf.seek(offset);
-            byte[] buf = new byte[64 * 1024];
-            long remaining = length;
-            while (remaining > 0) {
-                int n = in.read(buf, 0, (int) Math.min(buf.length, remaining));
-                if (n < 0) throw new java.io.IOException("range truncated");
-                raf.write(buf, 0, n);
-                remaining -= n;
-            }
-        }
-        File dest = new File(directory, name);
-        if (part.length() >= size) {
-            //noinspection ResultOfMethodCallIgnored
-            part.renameTo(dest);
-        }
+        File dest = RangeAssembly.acceptRange(
+                directory, name, size, offset, length, sha256, sink -> {
+                    byte[] buf = new byte[64 * 1024];
+                    long remaining = length;
+                    while (remaining > 0) {
+                        int n = in.read(buf, 0, (int) Math.min(buf.length, remaining));
+                        if (n < 0) throw new java.io.IOException("range truncated");
+                        sink.write(buf, 0, n);
+                        remaining -= n;
+                    }
+                });
         out.writeUTF("ok");
         out.flush();
-        if (listener != null && dest.isFile()) listener.onTransferComplete(dest);
+        if (listener != null && dest != null && dest.isFile()) listener.onTransferComplete(dest);
     }
 
     public static void sendRange(
@@ -262,7 +256,8 @@ public final class TcpBulkEndpoint implements AutoCloseable {
             File file,
             String name,
             long offset,
-            long length) throws Exception {
+            long length,
+            String sha256) throws Exception {
         try (java.net.Socket socket = new java.net.Socket()) {
             socket.connect(new java.net.InetSocketAddress(host, port), 5000);
             socket.setTcpNoDelay(true);
@@ -271,10 +266,11 @@ public final class TcpBulkEndpoint implements AutoCloseable {
             out.writeInt(0x48525631);
             out.writeInt(token.length);
             out.write(token);
-            out.writeUTF(name);
+            out.writeUTF(RangeAssembly.sanitize(name));
             out.writeLong(file.length());
             out.writeLong(offset);
             out.writeLong(length);
+            out.writeUTF(sha256);
             try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(file, "r")) {
                 raf.seek(offset);
                 byte[] buf = new byte[64 * 1024];

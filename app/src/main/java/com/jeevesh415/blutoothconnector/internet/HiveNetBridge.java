@@ -7,6 +7,7 @@ import java.io.File;
 /** Java facade over the iroh internet transport in libhive_net.so. */
 public final class HiveNetBridge {
     private static final boolean LOADED;
+    private static volatile String endpointId = "";
 
     static {
         boolean loaded = false;
@@ -29,8 +30,12 @@ public final class HiveNetBridge {
 
     public static String start(File secretFile, File inboxDir) {
         if (!LOADED) return "ERR:native hive_net library missing";
-        return nativeStart(secretFile.getAbsolutePath(), inboxDir.getAbsolutePath());
+        String started = nativeStart(secretFile.getAbsolutePath(), inboxDir.getAbsolutePath());
+        if (started != null && !started.startsWith("ERR:")) endpointId = started;
+        return started;
     }
+
+    public static String endpointId() { return endpointId == null ? "" : endpointId; }
 
     public static void allow(String peerId) { if (LOADED) nativeAllow(peerId); }
     public static void openPairing() { if (LOADED) nativeOpenPairing(); }

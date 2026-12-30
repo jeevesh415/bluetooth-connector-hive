@@ -4,6 +4,7 @@
 //! and falls back to n0 public relays. Control sessions stay open so the
 //! existing framed protocol can run over one persistent stream per peer.
 
+mod assembly;
 mod pairing;
 
 use std::collections::{HashMap, HashSet};
@@ -305,16 +306,18 @@ impl HiveNet {
         let inner = Arc::clone(&self.inner);
         let peer_owned = peer_id.to_string();
         let path = path.to_path_buf();
-        let name = name.to_string();
+        let name = assembly::sanitize(&name);
+        let sha256 = assembly::sha256_file(&path)?;
         self.runtime.block_on(async move {
             let conn = connect_cached(&endpoint, &inner, &peer_owned, peer, FILE_ALPN).await?;
             let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
             let header = format!(
-                "{{\"op\":\"put\",\"name\":\"{}\",\"size\":{},\"offset\":{},\"length\":{}}}",
+                "{{\"op\":\"put\",\"name\":\"{}\",\"size\":{},\"offset\":{},\"length\":{},\"sha256\":\"{}\"}}",
                 escape(&name),
                 total,
                 offset,
-                length
+                length,
+                sha256
             );
             write_frame(&mut send, header.as_bytes()).await?;
             let mut file = File::open(&path).map_err(|e| e.to_string())?;
@@ -598,7 +601,7 @@ async fn handle_file_stream(
     };
     let header = String::from_utf8_lossy(&header).into_owned();
     let op = json_str(&header, "op").unwrap_or_else(|| "put".into());
-    let name = sanitize(&json_name(&header).unwrap_or_else(|| "received.bin".into()));
+    let name = assembly::sanitize(&json_name(&header).unwrap_or_else(|| "received.bin".into()));
     if op == "get" {
         let root = inner
             .files_root
@@ -640,6 +643,7 @@ async fn handle_file_stream(
     let size = json_u64(&header, "size").unwrap_or(0);
     let offset = json_u64(&header, "offset").unwrap_or(0);
     let length = json_u64(&header, "length").unwrap_or(size);
+    let sha256 = json_str(&header, "sha256").unwrap_or_default();
     let inbox = inner
         .inbox
         .lock()
@@ -649,16 +653,21 @@ async fn handle_file_stream(
         let _ = write_frame(&mut send, format!("ERR:{err}").as_bytes()).await;
         return;
     }
-    let dest = inbox.join(&name);
     let part = inbox.join(format!("{name}.part"));
+    let lock_path = inbox.join(format!("{name}.lock"));
+    if let Err(err) = acquire_assembly_lock(&lock_path).await {
+        let _ = write_frame(&mut send, format!("ERR:{err}").as_bytes()).await;
+        return;
+    }
     let result = write_range(&mut recv, &part, offset, length, size, &inner, &name).await;
-    match result {
-        Ok(()) => {
-            if offset == 0 && length == size {
-                let _ = fs::rename(&part, &dest);
-            } else if range_complete(&part, size) {
-                let _ = fs::rename(&part, &dest);
-            }
+    let commit = if result.is_ok() {
+        assembly::commit_written_range_unlocked(&inbox, &name, size, offset, length, &sha256)
+    } else {
+        Err(result.err().unwrap_or_else(|| "range write failed".into()))
+    };
+    let _ = std::fs::remove_file(&lock_path);
+    match commit {
+        Ok(_) => {
             let _ = write_frame(&mut send, b"ok").await;
         }
         Err(err) => {
@@ -667,6 +676,16 @@ async fn handle_file_stream(
         }
     }
     let _ = send.finish();
+}
+
+async fn acquire_assembly_lock(path: &Path) -> Result<(), String> {
+    for _ in 0..200 {
+        match OpenOptions::new().write(true).create_new(true).open(path) {
+            Ok(_) => return Ok(()),
+            Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
+    Err("assembly lock timeout".into())
 }
 
 async fn write_range<R: AsyncReadExt + Unpin>(
@@ -703,10 +722,6 @@ async fn write_range<R: AsyncReadExt + Unpin>(
     }
     file.flush().map_err(|e| e.to_string())?;
     Ok(())
-}
-
-fn range_complete(part: &Path, size: u64) -> bool {
-    fs::metadata(part).map(|m| m.len() >= size && size > 0).unwrap_or(false)
 }
 
 fn register_session(
@@ -886,24 +901,6 @@ fn json_str(json: &str, key: &str) -> Option<String> {
     let start = json.find(&pat)? + pat.len();
     let end = json[start..].find('"')? + start;
     Some(json[start..end].to_string())
-}
-
-fn sanitize(name: &str) -> String {
-    let cleaned: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned.is_empty() {
-        "received.bin".into()
-    } else {
-        cleaned
-    }
 }
 
 fn escape(s: &str) -> String {

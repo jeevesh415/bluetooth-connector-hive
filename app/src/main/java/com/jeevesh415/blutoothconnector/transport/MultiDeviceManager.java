@@ -227,16 +227,6 @@ public final class MultiDeviceManager implements AutoCloseable {
         }
     }
 
-    public void attachInternetSocket(
-            java.net.Socket socket,
-            java.io.InputStream input,
-            java.io.OutputStream output,
-            String displayName) {
-        if (socket == null || input == null || output == null) return;
-        String label = displayName == null || displayName.isEmpty() ? "internet-peer" : displayName;
-        attachTcp("ip:internet-" + label, label, socket, false, input, output);
-    }
-
     public void connectTcp(String host, int port) {
         if (closed) return;
         String safeHost = host == null ? "" : host.trim();
@@ -460,30 +450,37 @@ public final class MultiDeviceManager implements AutoCloseable {
                     if (endpointId != null && !endpointId.isEmpty()
                             && com.jeevesh415.blutoothconnector.internet.HiveNetBridge.isLoaded()) {
                         final String internetPeer = endpointId;
-                        final long mid = Math.max(1L, file.length() / 2L);
-                        Thread internetHalf = new Thread(() -> {
-                            com.jeevesh415.blutoothconnector.internet.HiveNetBridge.sendFileRange(
-                                    internetPeer, file, file.getName(), 0L, mid);
-                        }, "hive-internet-half");
-                        internetHalf.start();
-                        Exception lanError = null;
-                        try {
-                            BulkEndpointInfo lan = tcpEndpoints.get(0);
-                            byte[] token = BulkTransferProtocol.decodeToken(lan.tokenBase64);
-                            TcpBulkEndpoint.sendRange(
-                                    lan.host, lan.port, token, file, file.getName(),
-                                    mid, file.length() - mid);
-                            Arrays.fill(token, (byte) 0);
-                        } catch (Exception error) {
-                            lanError = error;
-                        }
-                        try { internetHalf.join(120_000L); } catch (InterruptedException ignored) {}
-                        if (lanError != null) {
-                            String result = com.jeevesh415.blutoothconnector.internet.HiveNetBridge.sendFilePath(
-                                    endpointId, file, file.getName());
-                            if (result == null || result.startsWith("ERR:")) throw lanError;
-                        }
-                        if (listener != null) listener.onComplete(session, file.length());
+                        final BulkEndpointInfo lan = tcpEndpoints.get(0);
+                        java.util.ArrayList<SplitFileTransfer.PathSender> paths = new java.util.ArrayList<>();
+                        paths.add(new SplitFileTransfer.PathSender() {
+                            @Override public String name() { return "internet"; }
+                            @Override public void send(
+                                    File source, String remoteName, long offset, long length, String sha256)
+                                    throws Exception {
+                                String result = com.jeevesh415.blutoothconnector.internet.HiveNetBridge.sendFileRange(
+                                        internetPeer, source, remoteName, offset, length);
+                                if (result != null && result.startsWith("ERR:")) {
+                                    throw new IOException(result);
+                                }
+                            }
+                        });
+                        paths.add(new SplitFileTransfer.PathSender() {
+                            @Override public String name() { return "lan"; }
+                            @Override public void send(
+                                    File source, String remoteName, long offset, long length, String sha256)
+                                    throws Exception {
+                                byte[] token = BulkTransferProtocol.decodeToken(lan.tokenBase64);
+                                try {
+                                    TcpBulkEndpoint.sendRange(
+                                            lan.host, lan.port, token, source, remoteName,
+                                            offset, length, sha256);
+                                } finally {
+                                    Arrays.fill(token, (byte) 0);
+                                }
+                            }
+                        });
+                        long bytes = SplitFileTransfer.send(file, file.getName(), paths);
+                        if (listener != null) listener.onComplete(session, bytes);
                         return;
                     }
                     try {

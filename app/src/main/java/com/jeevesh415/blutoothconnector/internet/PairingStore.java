@@ -64,7 +64,7 @@ public final class PairingStore {
                         item.optString("name", id),
                         InternetCrypto.unhex(secretHex),
                         item.optString("host", ""),
-                        item.optInt("port", OverlayListener.PORT),
+                        item.optInt("port", 0),
                         item.optString("endpointId", ""),
                         item.optString("kind", "phone")));
             }
@@ -81,8 +81,11 @@ public final class PairingStore {
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject item = arr.optJSONObject(i);
                 if (item == null) continue;
-                if (peer.hiveId.equals(item.optString("id"))) {
-                    next.put(toJson(peer));
+                boolean sameId = peer.hiveId.equals(item.optString("id"));
+                boolean sameEndpoint = !peer.endpointId.isEmpty()
+                        && peer.endpointId.equals(item.optString("endpointId"));
+                if (sameId || sameEndpoint) {
+                    next.put(toJson(merge(item, peer)));
                     replaced = true;
                 } else {
                     next.put(item);
@@ -91,6 +94,35 @@ public final class PairingStore {
             if (!replaced) next.put(toJson(peer));
             prefs(context).edit().putString(KEY, next.toString()).commit();
         } catch (Exception ignored) {}
+    }
+
+    private static Peer merge(JSONObject existing, Peer incoming) throws Exception {
+        String endpoint = incoming.endpointId;
+        if (endpoint == null || endpoint.isEmpty()) {
+            endpoint = existing.optString("endpointId", "");
+        }
+        String kind = incoming.kind;
+        if (kind == null || kind.isEmpty() || "phone".equals(kind)) {
+            String previous = existing.optString("kind", "");
+            if (!previous.isEmpty()) kind = previous;
+        }
+        byte[] secret = incoming.secret;
+        String existingSecret = existing.optString("secret", "");
+        if ((secret == null || secret.length != 32) && existingSecret.length() == 64) {
+            secret = InternetCrypto.unhex(existingSecret);
+        }
+        return new Peer(
+                incoming.hiveId,
+                incoming.name == null || incoming.name.isEmpty()
+                        ? existing.optString("name", incoming.hiveId)
+                        : incoming.name,
+                secret,
+                incoming.lastHost == null || incoming.lastHost.isEmpty()
+                        ? existing.optString("host", "")
+                        : incoming.lastHost,
+                incoming.lastPort > 0 ? incoming.lastPort : existing.optInt("port", 0),
+                endpoint,
+                kind);
     }
 
     public static synchronized void remove(Context context, String hiveId) {
@@ -104,14 +136,6 @@ public final class PairingStore {
             }
             prefs(context).edit().putString(KEY, next.toString()).commit();
         } catch (Exception ignored) {}
-    }
-
-    public static String rendezvous(Context context) {
-        return prefs(context).getString("rendezvous", "");
-    }
-
-    public static void setRendezvous(Context context, String value) {
-        prefs(context).edit().putString("rendezvous", value == null ? "" : value.trim()).commit();
     }
 
     private static JSONObject toJson(Peer peer) throws Exception {
