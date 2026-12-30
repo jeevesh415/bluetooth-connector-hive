@@ -42,7 +42,7 @@ fn install_android_context(env: &mut JNIEnv, context: JObject) {
 
 #[no_mangle]
 pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBridge_nativeInstallContext(
-    env: JNIEnv,
+    mut env: JNIEnv,
     _class: JClass,
     context: JObject,
 ) {
@@ -233,7 +233,7 @@ pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBri
 
 #[no_mangle]
 pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBridge_nativeSessionWrite(
-    env: JNIEnv,
+    mut env: JNIEnv,
     _class: JClass,
     session_id: jlong,
     payload: JByteArray,
