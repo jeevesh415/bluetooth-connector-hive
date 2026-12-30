@@ -521,17 +521,12 @@ fn handle_command(frame: &str, plane: &PhonePlane) -> String {
         "\n*** REMOTE CONTROL ACTIVE from Phone A ({cap}.{op}) — type disconnect to stop ***\n"
     );
     let outcome = match (cap.as_str(), op.as_str()) {
-        ("device.info", _) | ("device.state", _) => Ok(format!(
-            "{{\"os\":\"{}\",\"arch\":\"{}\",\"name\":\"{}\",\"hiveId\":\"{}\"}}",
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            escape(&plane.node_name),
-            plane.hive_id
-        )),
-        ("remote.control", "input") => desktop_input(frame),
+        ("device.info", _) | ("device.state", _) => Ok(server_status(plane)),
+        ("remote.control", "input") if !SERVER_MODE.load(Ordering::SeqCst) => desktop_input(frame),
         ("files.manage", "list") | ("device.files", "list") => desktop_list(),
         ("files.manage", "download") | ("device.files", "download") => desktop_download(frame),
-        ("desktop.screen", "snapshot") | ("remote.control", "screen") | ("desktop.screen", "start") => desktop_screenshot(),
+        ("desktop.screen", "snapshot") | ("remote.control", "screen") | ("desktop.screen", "start")
+            if !SERVER_MODE.load(Ordering::SeqCst) => desktop_screenshot(),
         _ => Ok("{\"ok\":true}".into()),
     };
     match outcome {
@@ -631,6 +626,56 @@ pub fn desktop_list() -> Result<String, String> {
     Ok(format!("{{\"files\":[{}]}}", items.join(",")))
 }
 
+fn server_status(plane: &PhonePlane) -> String {
+    let load = fs::read_to_string("/proc/loadavg").unwrap_or_default();
+    let uptime = fs::read_to_string("/proc/uptime").unwrap_or_default();
+    format!(
+        "{{\"os\":\"{}\",\"arch\":\"{}\",\"name\":\"{}\",\"hiveId\":\"{}\",\"kind\":\"{}\",\"load\":\"{}\",\"uptime\":\"{}\"}}",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        escape(&plane.node_name),
+        plane.hive_id,
+        if SERVER_MODE.load(Ordering::SeqCst) { "server" } else { "desktop" },
+        escape(load.trim()),
+        escape(uptime.split_whitespace().next().unwrap_or(""))
+    )
+}
+
+fn pump_terminal(net: &hive_net::HiveNet) {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    let mut child = match Command::new("/bin/bash")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return,
+    };
+    let mut stdin = child.stdin.take();
+    let mut stdout = child.stdout.take();
+    if let Some(mut out) = stdout.take() {
+        thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = out.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if let Some(net) = iroh_net() {
+                    let _ = net.terminal_write(&buf[..n]);
+                }
+            }
+        });
+    }
+    while let Some(chunk) = net.terminal_read() {
+        if let Some(stdin) = stdin.as_mut() {
+            let _ = stdin.write_all(&chunk);
+            let _ = stdin.flush();
+        }
+    }
+}
+
 fn desktop_screenshot() -> Result<String, String> {
     let jpeg = capture_jpeg()?;
     if jpeg.len() > 40_000 {
@@ -661,8 +706,14 @@ fn capabilities_frame(seq: u64, plane: &PhonePlane) -> String {
         "CAPABILITIES",
         seq,
         &format!(
-            "{{\"protocol\":1,\"capabilities\":[\"device.info\",\"device.state\",\"remote.control\",\"files.manage\",\"desktop.screen\"],\"hiveId\":\"{}\"}}",
-            plane.hive_id
+            "{{\"protocol\":1,\"capabilities\":[{}],\"hiveId\":\"{}\",\"kind\":\"{}\"}}",
+            if SERVER_MODE.load(Ordering::SeqCst) {
+                "\"device.info\",\"device.state\",\"files.manage\""
+            } else {
+                "\"device.info\",\"device.state\",\"remote.control\",\"files.manage\",\"desktop.screen\""
+            },
+            plane.hive_id,
+            if SERVER_MODE.load(Ordering::SeqCst) { "server" } else { "desktop" }
         ),
     )
 }
@@ -701,6 +752,52 @@ fn spawn_internet(plane: Arc<PhonePlane>) {
 }
 
 static IROH: Mutex<Option<Arc<hive_net::HiveNet>>> = Mutex::new(None);
+static SERVER_MODE: AtomicBool = AtomicBool::new(false);
+static TERMINAL_ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_server_mode(server: bool, terminal: bool) {
+    SERVER_MODE.store(server, Ordering::SeqCst);
+    TERMINAL_ENABLED.store(terminal, Ordering::SeqCst);
+}
+
+pub fn advertised_caps() -> String {
+    if SERVER_MODE.load(Ordering::SeqCst) {
+        if TERMINAL_ENABLED.load(Ordering::SeqCst) {
+            "status,files,terminal".into()
+        } else {
+            "status,files".into()
+        }
+    } else {
+        "screen,input,files,device".into()
+    }
+}
+
+pub fn enroll_with_code(code: &str) -> Result<(), String> {
+    if code.trim().chars().count() < 8 {
+        return Err("hive code must be at least 8 characters".into());
+    }
+    let bootstrap = hive_core::hive_auth::hex(&hive_core::hive_auth::bootstrap_seed(code)?);
+    let found = hive_net::poll_presence(&bootstrap)?;
+    let peer = found
+        .iter()
+        .find(|item| item.salt_hex.len() >= 16 && item.public_key_hex.len() == 64)
+        .ok_or("no hive found for this code yet")?;
+    let salt = hive_core::hive_auth::unhex(&peer.salt_hex)?;
+    let public = hive_core::hive_auth::hex(&hive_core::hive_auth::controller_public_key(code, &salt)?);
+    if public != peer.public_key_hex {
+        return Err("code does not match this hive".into());
+    }
+    let record = HiveRecord {
+        salt_hex: peer.salt_hex.clone(),
+        public_hex: public,
+        topic: hive_core::hive_auth::discovery_topic(code, &salt)?,
+        bootstrap: hive_core::hive_auth::bootstrap_topic(code)?,
+        seed_hex: hive_core::hive_auth::hex(&hive_core::hive_auth::discovery_seed(code, &salt)?),
+        bootstrap_seed_hex: bootstrap,
+    };
+    save_hive(&record);
+    Ok(())
+}
 
 pub fn iroh_net() -> Option<Arc<hive_net::HiveNet>> {
     IROH.lock().ok().and_then(|g| g.clone())
@@ -718,6 +815,7 @@ fn spawn_iroh(plane: Arc<PhonePlane>) {
                 return;
             }
         };
+        net.set_terminal_enabled(TERMINAL_ENABLED.load(Ordering::SeqCst));
         if let Ok(pairs) = plane.pairs.lock() {
             for peer in pairs.keys() {
                 net.allow_peer(peer);
@@ -737,7 +835,7 @@ fn spawn_iroh(plane: Arc<PhonePlane>) {
             code: code.clone(),
             endpoint_id: net.endpoint_id(),
             name: plane.node_name.clone(),
-            kind: "desktop".into(),
+            kind: if SERVER_MODE.load(Ordering::SeqCst) { "server".into() } else { "desktop".into() },
         };
         let _ = hive_net::publish_pairing(&offer);
         let pairing_until = Instant::now() + Duration::from_secs(600);
@@ -768,9 +866,10 @@ fn spawn_iroh(plane: Arc<PhonePlane>) {
                         let presence = hive_net::HivePresence {
                             endpoint_id: net.endpoint_id(),
                             name: plane.node_name.clone(),
-                            kind: "desktop".into(),
+                            kind: if SERVER_MODE.load(Ordering::SeqCst) { "server".into() } else { "desktop".into() },
                             salt_hex: hive.salt_hex.clone(),
                             public_key_hex: hive.public_hex.clone(),
+                            caps: advertised_caps(),
                         };
                         if !hive.seed_hex.is_empty() {
                             let _ = hive_net::publish_presence(&hive.seed_hex, &presence);
@@ -785,12 +884,19 @@ fn spawn_iroh(plane: Arc<PhonePlane>) {
             if let Some(peer) = net.poll_pair_request() {
                 println!("[hive-agent] Pair request from {peer}. Type yes or no.");
             }
-            if net.poll_screen_request().is_some()
+            if !SERVER_MODE.load(Ordering::SeqCst)
+                && net.poll_screen_request().is_some()
                 && plane.allow_control.load(Ordering::SeqCst)
             {
                 plane.remote_active.store(true, Ordering::SeqCst);
                 if let Ok(jpeg) = capture_jpeg() {
                     let _ = net.push_screen_frame(&jpeg);
+                }
+            }
+            if TERMINAL_ENABLED.load(Ordering::SeqCst) {
+                if let Some(peer) = net.poll_terminal_request() {
+                    let _ = peer;
+                    pump_terminal(&net);
                 }
             }
             thread::sleep(Duration::from_millis(200));

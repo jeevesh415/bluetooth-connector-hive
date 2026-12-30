@@ -93,6 +93,12 @@ public final class HiveNetBridge {
     public static byte[] latestScreen() {
         return LOADED ? nativeLatestScreen() : new byte[0];
     }
+    public static String pollScreenRequest() {
+        return LOADED ? nativePollScreenRequest() : "";
+    }
+    public static boolean pushScreenFrame(byte[] jpeg) {
+        return LOADED && jpeg != null && nativePushScreenFrame(jpeg);
+    }
 
     private static native void nativeInstallContext(Context context);
     private static native String nativeStart(String secretPath, String inboxPath);
@@ -115,6 +121,8 @@ public final class HiveNetBridge {
     private static native String nativeStartScreen(String peerId);
     private static native void nativeStopScreen();
     private static native byte[] nativeLatestScreen();
+    private static native String nativePollScreenRequest();
+    private static native boolean nativePushScreenFrame(byte[] jpeg);
     private static native String nativeHivePublicKey(String code, String saltHex);
     private static native String nativeHiveSign(
             String code, String saltHex, String nonceHex, String nodeId, String controllerId);
@@ -123,7 +131,7 @@ public final class HiveNetBridge {
     private static native String nativeHiveBootstrapTopic(String code);
     private static native String nativeHiveDiscoveryTopic(String code, String saltHex);
     private static native String nativeHivePublishPresence(
-            String topic, String endpointId, String name, String kind, String saltHex, String publicHex);
+            String topic, String endpointId, String name, String kind, String saltHex, String publicHex, String caps);
     private static native String nativeHivePollPresence(String topic);
     private static native String nativeHiveDiscoverySeed(String code, String saltHex);
     private static native String nativeHiveBootstrapSeed(String code);
@@ -146,8 +154,8 @@ public final class HiveNetBridge {
         return LOADED ? nativeHiveDiscoveryTopic(code, saltHex) : "ERR:native hive_net library missing";
     }
     public static String hivePublishPresence(String seedHex, String endpointId, String name, String kind,
-                                             String saltHex, String publicHex) {
-        return LOADED ? nativeHivePublishPresence(seedHex, endpointId, name, kind, saltHex, publicHex)
+                                             String saltHex, String publicHex, String caps) {
+        return LOADED ? nativeHivePublishPresence(seedHex, endpointId, name, kind, saltHex, publicHex, caps)
                 : "ERR:native hive_net library missing";
     }
     public static String hivePollPresence(String seedHex) {

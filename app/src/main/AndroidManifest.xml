@@ -76,6 +76,15 @@
             android:exported="false" />
 
         <activity
+            android:name=".ScreenShareConsentActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <activity
+            android:name=".ServerViewerActivity"
+            android:exported="false" />
+
+        <activity
             android:name=".DeviceSessionActivity"
             android:exported="false" />
 

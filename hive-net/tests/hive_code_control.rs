@@ -90,6 +90,7 @@ fn code_only_controller_discovers_node_and_wrong_code_fails() {
             kind: "desktop".into(),
             salt_hex: salt_hex.clone(),
             public_key_hex: public.clone(),
+            caps: "screen,input,files".into(),
         },
     )
     .unwrap();

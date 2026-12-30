@@ -336,6 +336,33 @@ pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBri
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBridge_nativePollScreenRequest(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let text = net()
+        .ok()
+        .and_then(|net| net.poll_screen_request())
+        .unwrap_or_default();
+    jstring_or_err(&mut env, text)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBridge_nativePushScreenFrame(
+    env: JNIEnv,
+    _class: JClass,
+    jpeg: jni::objects::JByteArray,
+) -> jni::sys::jboolean {
+    let Ok(bytes) = env.convert_byte_array(jpeg) else {
+        return 0;
+    };
+    match net().and_then(|net| net.push_screen_frame(&bytes)) {
+        Ok(()) => 1,
+        Err(_) => 0,
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBridge_nativeLatestScreen(
     env: JNIEnv,
     _class: JClass,
@@ -447,6 +474,7 @@ pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBri
     kind: JString,
     salt_hex: JString,
     public_hex: JString,
+    caps: JString,
 ) -> jstring {
     let presence = crate::HivePresence {
         endpoint_id: jstr(&mut env, endpoint_id),
@@ -454,6 +482,7 @@ pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBri
         kind: jstr(&mut env, kind),
         salt_hex: jstr(&mut env, salt_hex),
         public_key_hex: jstr(&mut env, public_hex),
+        caps: jstr(&mut env, caps),
     };
     let topic = jstr(&mut env, topic);
     let text = crate::publish_presence(&topic, &presence)
@@ -502,8 +531,8 @@ pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBri
             .iter()
             .map(|item| {
                 format!(
-                    "{}|{}|{}|{}|{}",
-                    item.endpoint_id, item.name, item.kind, item.salt_hex, item.public_key_hex
+                    "{}|{}|{}|{}|{}|{}",
+                    item.endpoint_id, item.name, item.kind, item.salt_hex, item.public_key_hex, item.caps
                 )
             })
             .collect::<Vec<_>>()

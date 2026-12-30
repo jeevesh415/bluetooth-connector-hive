@@ -35,6 +35,8 @@ public final class DesktopViewerActivity extends Activity {
     private DataOutputStream controlOut;
     private volatile boolean streaming;
     private Bitmap lastBitmap;
+    private float downX;
+    private float downY;
 
     private final Runnable refresh = new Runnable() {
         @Override public void run() {
@@ -76,10 +78,17 @@ public final class DesktopViewerActivity extends Activity {
 
         LinearLayout keysRow = new LinearLayout(this);
         keysRow.setOrientation(LinearLayout.HORIZONTAL);
-        keysRow.addView(actionButton("Enter", () -> sendKey("enter")));
-        keysRow.addView(actionButton("Backspace", () -> sendKey("backspace")));
-        keysRow.addView(actionButton("Right click", () -> sendClick(0.5f, 0.5f, "right")));
-        keysRow.addView(actionButton("Scroll", () -> sendScroll(0, -3)));
+        String kind = getIntent().getStringExtra("kind");
+        boolean phone = "phone".equals(kind) || "tablet".equals(kind);
+        if (phone) {
+            keysRow.addView(actionButton("Back", () -> sendPhoneAction("back")));
+            keysRow.addView(actionButton("Home", () -> sendPhoneAction("home")));
+        } else {
+            keysRow.addView(actionButton("Enter", () -> sendKey("enter")));
+            keysRow.addView(actionButton("Backspace", () -> sendKey("backspace")));
+            keysRow.addView(actionButton("Right click", () -> sendClick(0.5f, 0.5f, "right")));
+            keysRow.addView(actionButton("Scroll", () -> sendScroll(0, -3)));
+        }
         root.addView(keysRow);
 
         EditText keys = new EditText(this);
@@ -244,9 +253,17 @@ public final class DesktopViewerActivity extends Activity {
     }
 
     private boolean onScreenTouch(android.view.View v, MotionEvent event) {
-        if (event.getAction() == MotionEvent.ACTION_UP) {
+        if (event.getAction() == MotionEvent.ACTION_DOWN) {
+            downX = event.getX();
+            downY = event.getY();
+        } else if (event.getAction() == MotionEvent.ACTION_UP) {
+            float[] start = mapToImage(downX, downY);
             float[] mapped = mapToImage(event.getX(), event.getY());
-            if (mapped != null) sendClick(mapped[0], mapped[1], "left");
+            if (mapped == null) return true;
+            float dx = event.getX() - downX;
+            float dy = event.getY() - downY;
+            if (start != null && (dx * dx + dy * dy) > 400f) sendSwipe(start, mapped);
+            else sendClick(mapped[0], mapped[1], "left");
         }
         return true;
     }
@@ -279,6 +296,16 @@ public final class DesktopViewerActivity extends Activity {
         return button;
     }
 
+    private void sendSwipe(float[] start, float[] end) {
+        try {
+            sendCommand("remote.control", "input", new JSONObject()
+                    .put("type", "swipe")
+                    .put("x1", start[0]).put("y1", start[1])
+                    .put("x2", end[0]).put("y2", end[1])
+                    .put("durationMs", 250));
+        } catch (Exception ignored) {}
+    }
+
     private void sendClick(float x, float y, String button) {
         try {
             sendCommand("remote.control", "input", new JSONObject()
@@ -295,6 +322,12 @@ public final class DesktopViewerActivity extends Activity {
                     .put("type", "scroll")
                     .put("dx", dx)
                     .put("dy", dy));
+        } catch (Exception ignored) {}
+    }
+
+    private void sendPhoneAction(String type) {
+        try {
+            sendCommand("remote.control", "input", new JSONObject().put("type", type));
         } catch (Exception ignored) {}
     }
 

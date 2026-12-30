@@ -406,7 +406,8 @@ public final class MainActivity extends Activity {
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        HiveUi.applyEdgeToEdgeInsets(root, 18, 20, 18, 28);
+        int side = getResources().getConfiguration().smallestScreenWidthDp >= 600 ? 48 : 18;
+        HiveUi.applyEdgeToEdgeInsets(root, side, 20, side, 28);
 
         // A ScrollView renders only its direct child. Without this attachment,
         // the controls are built off-screen and the launcher appears completely blank.
@@ -2258,7 +2259,9 @@ public final class MainActivity extends Activity {
                     desktop ? R.drawable.ic_screen : R.drawable.ic_globe,
                     HiveUi.CYAN,
                     peer.name,
-                    desktop ? "Computer  •  Tap to control" : "Internet  •  Tap to connect",
+                    peer.server() ? "Server  •  Tap to control"
+                            : peer.screen() ? peer.kind + "  •  Tap to control"
+                            : "Internet  •  Tap to connect",
                     HiveUi.MUTED,
                     v -> openInternetPeer(peer));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
@@ -2271,9 +2274,15 @@ public final class MainActivity extends Activity {
         if (session == null) return;
         for (com.jeevesh415.blutoothconnector.internet.PairingStore.Peer peer
                 : com.jeevesh415.blutoothconnector.internet.PairingStore.list(this)) {
-            if (peer.desktop() && (("iroh:" + peer.endpointId).equals(session.address())
+            if ((peer.desktop() || peer.screen()) && (("iroh:" + peer.endpointId).equals(session.address())
                     || (session.remoteHiveId != null && session.remoteHiveId.equals(peer.hiveId)))) {
                 startActivity(new Intent(this, DesktopViewerActivity.class)
+                        .putExtra("endpoint_id", peer.endpointId)
+                        .putExtra("kind", peer.kind));
+                return;
+            }
+            if (peer.server() && peer.endpointId.equals(session.remoteHiveId)) {
+                startActivity(new Intent(this, ServerViewerActivity.class)
                         .putExtra("endpoint_id", peer.endpointId));
                 return;
             }
@@ -2292,9 +2301,16 @@ public final class MainActivity extends Activity {
         new Thread(() -> {
             try {
                 service.connectInternetPeer(peer);
-                if (peer.desktop()) {
+                if (peer.server()) {
+                    runOnUiThread(() -> startActivity(new Intent(this, ServerViewerActivity.class)
+                            .putExtra("endpoint_id", peer.endpointId)
+                            .putExtra("name", peer.name)));
+                    return;
+                }
+                if (peer.screen()) {
                     runOnUiThread(() -> startActivity(new Intent(this, DesktopViewerActivity.class)
-                            .putExtra("endpoint_id", peer.endpointId)));
+                            .putExtra("endpoint_id", peer.endpointId)
+                            .putExtra("kind", peer.kind)));
                     return;
                 }
                 DeviceSession session = null;

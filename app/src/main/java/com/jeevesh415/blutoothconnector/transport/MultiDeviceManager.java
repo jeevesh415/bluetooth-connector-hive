@@ -195,6 +195,8 @@ public final class MultiDeviceManager implements AutoCloseable {
             boolean incoming) {
         if (peerKey == null || peerKey.isEmpty() || input == null || output == null) return;
         attachTcp(peerKey, displayName, null, incoming, input, output);
+        DeviceSession session = sessions.get(peerKey);
+        if (session != null) session.irohTransport = true;
     }
 
     public void connectIroh(String endpointId, String displayName) {

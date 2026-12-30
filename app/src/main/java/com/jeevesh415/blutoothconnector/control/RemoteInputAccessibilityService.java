@@ -267,6 +267,9 @@ public final class RemoteInputAccessibilityService extends AccessibilityService 
     }
 
     private boolean tap(float x, float y) {
+        float[] px = toPixels(x, y);
+        x = px[0];
+        y = px[1];
         if (!validCoordinate(x, y)) return false;
         Path path = new Path();
         path.moveTo(x, y);
@@ -279,6 +282,9 @@ public final class RemoteInputAccessibilityService extends AccessibilityService 
     }
 
     private boolean swipe(float x1, float y1, float x2, float y2, long durationMs) {
+        float[] a = toPixels(x1, y1);
+        float[] b = toPixels(x2, y2);
+        x1 = a[0]; y1 = a[1]; x2 = b[0]; y2 = b[1];
         if (!validCoordinate(x1, y1) || !validCoordinate(x2, y2)) return false;
         Path path = new Path();
         path.moveTo(x1, y1);
@@ -292,6 +298,12 @@ public final class RemoteInputAccessibilityService extends AccessibilityService 
     }
 
     @SuppressWarnings("deprecation")
+    private float[] toPixels(float x, float y) {
+        if (x > 1f || y > 1f) return new float[] {x, y};
+        android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
+        return new float[] {x * metrics.widthPixels, y * metrics.heightPixels};
+    }
+
     private boolean validCoordinate(float x, float y) {
         if (!Float.isFinite(x) || !Float.isFinite(y) || x < 0f || y < 0f) return false;
         DisplayManager dm = getSystemService(DisplayManager.class);

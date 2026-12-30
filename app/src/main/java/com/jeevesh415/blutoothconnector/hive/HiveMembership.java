@@ -31,12 +31,16 @@ public final class HiveMembership {
         public final String endpointId;
         public final String name;
         public final String kind;
-        Node(String endpointId, String name, String kind) {
+        public final String caps;
+        Node(String endpointId, String name, String kind, String caps) {
             this.endpointId = endpointId;
             this.name = name;
             this.kind = kind;
+            this.caps = caps == null ? "" : caps;
         }
         public boolean desktop() { return "desktop".equals(kind); }
+        public boolean server() { return "server".equals(kind); }
+        public boolean screen() { return caps.contains("screen") || desktop() || "phone".equals(kind) || "tablet".equals(kind); }
     }
 
     private HiveMembership() {}
@@ -209,6 +213,15 @@ public final class HiveMembership {
                 + discoveryTopic(context) + "|" + bootstrapTopic(context);
     }
 
+    public static String deviceKind(Context context) {
+        int sw = context.getResources().getConfiguration().smallestScreenWidthDp;
+        return sw >= 600 ? "tablet" : "phone";
+    }
+
+    public static String deviceCaps() {
+        return "screen,input,files,device";
+    }
+
     public static void publishSelf(Context context) {
         if (!isEnrolled(context)) return;
         long now = System.currentTimeMillis();
@@ -223,11 +236,11 @@ public final class HiveMembership {
         String bootstrap = prefs(context).getString("bootstrapSeed", "");
         boolean published = false;
         if (!topic.isEmpty()) {
-            String result = HiveNetBridge.hivePublishPresence(topic, endpoint, name, "phone", salt, pub);
+            String result = HiveNetBridge.hivePublishPresence(topic, endpoint, name, deviceKind(context), salt, pub, deviceCaps());
             published = result != null && !result.startsWith("ERR:");
         }
         if (!bootstrap.isEmpty()) {
-            String result = HiveNetBridge.hivePublishPresence(bootstrap, endpoint, name, "phone", salt, pub);
+            String result = HiveNetBridge.hivePublishPresence(bootstrap, endpoint, name, deviceKind(context), salt, pub, deviceCaps());
             published = published || (result != null && !result.startsWith("ERR:"));
         }
         if (published) {
@@ -254,7 +267,7 @@ public final class HiveMembership {
             String[] parts = line.split("\\|", -1);
             if (parts.length < 3 || parts[0].isEmpty()) continue;
             if (self != null && self.equals(parts[0])) continue;
-            out.add(new Node(parts[0], parts[1], parts[2]));
+            out.add(new Node(parts[0], parts[1], parts[2], parts.length > 5 ? parts[5] : ""));
             HiveNetBridge.hiveProve(parts[0]);
             byte[] secret = InternetCrypto.randomBytes(32);
             for (PairingStore.Peer existing : PairingStore.list(context)) {
@@ -265,7 +278,7 @@ public final class HiveMembership {
             }
             PairingStore.put(context, new PairingStore.Peer(
                     parts[0], parts[1], secret,
-                    "", 0, parts[0], parts[2]));
+                    "", 0, parts[0], parts[2], parts.length > 5 ? parts[5] : ""));
         }
         return out;
     }

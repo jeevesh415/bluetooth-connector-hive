@@ -122,9 +122,10 @@ fn route(method: &str, path: &str, body: &str, plane: &PhonePlane) -> (&'static 
                 let presence = hive_net::HivePresence {
                     endpoint_id: net.endpoint_id(),
                     name: plane.node_name.clone(),
-                    kind: "desktop".into(),
+                    kind: if crate::phone::advertised_caps().contains("status") { "server".into() } else { "desktop".into() },
                     salt_hex: hive.salt_hex.clone(),
                     public_key_hex: hive.public_hex.clone(),
+                    caps: crate::phone::advertised_caps(),
                 };
                 let _ = hive_net::publish_presence(&hive.seed_hex, &presence);
                 let _ = hive_net::publish_presence(&hive.bootstrap_seed_hex, &presence);
@@ -193,6 +194,19 @@ fn route(method: &str, path: &str, body: &str, plane: &PhonePlane) -> (&'static 
             return json_result(Err("unlock first".into()));
         }
         return json_result(send_input(body, plane));
+    }
+    if method == "GET" && path.starts_with("/api/status-device") {
+        if controller_code().is_none() {
+            return json_result(Err("unlock first".into()));
+        }
+        let id = query(path, "id");
+        return json_result(device_status(&id, plane));
+    }
+    if method == "POST" && path == "/api/terminal" {
+        if controller_code().is_none() {
+            return json_result(Err("unlock first".into()));
+        }
+        return json_result(run_terminal(body, plane));
     }
     if method == "GET" && path.starts_with("/api/files") {
         if controller_code().is_none() {
@@ -292,9 +306,10 @@ fn create_hive(plane: &PhonePlane, code: &str) -> Result<String, String> {
         let presence = hive_net::HivePresence {
             endpoint_id: net.endpoint_id(),
             name: plane.node_name.clone(),
-            kind: "desktop".into(),
+            kind: if crate::phone::advertised_caps().contains("status") { "server".into() } else { "desktop".into() },
             salt_hex: record.salt_hex.clone(),
             public_key_hex: record.public_hex.clone(),
+            caps: crate::phone::advertised_caps(),
         };
         let _ = hive_net::publish_presence(&record.seed_hex, &presence);
         let _ = hive_net::publish_presence(&record.bootstrap_seed_hex, &presence);
@@ -340,10 +355,11 @@ fn list_devices(plane: &PhonePlane) -> Result<String, String> {
         }
         first = false;
         json.push_str(&format!(
-            "{{\"id\":\"{}\",\"name\":\"{}\",\"kind\":\"{}\"}}",
+            "{{\"id\":\"{}\",\"name\":\"{}\",\"kind\":\"{}\",\"caps\":\"{}\"}}",
             escape(&item.endpoint_id),
             escape(&item.name),
-            escape(&item.kind)
+            escape(&item.kind),
+            escape(&item.caps)
         ));
         if let Some(net) = iroh_net() {
             let _ = net.prove_peer(&item.endpoint_id);
@@ -388,7 +404,11 @@ fn send_input(body: &str, plane: &PhonePlane) -> Result<String, String> {
     let net = iroh_net().ok_or("internet transport is not ready")?;
     let session = prove_and_ready(&net, &id, plane)?;
     let kind = json_field(body, "type");
-    let payload = if kind == "text" {
+    let payload = if kind == "back" || kind == "home" {
+        format!(
+            "{{\"capability\":\"remote.control\",\"operation\":\"input\",\"requestId\":\"web\",\"arguments\":{{\"type\":\"{kind}\"}}}}"
+        )
+    } else if kind == "text" {
         format!(
             "{{\"capability\":\"remote.control\",\"operation\":\"input\",\"requestId\":\"web\",\"arguments\":{{\"type\":\"text\",\"text\":\"{}\"}}}}",
             escape(&json_field(body, "text"))
@@ -403,6 +423,49 @@ fn send_input(body: &str, plane: &PhonePlane) -> Result<String, String> {
     let frame = format!("{{\"v\":1,\"type\":\"COMMAND\",\"seq\":9,\"ts\":1,\"payload\":{payload}}}");
     write_session(&net, session, &frame)?;
     Ok("sent".into())
+}
+
+fn device_status(peer_id: &str, plane: &PhonePlane) -> Result<String, String> {
+    let net = iroh_net().ok_or("internet transport is not ready")?;
+    let session = prove_and_ready(&net, peer_id, plane)?;
+    write_session(
+        &net,
+        session,
+        r#"{"v":1,"type":"COMMAND","seq":6,"ts":1,"payload":{"capability":"device.state","operation":"get","requestId":"status"}}"#,
+    )?;
+    for _ in 0..20 {
+        let reply = read_session(&net, session).unwrap_or_default();
+        if reply.contains("RESULT") {
+            return Ok(reply);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err("server status timed out".into())
+}
+
+fn run_terminal(body: &str, plane: &PhonePlane) -> Result<String, String> {
+    let id = json_field(body, "id");
+    let text = json_field(body, "text");
+    let net = iroh_net().ok_or("internet transport is not ready")?;
+    net.prove_peer(&id)?;
+    net.open_terminal(&id)?;
+    let mut line = text;
+    if !line.ends_with('\n') {
+        line.push('\n');
+    }
+    net.terminal_write(line.as_bytes())?;
+    let mut out = String::new();
+    for _ in 0..20 {
+        if let Some(chunk) = net.terminal_read() {
+            out.push_str(&String::from_utf8_lossy(&chunk));
+            if out.contains('\n') && out.len() > 2 {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let _ = plane;
+    Ok(out)
 }
 
 fn list_files(peer_id: &str, plane: &PhonePlane) -> Result<String, String> {
@@ -427,6 +490,9 @@ fn prove_and_ready(net: &hive_net::HiveNet, peer_id: &str, plane: &PhonePlane) -
     net.prove_peer(peer_id)?;
     let session = net.connect_control(peer_id)?;
     let hello = read_session(net, session)?;
+    if hello.contains("ephKey") {
+        return android_handshake(net, session, peer_id, plane, &hello);
+    }
     let remote_key = b64_decode_local(&json_field(&hello, "identityKey")).unwrap_or_default();
     let remote_nonce = b64_decode_local(&json_field(&hello, "authNonce")).unwrap_or_default();
     let local_nonce = hive_core::crypto::random_bytes_32().map_err(|_| "rng")?;
@@ -619,6 +685,122 @@ fn auth_transcript(local_key: &[u8], local_nonce: &[u8], remote_key: &[u8], remo
     out
 }
 
+fn android_handshake(
+    net: &hive_net::HiveNet,
+    session: u64,
+    peer_id: &str,
+    plane: &PhonePlane,
+    hello: &str,
+) -> Result<u64, String> {
+    let remote_key = b64_decode_local(&json_field(hello, "identityKey")).unwrap_or_default();
+    let remote_nonce = b64_decode_local(&json_field(hello, "authNonce")).unwrap_or_default();
+    let remote_eph = b64_decode_local(&json_field(hello, "ephKey")).unwrap_or_default();
+    let local_nonce = hive_core::crypto::random_bytes_32().map_err(|_| "rng")?;
+    let eph = p256::SecretKey::random(&mut rand_core::OsRng);
+    let local_eph = p256::pkcs8::EncodePublicKey::to_public_key_der(&eph.public_key())
+        .map_err(|e| e.to_string())?
+        .as_bytes()
+        .to_vec();
+    let local_hello = format!(
+        "{{\"v\":1,\"type\":\"HELLO\",\"seq\":1,\"ts\":1,\"payload\":{{\"identityKey\":\"{}\",\"authNonce\":\"{}\",\"ephKey\":\"{}\",\"hiveId\":\"{}\"}}}}",
+        b64_local(plane.public_spki()),
+        b64_local(&local_nonce),
+        b64_local(&local_eph),
+        plane.hive_id
+    );
+    write_session(net, session, &local_hello)?;
+    let transcript = android_transcript(
+        &remote_key,
+        &remote_nonce,
+        &remote_eph,
+        plane.public_spki(),
+        &local_nonce,
+        &local_eph,
+    );
+    for _ in 0..12 {
+        let frame = read_session(net, session).unwrap_or_default();
+        if frame.contains("\"AUTH\"") && !frame.contains("AUTH_OK") {
+            let signature = b64_decode_local(&json_field(&frame, "signature")).unwrap_or_default();
+            verify_p256_der(&remote_key, &transcript, &signature)?;
+            let sig = plane.sign_bytes(&transcript);
+            let auth = format!(
+                "{{\"v\":1,\"type\":\"AUTH\",\"seq\":2,\"ts\":1,\"payload\":{{\"identityKey\":\"{}\",\"signature\":\"{}\"}}}}",
+                b64_local(plane.public_spki()),
+                b64_local(&sig)
+            );
+            write_session(net, session, &auth)?;
+            let fingerprint = android_fingerprint(plane.public_spki());
+            let ok = format!(
+                "{{\"v\":1,\"type\":\"AUTH_OK\",\"seq\":3,\"ts\":1,\"payload\":{{\"fingerprint\":\"{fingerprint}\"}}}}"
+            );
+            write_session(net, session, &ok)?;
+        } else if frame.contains("HIVE_CHALLENGE") {
+            if let Some(code) = controller_code() {
+                let nonce = json_field(&frame, "nonce");
+                let salt = hive_core::hive_auth::unhex(&controller_salt())?;
+                let nonce_bytes = hive_core::hive_auth::unhex(&nonce)?;
+                let controller = net.endpoint_id();
+                let sig = hive_core::hive_auth::sign_challenge(
+                    &code,
+                    &salt,
+                    &nonce_bytes,
+                    peer_id,
+                    &controller,
+                )?;
+                let proof = format!(
+                    "{{\"v\":1,\"type\":\"HIVE_PROOF\",\"seq\":5,\"ts\":1,\"payload\":{{\"sig\":\"{}\",\"controller\":\"{}\",\"node\":\"{}\"}}}}",
+                    hive_core::hive_auth::hex(&sig),
+                    controller,
+                    peer_id
+                );
+                write_session(net, session, &proof)?;
+                return Ok(session);
+            }
+        }
+    }
+    Ok(session)
+}
+
+fn android_transcript(
+    key_a: &[u8],
+    nonce_a: &[u8],
+    eph_a: &[u8],
+    key_b: &[u8],
+    nonce_b: &[u8],
+    eph_b: &[u8],
+) -> Vec<u8> {
+    let first = key_a < key_b;
+    let (k1, n1, e1, k2, n2, e2) = if first {
+        (key_a, nonce_a, eph_a, key_b, nonce_b, eph_b)
+    } else {
+        (key_b, nonce_b, eph_b, key_a, nonce_a, eph_a)
+    };
+    let mut out = Vec::new();
+    out.extend_from_slice(&(10u16).to_be_bytes());
+    out.extend_from_slice(b"BCL-AUTH-2");
+    for (key, nonce, eph) in [(k1, n1, e1), (k2, n2, e2)] {
+        out.extend_from_slice(&(key.len() as u32).to_be_bytes());
+        out.extend_from_slice(key);
+        out.extend_from_slice(&(nonce.len() as u32).to_be_bytes());
+        out.extend_from_slice(nonce);
+        out.extend_from_slice(&(eph.len() as u32).to_be_bytes());
+        out.extend_from_slice(eph);
+    }
+    out
+}
+
+fn android_fingerprint(spki: &[u8]) -> String {
+    hive_core::hive_auth::hex(&hive_core::crypto::sha256(spki))
+}
+
+fn verify_p256_der(spki: &[u8], transcript: &[u8], signature: &[u8]) -> Result<(), String> {
+    use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
+    use p256::pkcs8::DecodePublicKey;
+    let key = VerifyingKey::from_public_key_der(spki).map_err(|e| e.to_string())?;
+    let sig = Signature::from_der(signature).map_err(|e| e.to_string())?;
+    key.verify(transcript, &sig).map_err(|e| e.to_string())
+}
+
 fn escape(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"")
 }
@@ -666,6 +848,14 @@ img{max-width:100%;background:#020617;border-radius:12px}
 <img id="screenView" alt="Select a device to view its screen" style="display:none">
 <input id="text" placeholder="Type on the remote device">
 <button onclick="sendText()">Send text</button>
+<button onclick="sendKey('back')">Back</button>
+<button onclick="sendKey('home')">Home</button>
+</section>
+<section>
+<h2>Server</h2>
+<pre id="server" class="muted">Select a server for status and terminal.</pre>
+<input id="term" placeholder="Terminal command">
+<button onclick="sendTerm()">Run</button>
 </section>
 <section>
 <h2>Files</h2>
@@ -704,16 +894,26 @@ async function refresh(){
   if(!data.ok){ holdError = true; statusLine.textContent = data.error; return; }
   (data.data||[]).forEach(d=>{
     const b=document.createElement('button');
-    b.textContent = d.name + ' • ' + d.kind;
-    b.onclick=()=>select(d.id);
+    b.textContent = d.name + ' • ' + d.kind + (d.caps ? ' • ' + d.caps : '');
+    b.onclick=()=>select(d.id, d.kind, d.caps||'');
     devices.appendChild(b);
   });
 }
-function select(id){
+let currentKind = '';
+function select(id, kind, caps){
   current=id;
-  screenView.style.display='block';
-  screenView.src='/api/screen?id='+encodeURIComponent(id)+'&t='+Date.now();
+  currentKind = kind || '';
+  const server = kind === 'server' || (caps||'').includes('status');
+  screenView.style.display = server ? 'none' : 'block';
+  if(!server) screenView.src='/api/screen?id='+encodeURIComponent(id)+'&t='+Date.now();
   fetch('/api/files?id='+encodeURIComponent(id)).then(r=>r.json()).then(d=>{files.textContent=JSON.stringify(d.data||d,null,2)});
+  if(server) fetch('/api/status-device?id='+encodeURIComponent(id)).then(r=>r.json()).then(d=>{document.getElementById('server').textContent=JSON.stringify(d.data||d,null,2)});
+}
+function sendKey(key){ if(current) post('/api/input',{id:current,type:key}); }
+function sendTerm(){
+  if(!current) return;
+  fetch('/api/terminal',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:current,text:document.getElementById('term').value})})
+    .then(r=>r.json()).then(d=>{document.getElementById('server').textContent=(d.data||d.error||'');});
 }
 screenView.onclick = (e)=>{
   if(!current) return;

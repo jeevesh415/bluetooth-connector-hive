@@ -42,7 +42,66 @@ struct Config {
     enable_beacon: bool,
     allow_loopback_beacon: bool,
     node_name: String,
+    server: bool,
+    enroll_stdin: bool,
+    confirm_enroll: bool,
+    enable_terminal: bool,
+    install_service: bool,
 }
+
+fn install_service(server: bool, terminal: bool, name: &str) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut args = format!("--name {}", name);
+    if server {
+        args.push_str(" --server");
+    }
+    if terminal {
+        args.push_str(" --enable-terminal");
+    }
+    let unit = format!(
+        "[Unit]\nDescription=Hive node\nAfter=network-online.target\n\n[Service]\nExecStart={} {}\nRestart=on-failure\n\n[Install]\nWantedBy=multi-user.target\n",
+        exe.display(),
+        args
+    );
+    let dir = if unsafe { libc_geteuid() } == 0 {
+        PathBuf::from("/etc/systemd/system")
+    } else {
+        dirs_home_main().join(".config/systemd/user")
+    };
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join("hive-agent.service");
+    fs::write(&path, unit).map_err(|e| e.to_string())?;
+    let _ = std::process::Command::new("systemctl")
+        .args(if dir.starts_with("/etc") {
+            vec!["enable", "--now", "hive-agent.service"]
+        } else {
+            vec!["--user", "enable", "--now", "hive-agent.service"]
+        })
+        .status();
+    Ok(())
+}
+
+fn libc_geteuid() -> u32 {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn geteuid() -> u32;
+        }
+        unsafe { geteuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        1
+    }
+}
+
+fn dirs_home_main() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+use std::path::PathBuf;
 
 fn validate_node_name(name: &str) -> Result<(), String> {
     if name.trim().is_empty() {
@@ -73,6 +132,11 @@ where
     let mut enable_beacon = false;
     let mut allow_loopback_beacon = false;
     let mut node_name = format!("hive-{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let mut server = false;
+    let mut enroll_stdin = false;
+    let mut confirm_enroll = false;
+    let mut enable_terminal = false;
+    let mut install_service = false;
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -98,6 +162,11 @@ where
             "--beacon" => enable_beacon = true,
             "--no-beacon" => enable_beacon = false,
             "--allow-loopback-beacon" => allow_loopback_beacon = true,
+            "--server" => server = true,
+            "--enroll-stdin" => enroll_stdin = true,
+            "--confirm-enroll" => confirm_enroll = true,
+            "--enable-terminal" => enable_terminal = true,
+            "--install-service" => install_service = true,
             "--name" => {
                 let n = iter.next().ok_or("missing value for --name")?;
                 validate_node_name(&n)?;
@@ -122,6 +191,11 @@ where
         enable_beacon,
         allow_loopback_beacon,
         node_name,
+        server,
+        enroll_stdin,
+        confirm_enroll,
+        enable_terminal,
+        install_service,
     })
 }
 
@@ -481,6 +555,27 @@ fn main() -> io::Result<()> {
     }
 
     let bind_host = if is_loopback { "127.0.0.1" } else { "0.0.0.0" };
+    phone::set_server_mode(cfg.server, cfg.enable_terminal);
+    if cfg.install_service {
+        if let Err(err) = install_service(cfg.server, cfg.enable_terminal, &cfg.node_name) {
+            return Err(io::Error::new(io::ErrorKind::Other, err));
+        }
+        println!("hive-agent service installed. It starts on boot and does not store the hive code in the unit file.");
+        return Ok(());
+    }
+    if cfg.enroll_stdin {
+        if !cfg.confirm_enroll {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "enrollment needs --confirm-enroll after you confirm this machine should join the hive",
+            ));
+        }
+        let mut code = String::new();
+        io::stdin().read_line(&mut code)?;
+        let code = code.trim().to_string();
+        phone::enroll_with_code(&code).map_err(|err| io::Error::new(io::ErrorKind::Other, err))?;
+        println!("enrolled");
+    }
     if let Err(err) = phone::PhonePlane::start(cfg.node_name.clone(), bind_host) {
         eprintln!("[hive-agent] phone/internet plane failed: {err}");
     }

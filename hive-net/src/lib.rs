@@ -31,6 +31,7 @@ pub const FILE_ALPN: &[u8] = b"hive-file/1";
 pub const SCREEN_ALPN: &[u8] = b"hive-screen/1";
 pub const PAIR_ALPN: &[u8] = b"hive-pair/1";
 pub const PROOF_ALPN: &[u8] = b"hive-proof/1";
+pub const TERM_ALPN: &[u8] = b"hive-term/1";
 
 const FILE_CHUNK: usize = 256 * 1024;
 const MAX_CONTROL_CHUNK: usize = 256 * 1024;
@@ -59,6 +60,10 @@ struct Inner {
     screen_stop: AtomicBool,
     screen_request: Mutex<Option<String>>,
     screen_out: Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
+    terminal_enabled: AtomicBool,
+    terminal_request: Mutex<Option<String>>,
+    terminal_in: Mutex<Option<mpsc::UnboundedReceiver<Vec<u8>>>>,
+    terminal_out: Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
     inbox: Mutex<PathBuf>,
     files_root: Mutex<PathBuf>,
     progress: Mutex<FileProgress>,
@@ -107,6 +112,7 @@ impl HiveNet {
                         SCREEN_ALPN.to_vec(),
                         PAIR_ALPN.to_vec(),
                         PROOF_ALPN.to_vec(),
+                        TERM_ALPN.to_vec(),
                     ])
                     .bind()
                     .await
@@ -131,6 +137,10 @@ impl HiveNet {
             screen_stop: AtomicBool::new(false),
             screen_request: Mutex::new(None),
             screen_out: Mutex::new(None),
+            terminal_enabled: AtomicBool::new(false),
+            terminal_request: Mutex::new(None),
+            terminal_in: Mutex::new(None),
+            terminal_out: Mutex::new(None),
             inbox: Mutex::new(inbox.to_path_buf()),
             files_root: Mutex::new(files_root.to_path_buf()),
             progress: Mutex::new(FileProgress::default()),
@@ -559,6 +569,62 @@ impl HiveNet {
         Ok(())
     }
 
+    pub fn set_terminal_enabled(&self, enabled: bool) {
+        self.inner.terminal_enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn open_terminal(&self, peer_id: &str) -> Result<(), String> {
+        self.ensure_access(peer_id)?;
+        let endpoint = self.endpoint.clone();
+        let peer = parse_id(peer_id)?;
+        let inner = Arc::clone(&self.inner);
+        let peer_owned = peer_id.to_string();
+        self.runtime.block_on(async move {
+            let conn = connect_cached(&endpoint, &inner, &peer_owned, peer, TERM_ALPN).await?;
+            let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+            write_frame(&mut send, b"open").await?;
+            let (to_peer, mut from_ctrl) = mpsc::unbounded_channel::<Vec<u8>>();
+            let (from_peer, peer_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            if let Ok(mut slot) = inner.terminal_out.lock() {
+                *slot = Some(to_peer);
+            }
+            if let Ok(mut slot) = inner.terminal_in.lock() {
+                *slot = Some(peer_rx);
+            }
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        chunk = from_ctrl.recv() => {
+                            let Some(chunk) = chunk else { break };
+                            if write_frame(&mut send, &chunk).await.is_err() { break; }
+                        }
+                        frame = read_frame(&mut recv) => {
+                            match frame {
+                                Ok(bytes) => { let _ = from_peer.send(bytes); }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+            });
+            Ok(())
+        })
+    }
+
+    pub fn terminal_write(&self, bytes: &[u8]) -> Result<(), String> {
+        let tx = self.inner.terminal_out.lock().map_err(|_| "terminal")?.clone()
+            .ok_or("terminal is not open")?;
+        tx.send(bytes.to_vec()).map_err(|_| "terminal closed".into())
+    }
+
+    pub fn terminal_read(&self) -> Option<Vec<u8>> {
+        self.inner.terminal_in.lock().ok()?.as_mut()?.try_recv().ok()
+    }
+
+    pub fn poll_terminal_request(&self) -> Option<String> {
+        self.inner.terminal_request.lock().ok()?.clone()
+    }
+
     pub fn stop_screen_stream(&self) {
         self.inner.screen_stop.store(true, Ordering::SeqCst);
     }
@@ -656,6 +722,8 @@ impl HiveNet {
                         handle_screen(inner, conn, peer_id).await;
                     } else if alpn == FILE_ALPN {
                         handle_file(inner, conn).await;
+                    } else if alpn == TERM_ALPN {
+                        handle_terminal(inner, conn, peer_id).await;
                     }
                 });
             }
@@ -786,6 +854,48 @@ async fn handle_screen(inner: Arc<Inner>, conn: Connection, peer_id: String) {
         let _ = send.finish();
     }
     conn.closed().await;
+}
+
+async fn handle_terminal(inner: Arc<Inner>, conn: Connection, peer_id: String) {
+    if !inner.terminal_enabled.load(Ordering::SeqCst) {
+        conn.close(1u8.into(), b"terminal disabled");
+        return;
+    }
+    let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+        return;
+    };
+    let start = read_frame(&mut recv).await.unwrap_or_default();
+    if start != b"open" {
+        return;
+    }
+    let (to_shell, shell_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (from_shell, mut shell_out) = mpsc::unbounded_channel::<Vec<u8>>();
+    if let Ok(mut slot) = inner.terminal_in.lock() {
+        *slot = Some(shell_rx);
+    }
+    if let Ok(mut slot) = inner.terminal_out.lock() {
+        *slot = Some(from_shell);
+    }
+    if let Ok(mut slot) = inner.terminal_request.lock() {
+        *slot = Some(peer_id);
+    }
+    loop {
+        tokio::select! {
+            frame = read_frame(&mut recv) => {
+                match frame {
+                    Ok(bytes) => { let _ = to_shell.send(bytes); }
+                    Err(_) => break,
+                }
+            }
+            chunk = shell_out.recv() => {
+                let Some(chunk) = chunk else { break };
+                if write_frame(&mut send, &chunk).await.is_err() { break; }
+            }
+        }
+    }
+    if let Ok(mut slot) = inner.terminal_request.lock() {
+        *slot = None;
+    }
 }
 
 async fn handle_file(inner: Arc<Inner>, conn: Connection) {

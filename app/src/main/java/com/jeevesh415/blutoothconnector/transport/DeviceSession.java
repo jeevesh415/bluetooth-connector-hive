@@ -45,6 +45,7 @@ public final class DeviceSession {
     public volatile boolean authOkReceived;
     public volatile boolean authenticated;
     public volatile boolean hiveProved;
+    public volatile boolean irohTransport;
     public volatile String hiveNonceHex;
     public volatile String remoteHiveId;
 

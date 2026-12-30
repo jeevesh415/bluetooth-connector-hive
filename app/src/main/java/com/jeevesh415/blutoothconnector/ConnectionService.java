@@ -63,6 +63,8 @@ import java.util.concurrent.TimeUnit;
 public final class ConnectionService extends Service {
     public static final String ACTION_STOP_SHARING =
             "com.jeevesh415.blutoothconnector.ACTION_STOP_SHARING";
+    public static final String ACTION_HIVE_SCREEN =
+            "com.jeevesh415.blutoothconnector.ACTION_HIVE_SCREEN";
     public static final String ACTION_START_STANDBY =
             "com.jeevesh415.blutoothconnector.ACTION_START_STANDBY";
     public static final String ACTION_STOP_STANDBY =
@@ -103,6 +105,7 @@ public final class ConnectionService extends Service {
     private final Object lifecycleLock = new Object();
 
     private volatile MultiDeviceManager peers;
+    private com.jeevesh415.blutoothconnector.media.HiveScreenPublisher hiveScreen;
     private volatile BluetoothAdapter bluetoothAdapter;
     private volatile TcpBulkEndpoint bulk;
     private volatile BluetoothL2capBulkTransport bluetoothBulk;
@@ -832,6 +835,7 @@ public final class ConnectionService extends Service {
                 }
                 internetStatus = "Internet ready • iroh " + started;
                 startIrohSessionPump(manager);
+                startHiveScreenPump();
             } else if (started != null) {
                 internetStatus = started;
             }
@@ -879,11 +883,7 @@ public final class ConnectionService extends Service {
                         }
                         com.jeevesh415.blutoothconnector.internet.IrohSessionStream stream =
                                 new com.jeevesh415.blutoothconnector.internet.IrohSessionStream(sessionId);
-                        if ("desktop".equals(kind)) {
-                            stream.close();
-                        } else {
-                            manager.attachIrohSession("iroh:" + peerId, name, stream.input(), stream.output(), true);
-                        }
+                        manager.attachIrohSession("iroh:" + peerId, name, stream.input(), stream.output(), true);
                     } else {
                         Thread.sleep(150);
                     }
@@ -894,12 +894,37 @@ public final class ConnectionService extends Service {
         });
     }
 
+    private void startHiveScreenPump() {
+        if (hiveScreen == null) hiveScreen = new com.jeevesh415.blutoothconnector.media.HiveScreenPublisher(this);
+        commandExecutor.execute(() -> {
+            while (!destroyed) {
+                try {
+                    if (hiveScreen != null) hiveScreen.requestConsentIfNeeded();
+                    Thread.sleep(500);
+                } catch (InterruptedException e) {
+                    return;
+                } catch (Exception ignored) {}
+            }
+        });
+    }
+
+    public void startHiveScreenShare(int resultCode, Intent projectionData) {
+        if (hiveScreen == null) hiveScreen = new com.jeevesh415.blutoothconnector.media.HiveScreenPublisher(this);
+        synchronized (lifecycleLock) {
+            activeScreenPeers.add("hive-controller");
+        }
+        ensureServiceStarted();
+        syncForegroundServiceType();
+        hiveScreen.start(resultCode, projectionData);
+        syncForegroundServiceTypeSafe();
+    }
+
     public void connectInternetPeer(com.jeevesh415.blutoothconnector.internet.PairingStore.Peer peer) {
         if (peer == null || peer.endpointId == null || peer.endpointId.isEmpty()) return;
         MultiDeviceManager manager = peers;
         if (manager == null) return;
         com.jeevesh415.blutoothconnector.internet.HiveNetBridge.allow(peer.endpointId);
-        if (peer.desktop()) return;
+        if (peer.desktop() || peer.server() || peer.screen()) return;
         manager.connectIroh(peer.endpointId, peer.name);
     }
 
@@ -1260,7 +1285,7 @@ public final class ConnectionService extends Service {
                     presentedKey,
                     transcript);
             // Install RX key before sending AUTH_OK so peer's encrypted CAPABILITIES can arrive safely.
-            session.connection.setPendingRxKey(sessionKeys[1]);
+            if (!session.irohTransport) session.connection.setPendingRxKey(sessionKeys[1]);
 
             // Send AUTH_OK in plaintext before switching TX to AES-256-GCM.
             session.sendSequenced(
@@ -1270,7 +1295,7 @@ public final class ConnectionService extends Service {
                     new JSONObject().put(
                             "fingerprint",
                             SessionAuthenticator.publicKeyFingerprint(localKey)));
-            session.connection.enableTxEncryption(sessionKeys[0]);
+            if (!session.irohTransport) session.connection.enableTxEncryption(sessionKeys[0]);
             session.remoteAuthVerified = true;
             maybeAuthenticate(session);
         } finally {
@@ -1307,7 +1332,7 @@ public final class ConnectionService extends Service {
                 && session.localAuthSent
                 && session.remoteAuthVerified
                 && session.authOkReceived) {
-            session.connection.requireEncryptedRx();
+            if (!session.irohTransport) session.connection.requireEncryptedRx();
             session.clearEphemeralKeys();
             session.authenticated = true;
             runAsync(() -> sendCapabilities(session));
@@ -1832,7 +1857,14 @@ public final class ConnectionService extends Service {
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
+        if (ACTION_HIVE_SCREEN.equals(action) && intent != null) {
+            Intent projection = intent.getParcelableExtra("projection");
+            startHiveScreenShare(intent.getIntExtra("resultCode", 0), projection);
+            return START_STICKY;
+        }
         if (ACTION_STOP_SHARING.equals(action)) {
+            if (hiveScreen != null) hiveScreen.stop();
+            synchronized (lifecycleLock) { activeScreenPeers.remove("hive-controller"); }
             stopAllActiveShares();
             boolean shouldStop;
             synchronized (lifecycleLock) {

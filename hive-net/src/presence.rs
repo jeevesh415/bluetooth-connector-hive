@@ -12,6 +12,7 @@ pub struct HivePresence {
     pub kind: String,
     pub salt_hex: String,
     pub public_key_hex: String,
+    pub caps: String,
 }
 
 static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
@@ -41,13 +42,14 @@ fn record_line(presence: &HivePresence) -> String {
         presence.kind.as_str()
     };
     format!(
-        "v1|{}|{}|{}|{}|{}|{}",
+        "v1|{}|{}|{}|{}|{}|{}|{}",
         presence.endpoint_id,
         name,
         kind,
         presence.salt_hex,
         presence.public_key_hex,
-        now_secs()
+        now_secs(),
+        presence.caps.replace('|', "/")
     )
 }
 
@@ -215,6 +217,7 @@ fn parse_presence(body: &str) -> Option<HivePresence> {
             },
             salt_hex: parts[3].to_string(),
             public_key_hex: parts[4].to_string(),
+            caps: parts.get(6).unwrap_or(&"").to_string(),
         });
     }
     let id = extract(body, "id")?;
@@ -227,6 +230,7 @@ fn parse_presence(body: &str) -> Option<HivePresence> {
         kind: extract(body, "kind").unwrap_or_else(|| "phone".into()),
         salt_hex: extract(body, "salt").unwrap_or_default(),
         public_key_hex: extract(body, "pub").unwrap_or_default(),
+        caps: extract(body, "caps").unwrap_or_default(),
     })
 }
 
