@@ -15,8 +15,12 @@ on:
 
 jobs:
   rust:
-    name: Test and build workspace
-    runs-on: ubuntu-latest
+    name: Test and build workspace (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@v7
