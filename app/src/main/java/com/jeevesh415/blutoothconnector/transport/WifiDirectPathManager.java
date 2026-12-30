@@ -88,6 +88,11 @@ public final class WifiDirectPathManager implements AutoCloseable {
     private static final long NETWORK_RETRY_DELAY_MS = 500L;
 
     @SuppressLint("MissingPermission")
+    public synchronized boolean isStarted() {
+        return started && !closed;
+    }
+
+    @SuppressLint("MissingPermission")
     public synchronized void start() {
         if (closed || started) return;
 

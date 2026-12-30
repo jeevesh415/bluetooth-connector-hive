@@ -1318,16 +1318,17 @@ public final class DeviceSessionActivity extends Activity {
         Thread t = new Thread(() -> {
             File staged = null;
             try {
-                staged = stageUri(uri);
+                staged = com.jeevesh415.blutoothconnector.transport.FileStaging.stage(
+                        getContentResolver(), uri, getCacheDir());
                 final File fileToSend = staged;
                 if (isFinishing() || isDestroyed()) {
-                    fileToSend.delete();
+                    com.jeevesh415.blutoothconnector.transport.FileStaging.deleteStaged(fileToSend);
                     return;
                 }
                 localPeers.transferFile(peerAddress, fileToSend,
                         new MultiDeviceManager.TransferListener() {
                             @Override public void onComplete(DeviceSession peer, long bytes) {
-                                fileToSend.delete();
+                                com.jeevesh415.blutoothconnector.transport.FileStaging.deleteStaged(fileToSend);
                                 runOnUiThread(() -> {
                                     if (!isFinishing() && !isDestroyed()) {
                                         status.setText("Transfer complete • " + bytes + " bytes");
@@ -1336,7 +1337,7 @@ public final class DeviceSessionActivity extends Activity {
                             }
 
                             @Override public void onError(DeviceSession peer, Exception error) {
-                                fileToSend.delete();
+                                com.jeevesh415.blutoothconnector.transport.FileStaging.deleteStaged(fileToSend);
                                 runOnUiThread(() -> {
                                     if (!isFinishing() && !isDestroyed()) {
                                         status.setText("Transfer failed: " + error.getMessage());
@@ -1350,7 +1351,9 @@ public final class DeviceSessionActivity extends Activity {
                     }
                 });
             } catch (Exception e) {
-                if (staged != null) staged.delete();
+                if (staged != null) {
+                    com.jeevesh415.blutoothconnector.transport.FileStaging.deleteStaged(staged);
+                }
                 runOnUiThread(() -> {
                     if (!isFinishing() && !isDestroyed()) {
                         status.setText("Could not send file: " + e.getMessage());
@@ -1360,41 +1363,6 @@ public final class DeviceSessionActivity extends Activity {
         }, "hive-stage-file");
         t.setDaemon(true);
         t.start();
-    }
-
-    private File stageUri(Uri uri) throws Exception {
-        String safeSuffix = ".bin";
-        android.database.Cursor cursor = getContentResolver().query(
-                uri, new String[]{"_display_name"}, null, null, null);
-        if (cursor != null) {
-            try {
-                if (cursor.moveToFirst()) {
-                    String display = cursor.getString(0);
-                    if (display != null && !display.isEmpty()) {
-                        String cleaned = display.replaceAll("[^a-zA-Z0-9._-]", "_");
-                        int dot = cleaned.lastIndexOf('.');
-                        if (dot > 0 && dot < cleaned.length() - 1 && cleaned.length() - dot <= 16) {
-                            safeSuffix = cleaned.substring(dot);
-                        }
-                    }
-                }
-            } finally {
-                cursor.close();
-            }
-        }
-        File target = File.createTempFile("hive-send-", safeSuffix, getCacheDir());
-        try (java.io.InputStream in = getContentResolver().openInputStream(uri);
-             java.io.OutputStream out = new java.io.BufferedOutputStream(
-                     new java.io.FileOutputStream(target), 1024 * 1024)) {
-            if (in == null) throw new java.io.IOException("Cannot open selected file");
-            byte[] buffer = new byte[1024 * 1024];
-            int n;
-            while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
-        } catch (Exception error) {
-            target.delete();
-            throw error;
-        }
-        return target;
     }
 
     @Override protected void onResume() {

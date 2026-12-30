@@ -74,6 +74,9 @@ public final class SessionAuthenticatorTest {
     @Test public void validatesPeerAddressesAndRejectsInvalidVerifyInputs() throws Exception {
         assertEquals(true, SessionAuthenticator.isValidPeerAddress("AA:BB:CC:DD:EE:FF"));
         assertEquals(true, SessionAuthenticator.isValidPeerAddress("ip:100.64.0.1:47823"));
+        assertEquals(true, SessionAuthenticator.isValidPeerAddress(
+                "id:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+        assertFalse(SessionAuthenticator.isValidPeerAddress("id:short"));
         assertFalse(SessionAuthenticator.isValidPeerAddress(null));
         assertFalse(SessionAuthenticator.isValidPeerAddress(""));
         assertFalse(SessionAuthenticator.isValidPeerAddress("ip:bad/path"));

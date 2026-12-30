@@ -563,7 +563,13 @@ public final class ConnectionService extends Service {
     }
 
     public synchronized void startWifiDirect() {
-        if (destroyed || wifiDirect != null) return;
+        if (destroyed) return;
+        if (wifiDirect != null) {
+            if (!wifiDirect.isStarted()) {
+                wifiDirect.start();
+            }
+            return;
+        }
 
         try {
             wifiDirect = new WifiDirectPathManager(
@@ -1036,7 +1042,11 @@ public final class ConnectionService extends Service {
             }
         }
 
-        byte[] pinned = SessionAuthenticator.pinnedPeer(this, session.address());
+        String identityKey = SessionAuthenticator.identityPeerKey(remoteKey);
+        byte[] pinned = SessionAuthenticator.pinnedPeer(this, identityKey);
+        if (pinned == null) {
+            pinned = SessionAuthenticator.pinnedPeer(this, session.address());
+        }
         if (pinned != null && !MessageDigest.isEqual(pinned, remoteKey)) {
             throw new SecurityException("Peer application identity changed");
         }
@@ -1044,6 +1054,12 @@ public final class ConnectionService extends Service {
         session.remoteIdentityKey = remoteKey;
         session.remoteAuthNonce = remoteNonce;
         session.remoteEphemeralKey = remoteEphKey;
+        if (session.isIpSession()) {
+            MultiDeviceManager manager = peers;
+            if (manager != null) {
+                manager.rekeySession(session, identityKey);
+            }
+        }
         sendAuth(session);
     }
 
@@ -1103,7 +1119,10 @@ public final class ConnectionService extends Service {
             if (!SessionAuthenticator.verify(presentedKey, transcript, signature)) {
                 throw new SecurityException("Peer identity signature invalid");
             }
-            SessionAuthenticator.pinPeer(this, session.address(), presentedKey);
+            String pinKey = session.isIpSession()
+                    ? SessionAuthenticator.identityPeerKey(presentedKey)
+                    : session.address();
+            SessionAuthenticator.pinPeer(this, pinKey, presentedKey);
 
             sessionKeys = SessionAuthenticator.deriveSessionKeys(
                     session.localEphemeralKeyPair.getPrivate(),
@@ -1207,6 +1226,12 @@ public final class ConnectionService extends Service {
                             .put("code", "ROUTER_ERROR")
                             .put("message", formatError(error)));
         } catch (Exception ignored) {}
+        if (session != null && !session.authenticated) {
+            MultiDeviceManager manager = peers;
+            if (manager != null) {
+                manager.closeUnauthenticated(session, error);
+            }
+        }
     }
 
     private void handleCommand(DeviceSession session, Frame frame) {
