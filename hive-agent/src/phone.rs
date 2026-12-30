@@ -668,12 +668,17 @@ fn pump_terminal(net: &hive_net::HiveNet) {
             }
         });
     }
-    while let Some(chunk) = net.terminal_read() {
-        if let Some(stdin) = stdin.as_mut() {
-            let _ = stdin.write_all(&chunk);
-            let _ = stdin.flush();
+    while net.poll_terminal_request().is_some() {
+        if let Some(chunk) = net.terminal_read() {
+            if let Some(stdin) = stdin.as_mut() {
+                let _ = stdin.write_all(&chunk);
+                let _ = stdin.flush();
+            }
+        } else {
+            thread::sleep(Duration::from_millis(40));
         }
     }
+    let _ = child.kill();
 }
 
 fn desktop_screenshot() -> Result<String, String> {
@@ -754,6 +759,7 @@ fn spawn_internet(plane: Arc<PhonePlane>) {
 static IROH: Mutex<Option<Arc<hive_net::HiveNet>>> = Mutex::new(None);
 static SERVER_MODE: AtomicBool = AtomicBool::new(false);
 static TERMINAL_ENABLED: AtomicBool = AtomicBool::new(false);
+static TERMINAL_BUSY: AtomicBool = AtomicBool::new(false);
 
 pub fn set_server_mode(server: bool, terminal: bool) {
     SERVER_MODE.store(server, Ordering::SeqCst);
@@ -893,11 +899,15 @@ fn spawn_iroh(plane: Arc<PhonePlane>) {
                     let _ = net.push_screen_frame(&jpeg);
                 }
             }
-            if TERMINAL_ENABLED.load(Ordering::SeqCst) {
-                if let Some(peer) = net.poll_terminal_request() {
-                    let _ = peer;
-                    pump_terminal(&net);
-                }
+            if TERMINAL_ENABLED.load(Ordering::SeqCst)
+                && net.poll_terminal_request().is_some()
+                && !TERMINAL_BUSY.swap(true, Ordering::SeqCst)
+            {
+                let terminal_net = Arc::clone(&net);
+                thread::spawn(move || {
+                    pump_terminal(&terminal_net);
+                    TERMINAL_BUSY.store(false, Ordering::SeqCst);
+                });
             }
             thread::sleep(Duration::from_millis(200));
         }

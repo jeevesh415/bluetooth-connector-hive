@@ -1412,6 +1412,7 @@ public final class ConnectionService extends Service {
             session.hiveProved = true;
             RemoteControlAuthorization.authorize(this, session.address());
             BulkTransferAuthorization.authorize(this, session.address());
+            refreshCapabilities();
         }
     }
 

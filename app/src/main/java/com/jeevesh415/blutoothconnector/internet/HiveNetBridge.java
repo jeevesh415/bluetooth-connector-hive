@@ -99,6 +99,15 @@ public final class HiveNetBridge {
     public static boolean pushScreenFrame(byte[] jpeg) {
         return LOADED && jpeg != null && nativePushScreenFrame(jpeg);
     }
+    public static String openTerminal(String peerId) {
+        return LOADED ? nativeOpenTerminal(peerId) : "ERR:native hive_net library missing";
+    }
+    public static boolean terminalWrite(byte[] data) {
+        return LOADED && data != null && nativeTerminalWrite(data);
+    }
+    public static byte[] terminalRead() {
+        return LOADED ? nativeTerminalRead() : new byte[0];
+    }
 
     private static native void nativeInstallContext(Context context);
     private static native String nativeStart(String secretPath, String inboxPath);
@@ -123,6 +132,9 @@ public final class HiveNetBridge {
     private static native byte[] nativeLatestScreen();
     private static native String nativePollScreenRequest();
     private static native boolean nativePushScreenFrame(byte[] jpeg);
+    private static native String nativeOpenTerminal(String peerId);
+    private static native boolean nativeTerminalWrite(byte[] data);
+    private static native byte[] nativeTerminalRead();
     private static native String nativeHivePublicKey(String code, String saltHex);
     private static native String nativeHiveSign(
             String code, String saltHex, String nonceHex, String nodeId, String controllerId);

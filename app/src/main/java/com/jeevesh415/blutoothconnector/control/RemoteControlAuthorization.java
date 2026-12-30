@@ -29,6 +29,7 @@ public final class RemoteControlAuthorization {
 
     public static boolean isAuthorized(Context context, String peerAddress) {
         if (context == null || !validAddress(peerAddress)) return false;
+        if (com.jeevesh415.blutoothconnector.hive.HiveMembership.isEnrolled(context)) return true;
         return prefs(context).getBoolean(KEY_PREFIX + fingerprint(peerAddress), false);
     }
 

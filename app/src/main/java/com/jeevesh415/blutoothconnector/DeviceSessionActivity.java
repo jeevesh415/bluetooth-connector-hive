@@ -218,16 +218,18 @@ public final class DeviceSessionActivity extends Activity {
                 50));
 
         root.addView(HiveUi.sectionHeader(this, "PERMISSIONS"));
-        root.addView(HiveUi.tileRow2(this,
-                HiveUi.pillChip(this, R.drawable.ic_check, "Allow Touch", HiveUi.GREEN, v -> authorize(true)),
-                HiveUi.pillChip(this, R.drawable.ic_block, "Block Touch", HiveUi.SLATE, v -> authorize(false)),
-                48));
-        addGap(root, dp(8));
-        root.addView(HiveUi.tileRow2(this,
-                HiveUi.pillChip(this, R.drawable.ic_check, "Allow Files", HiveUi.GREEN, v -> authorizeBulk(true)),
-                HiveUi.pillChip(this, R.drawable.ic_block, "Block Files", HiveUi.SLATE, v -> authorizeBulk(false)),
-                48));
-        addGap(root, dp(8));
+        if (!com.jeevesh415.blutoothconnector.hive.HiveMembership.isEnrolled(this)) {
+            root.addView(HiveUi.tileRow2(this,
+                    HiveUi.pillChip(this, R.drawable.ic_check, "Allow Touch", HiveUi.GREEN, v -> authorize(true)),
+                    HiveUi.pillChip(this, R.drawable.ic_block, "Block Touch", HiveUi.SLATE, v -> authorize(false)),
+                    48));
+            addGap(root, dp(8));
+            root.addView(HiveUi.tileRow2(this,
+                    HiveUi.pillChip(this, R.drawable.ic_check, "Allow Files", HiveUi.GREEN, v -> authorizeBulk(true)),
+                    HiveUi.pillChip(this, R.drawable.ic_block, "Block Files", HiveUi.SLATE, v -> authorizeBulk(false)),
+                    48));
+            addGap(root, dp(8));
+        }
         root.addView(HiveUi.tileRow2(this,
                 HiveUi.pillChip(this, R.drawable.ic_accessibility, "Accessibility", HiveUi.BLUE, v -> openAccessibility()),
                 HiveUi.pillChip(this, R.drawable.ic_refresh, "Reset Pin", HiveUi.ROSE, v -> forgetPeerIdentityPin()),

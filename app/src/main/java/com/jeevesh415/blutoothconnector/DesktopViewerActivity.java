@@ -134,6 +134,7 @@ public final class DesktopViewerActivity extends Activity {
             return;
         }
         HiveNetBridge.allow(endpointId);
+        HiveNetBridge.hiveProve(endpointId);
         sessionId = HiveNetBridge.connectControl(endpointId);
         if (sessionId <= 0) {
             runOnUiThread(() -> status.setText("Could not open the computer session."));

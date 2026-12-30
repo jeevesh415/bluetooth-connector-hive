@@ -19,6 +19,9 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             artifact: hive-agent-linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact: hive-agent-linux-aarch64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact: hive-agent-windows-x86_64.exe
@@ -46,7 +49,7 @@ jobs:
           else
             cp "target/${{ matrix.target }}/release/hive-agent" "dist/${{ matrix.artifact }}"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: dist/*

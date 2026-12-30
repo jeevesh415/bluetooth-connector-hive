@@ -479,6 +479,10 @@ public final class SessionAuthenticator {
             String rest = trimmed.substring(3);
             return rest.length() <= 260;
         }
+        if (trimmed.startsWith("iroh:")) {
+            String endpoint = trimmed.substring(5);
+            return endpoint.length() >= 16 && endpoint.length() <= 128;
+        }
         if (trimmed.startsWith("id:")) {
             String fingerprint = trimmed.substring(3);
             return fingerprint.matches("(?i)[0-9a-f]{64}");

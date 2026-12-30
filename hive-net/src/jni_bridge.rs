@@ -363,6 +363,49 @@ pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBri
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBridge_nativeOpenTerminal(
+    mut env: JNIEnv,
+    _class: JClass,
+    peer_id: JString,
+) -> jstring {
+    let id = jstr(&mut env, peer_id);
+    let text = net()
+        .and_then(|net| net.open_terminal(&id))
+        .map(|_| "ok".to_string())
+        .unwrap_or_else(|err| format!("ERR:{err}"));
+    jstring_or_err(&mut env, text)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBridge_nativeTerminalWrite(
+    env: JNIEnv,
+    _class: JClass,
+    data: jni::objects::JByteArray,
+) -> jni::sys::jboolean {
+    let Ok(bytes) = env.convert_byte_array(data) else {
+        return 0;
+    };
+    match net().and_then(|net| net.terminal_write(&bytes)) {
+        Ok(()) => 1,
+        Err(_) => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBridge_nativeTerminalRead(
+    env: JNIEnv,
+    _class: JClass,
+) -> jbyteArray {
+    let bytes = net()
+        .ok()
+        .and_then(|net| net.terminal_read())
+        .unwrap_or_default();
+    env.byte_array_from_slice(&bytes)
+        .map(|a| a.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBridge_nativeLatestScreen(
     env: JNIEnv,
     _class: JClass,
