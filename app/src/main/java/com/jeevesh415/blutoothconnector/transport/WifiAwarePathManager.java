@@ -207,7 +207,7 @@ public final class WifiAwarePathManager implements AutoCloseable {
                         }
                     },
                     handler);
-        } catch (SecurityException | RuntimeException error) {
+        } catch (RuntimeException error) {
             notifyError(error);
         }
 
@@ -271,7 +271,7 @@ public final class WifiAwarePathManager implements AutoCloseable {
                         }
                     },
                     handler);
-        } catch (SecurityException | RuntimeException error) {
+        } catch (RuntimeException error) {
             notifyError(error);
         }
     }

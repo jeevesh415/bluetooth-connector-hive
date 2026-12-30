@@ -122,7 +122,7 @@ public final class WifiDirectPathManager implements AutoCloseable {
                             if (closed) return;
                             try {
                                 manager.discoverServices(channel, actionListener("discoverServices"));
-                            } catch (SecurityException | RuntimeException error) {
+                            } catch (RuntimeException error) {
                                 notifyError(error);
                             }
                         }
