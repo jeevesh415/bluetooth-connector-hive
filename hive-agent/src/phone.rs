@@ -400,14 +400,8 @@ fn run_json_session(
                 return Err("hive proof rejected".into());
             }
         } else if typ == "HIVE_ENROLL" {
-            if !authenticated {
-                return Err("hive enrollment before auth".into());
-            }
-            if plane.hive.lock().ok().map(|h| h.enrolled()).unwrap_or(false)
-                && !plane.hive_proved.load(Ordering::SeqCst)
-            {
-                return Err("hive already enrolled".into());
-            }
+            return Err("enroll this computer by entering the hive code on this computer".into());
+            #[allow(unreachable_code)]
             let salt = json_str(&frame, "salt").unwrap_or_default();
             let public_hex = json_str(&frame, "pub").unwrap_or_default();
             let topic = json_str(&frame, "topic").unwrap_or_default();
@@ -488,7 +482,8 @@ fn run_json_session(
                 return Err("command before auth".into());
             }
             if plane.hive.lock().ok().map(|h| h.enrolled()).unwrap_or(false)
-                && !plane.hive_proved.load(Ordering::SeqCst)
+                && !peer_id.is_empty()
+                && !iroh_net().map(|net| net.is_allowed(peer_id)).unwrap_or(false)
             {
                 return Err("hive controller proof required".into());
             }
@@ -719,6 +714,11 @@ fn spawn_iroh(plane: Arc<PhonePlane>) {
         if let Ok(mut slot) = IROH.lock() {
             *slot = Some(Arc::clone(&net));
         }
+        if let Ok(hive) = plane.hive.lock() {
+            if hive.enrolled() {
+                let _ = net.set_hive_public_key(&hive.public_hex);
+            }
+        }
         let code = format!("{:08}", rand_code());
         net.open_pairing();
         let offer = hive_net::PairingOffer {
@@ -746,7 +746,7 @@ fn spawn_iroh(plane: Arc<PhonePlane>) {
             }
         });
         loop {
-            if last_publish.elapsed() > Duration::from_secs(45) {
+            if last_publish.elapsed() > Duration::from_secs(180) {
                 let _ = hive_net::publish_pairing(&offer);
                 if let Ok(hive) = plane.hive.lock() {
                     if hive.enrolled() {
@@ -772,8 +772,6 @@ fn spawn_iroh(plane: Arc<PhonePlane>) {
             }
             if net.poll_screen_request().is_some()
                 && plane.allow_control.load(Ordering::SeqCst)
-                && (!plane.hive.lock().ok().map(|h| h.enrolled()).unwrap_or(false)
-                    || plane.hive_proved.load(Ordering::SeqCst))
             {
                 plane.remote_active.store(true, Ordering::SeqCst);
                 if let Ok(jpeg) = capture_jpeg() {

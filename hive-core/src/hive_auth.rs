@@ -7,7 +7,11 @@
 use argon2::{Algorithm, Argon2, Params, Version};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 
+use std::sync::Mutex;
+
 use crate::crypto::{hmac_sha256, sha256};
+
+static VERIFIER_CACHE: Mutex<Option<(String, [u8; 32])>> = Mutex::new(None);
 
 pub const MIN_CODE_LEN: usize = 8;
 pub const MAX_FAILED_ATTEMPTS: u32 = 5;
@@ -28,13 +32,35 @@ pub fn derive_verifier(code: &str, salt: &[u8]) -> Result<[u8; 32], String> {
     if salt.len() < 8 {
         return Err("hive salt is too short".into());
     }
+    let cache_key = format!("{}:{}", code.trim(), hex(salt));
+    if let Ok(cache) = VERIFIER_CACHE.lock() {
+        if let Some((key, value)) = cache.as_ref() {
+            if key == &cache_key {
+                return Ok(*value);
+            }
+        }
+    }
     let params = Params::new(ARGON_M_KIB, ARGON_T, ARGON_P, Some(32)).map_err(|e| e.to_string())?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut out = [0u8; 32];
     argon
         .hash_password_into(code.trim().as_bytes(), salt, &mut out)
         .map_err(|e| e.to_string())?;
+    if let Ok(mut cache) = VERIFIER_CACHE.lock() {
+        *cache = Some((cache_key, out));
+    }
     Ok(out)
+}
+
+pub fn sign_with_seed(
+    seed: &[u8; 32],
+    nonce: &[u8],
+    node_id: &str,
+    controller_id: &str,
+) -> [u8; 64] {
+    SigningKey::from_bytes(seed)
+        .sign(&challenge_message(nonce, node_id, controller_id))
+        .to_bytes()
 }
 
 pub fn controller_public_key(code: &str, salt: &[u8]) -> Result<[u8; 32], String> {
@@ -73,10 +99,7 @@ pub fn sign_challenge(
     controller_id: &str,
 ) -> Result<[u8; 64], String> {
     let seed = derive_verifier(code, salt)?;
-    let key = SigningKey::from_bytes(&seed);
-    Ok(key
-        .sign(&challenge_message(nonce, node_id, controller_id))
-        .to_bytes())
+    Ok(sign_with_seed(&seed, nonce, node_id, controller_id))
 }
 
 pub fn verify_challenge(

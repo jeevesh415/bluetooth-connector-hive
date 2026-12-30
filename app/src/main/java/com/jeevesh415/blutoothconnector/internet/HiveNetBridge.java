@@ -151,4 +151,20 @@ public final class HiveNetBridge {
     public static String hivePollPresence(String topic) {
         return LOADED ? nativeHivePollPresence(topic) : "ERR:native hive_net library missing";
     }
+    public static String hiveCacheController(String code, String saltHex) {
+        return LOADED ? nativeHiveCacheController(code, saltHex) : "ERR:native hive_net library missing";
+    }
+    public static String hiveSetPublic(String publicHex) {
+        return LOADED ? nativeHiveSetPublic(publicHex) : "ERR:native hive_net library missing";
+    }
+    public static String hiveProve(String peerId) {
+        return LOADED ? nativeHiveProve(peerId) : "ERR:native hive_net library missing";
+    }
+    public static void hiveClearController() {
+        if (LOADED) nativeHiveClearController();
+    }
+    private static native String nativeHiveCacheController(String code, String saltHex);
+    private static native String nativeHiveSetPublic(String publicHex);
+    private static native String nativeHiveProve(String peerId);
+    private static native void nativeHiveClearController();
 }

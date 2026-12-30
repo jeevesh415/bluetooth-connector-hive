@@ -826,6 +826,10 @@ public final class ConnectionService extends Service {
                     }
                 }
                 irohEndpointId = started;
+                if (com.jeevesh415.blutoothconnector.hive.HiveMembership.isEnrolled(this)) {
+                    com.jeevesh415.blutoothconnector.internet.HiveNetBridge.hiveSetPublic(
+                            com.jeevesh415.blutoothconnector.hive.HiveMembership.publicKeyHex(this));
+                }
                 internetStatus = "Internet ready • iroh " + started;
                 startIrohSessionPump(manager);
             } else if (started != null) {
@@ -1342,16 +1346,7 @@ public final class ConnectionService extends Service {
             if (!session.authenticated) {
                 throw new SecurityException("Hive enrollment requires an authenticated session");
             }
-            if (com.jeevesh415.blutoothconnector.hive.HiveMembership.isEnrolled(this) && !session.hiveProved) {
-                throw new SecurityException("Already enrolled; hive proof required to change membership");
-            }
-            com.jeevesh415.blutoothconnector.hive.HiveMembership.enrollFromController(
-                    this,
-                    frame.payload.optString("salt", ""),
-                    frame.payload.optString("pub", ""),
-                    frame.payload.optString("topic", ""),
-                    frame.payload.optString("bootstrap", ""));
-            return;
+            throw new SecurityException("Enroll this device by entering the hive code on the device itself");
         }
         if (Protocol.HIVE_CHALLENGE.equals(frame.type)) {
             if (!com.jeevesh415.blutoothconnector.hive.ControllerAccessGate.isControllerUnlocked(this)) return;

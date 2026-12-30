@@ -30,6 +30,7 @@ pub const CONTROL_ALPN: &[u8] = b"hive/1";
 pub const FILE_ALPN: &[u8] = b"hive-file/1";
 pub const SCREEN_ALPN: &[u8] = b"hive-screen/1";
 pub const PAIR_ALPN: &[u8] = b"hive-pair/1";
+pub const PROOF_ALPN: &[u8] = b"hive-proof/1";
 
 const FILE_CHUNK: usize = 256 * 1024;
 const MAX_CONTROL_CHUNK: usize = 256 * 1024;
@@ -42,6 +43,10 @@ pub struct HiveNet {
 
 struct Inner {
     allowed: Mutex<HashSet<String>>,
+    proof_grants: Mutex<HashSet<String>>,
+    hive_public: Mutex<Option<[u8; 32]>>,
+    controller_seed: Mutex<Option<[u8; 32]>>,
+    proof_limiter: Mutex<hive_core::hive_auth::AttemptLimiter>,
     pairing_open: AtomicBool,
     pending_pair: Mutex<Option<String>>,
     pair_denied: Mutex<HashSet<String>>,
@@ -57,6 +62,7 @@ struct Inner {
     inbox: Mutex<PathBuf>,
     files_root: Mutex<PathBuf>,
     progress: Mutex<FileProgress>,
+    local_id: Mutex<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -100,6 +106,7 @@ impl HiveNet {
                         FILE_ALPN.to_vec(),
                         SCREEN_ALPN.to_vec(),
                         PAIR_ALPN.to_vec(),
+                        PROOF_ALPN.to_vec(),
                     ])
                     .bind()
                     .await
@@ -108,6 +115,10 @@ impl HiveNet {
         let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
         let inner = Arc::new(Inner {
             allowed: Mutex::new(HashSet::new()),
+            proof_grants: Mutex::new(HashSet::new()),
+            hive_public: Mutex::new(None),
+            controller_seed: Mutex::new(None),
+            proof_limiter: Mutex::new(hive_core::hive_auth::AttemptLimiter::default()),
             pairing_open: AtomicBool::new(false),
             pending_pair: Mutex::new(None),
             pair_denied: Mutex::new(HashSet::new()),
@@ -123,7 +134,11 @@ impl HiveNet {
             inbox: Mutex::new(inbox.to_path_buf()),
             files_root: Mutex::new(files_root.to_path_buf()),
             progress: Mutex::new(FileProgress::default()),
+            local_id: Mutex::new(String::new()),
         });
+        if let Ok(mut slot) = inner.local_id.lock() {
+            *slot = endpoint.id().to_string();
+        }
         let _ = fs::create_dir_all(inbox);
         let net = Self {
             runtime,
@@ -164,12 +179,125 @@ impl HiveNet {
         self.close_peer_sessions(peer_id);
     }
 
+    fn ensure_access(&self, peer_id: &str) -> Result<(), String> {
+        if self.is_allowed(peer_id) {
+            return Ok(());
+        }
+        let unlocked = self
+            .inner
+            .controller_seed
+            .lock()
+            .ok()
+            .and_then(|slot| *slot)
+            .is_some();
+        if unlocked {
+            return self.prove_peer(peer_id);
+        }
+        Err("peer is not paired".into())
+    }
+
     pub fn is_allowed(&self, peer_id: &str) -> bool {
-        self.inner
+        let paired = self
+            .inner
             .allowed
             .lock()
             .map(|allowed| allowed.contains(peer_id))
-            .unwrap_or(false)
+            .unwrap_or(false);
+        let proved = self
+            .inner
+            .proof_grants
+            .lock()
+            .map(|grants| grants.contains(peer_id))
+            .unwrap_or(false);
+        paired || proved
+    }
+
+    pub fn set_hive_public_key(&self, public_hex: &str) -> Result<(), String> {
+        let bytes = hive_core::hive_auth::unhex(public_hex)?;
+        let key: [u8; 32] = bytes.try_into().map_err(|_| "bad hive public key".to_string())?;
+        if let Ok(mut slot) = self.inner.hive_public.lock() {
+            *slot = Some(key);
+        }
+        Ok(())
+    }
+
+    pub fn cache_controller(&self, code: &str, salt_hex: &str) -> Result<(), String> {
+        let salt = hive_core::hive_auth::unhex(salt_hex)?;
+        let seed = hive_core::hive_auth::derive_verifier(code, &salt)?;
+        if let Ok(mut slot) = self.inner.controller_seed.lock() {
+            *slot = Some(seed);
+        }
+        Ok(())
+    }
+
+    pub fn clear_controller(&self) {
+        if let Ok(mut slot) = self.inner.controller_seed.lock() {
+            *slot = None;
+        }
+        self.revoke_proof_grants();
+    }
+
+    pub fn prove_peer(&self, peer_id: &str) -> Result<(), String> {
+        let seed = self
+            .inner
+            .controller_seed
+            .lock()
+            .ok()
+            .and_then(|slot| *slot)
+            .ok_or_else(|| "controller is locked".to_string())?;
+        let endpoint = self.endpoint.clone();
+        let peer = parse_id(peer_id)?;
+        let inner = Arc::clone(&self.inner);
+        let local_id = self.endpoint_id();
+        self.runtime.block_on(async move {
+            let conn = connect_cached(&endpoint, &inner, peer_id, peer, PROOF_ALPN).await?;
+            let remote_id = conn.remote_id().to_string();
+            let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+            write_frame(&mut send, b"prove").await?;
+            let nonce = read_frame(&mut recv).await?;
+            let sig = hive_core::hive_auth::sign_with_seed(&seed, &nonce, &remote_id, &local_id);
+            write_frame(&mut send, &sig).await?;
+            send.finish().map_err(|e| e.to_string())?;
+            let reply = read_frame(&mut recv).await?;
+            if reply == b"yes" {
+                if let Ok(mut grants) = inner.proof_grants.lock() {
+                    grants.insert(remote_id);
+                }
+                Ok(())
+            } else {
+                Err("hive proof rejected".into())
+            }
+        })
+    }
+
+    pub fn revoke_proof_grants(&self) {
+        let peers: Vec<String> = self
+            .inner
+            .proof_grants
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default();
+        for peer_id in peers {
+            let endpoint = self.endpoint.clone();
+            let inner = Arc::clone(&self.inner);
+            if let Ok(peer) = parse_id(&peer_id) {
+                let peer_owned = peer_id.clone();
+                let _ = self.runtime.block_on(async move {
+                    if let Ok(conn) = connect_cached(&endpoint, &inner, &peer_owned, peer, PROOF_ALPN).await
+                    {
+                        if let Ok((mut send, _recv)) = conn.open_bi().await {
+                            let _ = write_frame(&mut send, b"revoke").await;
+                            let _ = send.finish();
+                        }
+                    }
+                    Ok::<(), String>(())
+                });
+            }
+            self.close_peer_sessions(&peer_id);
+        }
+        if let Ok(mut grants) = self.inner.proof_grants.lock() {
+            grants.clear();
+        }
     }
 
     pub fn open_pairing(&self) {
@@ -221,9 +349,7 @@ impl HiveNet {
     }
 
     pub fn connect_control(&self, peer_id: &str) -> Result<u64, String> {
-        if !self.is_allowed(peer_id) {
-            return Err("peer is not paired".into());
-        }
+        self.ensure_access(peer_id)?;
         if let Some(existing) = self.live_session_for(peer_id) {
             return Ok(existing);
         }
@@ -293,9 +419,7 @@ impl HiveNet {
         offset: u64,
         length: Option<u64>,
     ) -> Result<(), String> {
-        if !self.is_allowed(peer_id) {
-            return Err("peer is not paired".into());
-        }
+        self.ensure_access(peer_id)?;
         let meta = fs::metadata(path).map_err(|e| e.to_string())?;
         let total = meta.len();
         let length = length.unwrap_or(total.saturating_sub(offset));
@@ -350,9 +474,7 @@ impl HiveNet {
     }
 
     pub fn request_file(&self, peer_id: &str, name: &str, dest: &Path) -> Result<(), String> {
-        if !self.is_allowed(peer_id) {
-            return Err("peer is not paired".into());
-        }
+        self.ensure_access(peer_id)?;
         set_progress(&self.inner, name, 0, 0, "");
         let endpoint = self.endpoint.clone();
         let peer = parse_id(peer_id)?;
@@ -406,9 +528,7 @@ impl HiveNet {
     }
 
     pub fn start_screen_stream(&self, peer_id: &str) -> Result<(), String> {
-        if !self.is_allowed(peer_id) {
-            return Err("peer is not paired".into());
-        }
+        self.ensure_access(peer_id)?;
         self.inner.screen_stop.store(false, Ordering::SeqCst);
         let endpoint = self.endpoint.clone();
         let peer = parse_id(peer_id)?;
@@ -509,11 +629,20 @@ impl HiveNet {
                         handle_pair(inner, conn, peer_id).await;
                         return;
                     }
+                    if alpn == PROOF_ALPN {
+                        handle_proof(inner, conn, peer_id).await;
+                        return;
+                    }
                     let paired = inner
                         .allowed
                         .lock()
                         .map(|set| set.contains(&peer_id))
-                        .unwrap_or(false);
+                        .unwrap_or(false)
+                        || inner
+                            .proof_grants
+                            .lock()
+                            .map(|set| set.contains(&peer_id))
+                            .unwrap_or(false);
                     if !paired {
                         conn.close(1u8.into(), b"unpaired");
                         return;
@@ -532,6 +661,81 @@ impl HiveNet {
             }
         });
     }
+}
+
+async fn handle_proof(inner: Arc<Inner>, conn: Connection, peer_id: String) {
+    let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+        return;
+    };
+    let first = read_frame(&mut recv).await.unwrap_or_default();
+    if first == b"revoke" {
+        if let Ok(mut grants) = inner.proof_grants.lock() {
+            grants.remove(&peer_id);
+        }
+        let _ = write_frame(&mut send, b"yes").await;
+        let _ = send.finish();
+        return;
+    }
+    if first != b"prove" {
+        let _ = write_frame(&mut send, b"no").await;
+        let _ = send.finish();
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let locked_out = inner
+        .proof_limiter
+        .lock()
+        .map(|limiter| limiter.check(now).is_err())
+        .unwrap_or(true);
+    if locked_out {
+        let _ = write_frame(&mut send, b"no").await;
+        return;
+    }
+    let public = inner.hive_public.lock().ok().and_then(|slot| *slot);
+    let Some(public) = public else {
+        let _ = write_frame(&mut send, b"no").await;
+        return;
+    };
+    let mut nonce = [0u8; 16];
+    if let Ok(rand) = hive_core::crypto::random_bytes_32() {
+        nonce.copy_from_slice(&rand[..16]);
+    }
+    if write_frame(&mut send, &nonce).await.is_err() {
+        return;
+    }
+    let signature = read_frame(&mut recv).await.unwrap_or_default();
+    let node_id = inner
+        .local_id
+        .lock()
+        .map(|id| id.clone())
+        .unwrap_or_default();
+    let controller_id = conn.remote_id().to_string();
+    let ok = hive_core::hive_auth::verify_challenge(
+        &public,
+        &signature,
+        &nonce,
+        &node_id,
+        &controller_id,
+    );
+    if ok {
+        if let Ok(mut grants) = inner.proof_grants.lock() {
+            grants.insert(peer_id);
+        }
+        if let Ok(mut limiter) = inner.proof_limiter.lock() {
+            limiter.record_success();
+        }
+        let _ = write_frame(&mut send, b"yes").await;
+    } else {
+        if let Ok(mut limiter) = inner.proof_limiter.lock() {
+            limiter.record_failure(now);
+        }
+        let _ = write_frame(&mut send, b"no").await;
+    }
+    let _ = send.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
 }
 
 async fn handle_pair(inner: Arc<Inner>, conn: Connection, peer_id: String) {

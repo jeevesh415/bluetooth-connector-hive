@@ -67,7 +67,13 @@ public final class ControllerAccessGate {
 
     public static boolean isControllerUnlocked(Context context) {
         synchronized (LOCK) {
-            return prefs(context).getBoolean(KEY_UNLOCKED, false);
+            SharedPreferences p = prefs(context);
+            if (!p.getBoolean(KEY_UNLOCKED, false)) return false;
+            if (!HiveMembership.hasControllerCode()) {
+                p.edit().putBoolean(KEY_UNLOCKED, false).commit();
+                return false;
+            }
+            return true;
         }
     }
 
@@ -77,6 +83,7 @@ public final class ControllerAccessGate {
                 throw new IllegalStateException("Could not persist controller lock state");
             }
             HiveMembership.forgetCode();
+            HiveNetBridgeClear();
         }
     }
 
@@ -273,6 +280,10 @@ public final class ControllerAccessGate {
         digest.update((byte) (value >>> 16));
         digest.update((byte) (value >>> 8));
         digest.update((byte) value);
+    }
+
+    private static void HiveNetBridgeClear() {
+        com.jeevesh415.blutoothconnector.internet.HiveNetBridge.hiveClearController();
     }
 
     private static boolean HiveNetBridgeLoaded() {

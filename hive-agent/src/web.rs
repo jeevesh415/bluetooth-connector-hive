@@ -11,6 +11,12 @@ use crate::phone::{iroh_net, save_hive, HiveRecord, PhonePlane};
 
 static CODE: Mutex<String> = Mutex::new(String::new());
 static SALT: Mutex<String> = Mutex::new(String::new());
+static CONTROLLER_HIVE: Mutex<HiveRecord> = Mutex::new(HiveRecord {
+    salt_hex: String::new(),
+    public_hex: String::new(),
+    topic: String::new(),
+    bootstrap: String::new(),
+});
 
 pub fn controller_code() -> Option<String> {
     CODE.lock().ok().and_then(|g| {
@@ -36,6 +42,7 @@ pub fn start(plane: Arc<PhonePlane>) {
             }
         };
         println!("[hive-agent] controller page http://127.0.0.1:47820");
+        open_browser();
         for incoming in listener.incoming().flatten() {
             let plane = Arc::clone(&plane);
             thread::spawn(move || {
@@ -56,6 +63,16 @@ fn handle(mut stream: TcpStream, plane: Arc<PhonePlane>) -> Result<(), String> {
     let method = parts.next().unwrap_or("GET");
     let path = parts.next().unwrap_or("/");
     let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+    if !request_is_local(&req) {
+        let payload = b"cross-origin request rejected";
+        let header = format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        stream.write_all(header.as_bytes()).map_err(|e| e.to_string())?;
+        stream.write_all(payload).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
     let (status, ctype, payload) = route(method, path, body, &plane);
     let header = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
@@ -84,6 +101,26 @@ fn route(method: &str, path: &str, body: &str, plane: &PhonePlane) -> (&'static 
         let code = json_field(body, "code");
         return json_result(unlock(plane, &code));
     }
+    if method == "POST" && path == "/api/enroll-self" {
+        let code = json_field(body, "code");
+        return json_result(unlock(plane, &code).and_then(|_| {
+            let mut hive = plane.hive.lock().ok().map(|h| h.clone()).unwrap_or_default();
+            if !hive.enrolled() {
+                hive = CONTROLLER_HIVE.lock().ok().map(|h| h.clone()).unwrap_or_default();
+            }
+            if hive.public_hex.len() != 64 {
+                return Err("unlock or create the hive before enrolling".into());
+            }
+            save_hive(&hive);
+            if let Ok(mut slot) = plane.hive.lock() {
+                *slot = hive.clone();
+            }
+            if let Some(net) = iroh_net() {
+                let _ = net.set_hive_public_key(&hive.public_hex);
+            }
+            Ok("enrolled".into())
+        }));
+    }
     if method == "POST" && path == "/api/create" {
         let code = json_field(body, "code");
         return json_result(create_hive(plane, &code));
@@ -91,6 +128,9 @@ fn route(method: &str, path: &str, body: &str, plane: &PhonePlane) -> (&'static 
     if method == "POST" && path == "/api/lock" {
         if let Ok(mut code) = CODE.lock() {
             code.clear();
+        }
+        if let Some(net) = iroh_net() {
+            net.clear_controller();
         }
         return json_result(Ok("locked".into()));
     }
@@ -185,6 +225,10 @@ fn unlock(plane: &PhonePlane, code: &str) -> Result<String, String> {
             return Err("code does not match this hive".into());
         }
         remember(code, &enrolled.salt_hex);
+        if let Some(net) = iroh_net() {
+            let _ = net.cache_controller(code, &enrolled.salt_hex);
+            let _ = net.set_hive_public_key(&enrolled.public_hex);
+        }
         return Ok("unlocked".into());
     }
     let topic = hive_core::hive_auth::bootstrap_topic(code)?;
@@ -205,11 +249,13 @@ fn unlock(plane: &PhonePlane, code: &str) -> Result<String, String> {
         topic: hive_core::hive_auth::discovery_topic(code, &salt)?,
         bootstrap: topic,
     };
-    save_hive(&record);
-    if let Ok(mut hive) = plane.hive.lock() {
-        *hive = record;
+    if let Ok(mut slot) = CONTROLLER_HIVE.lock() {
+        *slot = record;
     }
     remember(code, &salt_hex.0);
+    if let Some(net) = iroh_net() {
+        let _ = net.cache_controller(code, &salt_hex.0);
+    }
     Ok("unlocked".into())
 }
 
@@ -231,6 +277,10 @@ fn create_hive(plane: &PhonePlane, code: &str) -> Result<String, String> {
         *hive = record.clone();
     }
     remember(code, &record.salt_hex);
+    if let Some(net) = iroh_net() {
+        let _ = net.cache_controller(code, &record.salt_hex);
+        let _ = net.set_hive_public_key(&record.public_hex);
+    }
     Ok("created".into())
 }
 
@@ -244,7 +294,10 @@ fn remember(code: &str, salt: &str) {
 }
 
 fn list_devices(plane: &PhonePlane) -> Result<String, String> {
-    let hive = plane.hive.lock().ok().map(|h| h.clone()).unwrap_or_default();
+    let mut hive = plane.hive.lock().ok().map(|h| h.clone()).unwrap_or_default();
+    if !hive.enrolled() {
+        hive = CONTROLLER_HIVE.lock().ok().map(|h| h.clone()).unwrap_or_default();
+    }
     let mut items = hive_net::poll_presence(&hive.topic).unwrap_or_default();
     if items.is_empty() {
         items = hive_net::poll_presence(&hive.bootstrap).unwrap_or_default();
@@ -267,7 +320,7 @@ fn list_devices(plane: &PhonePlane) -> Result<String, String> {
             escape(&item.kind)
         ));
         if let Some(net) = iroh_net() {
-            net.allow_peer(&item.endpoint_id);
+            let _ = net.prove_peer(&item.endpoint_id);
         }
     }
     json.push(']');
@@ -291,7 +344,6 @@ fn enroll_peer(plane: &PhonePlane, pair_code: &str) -> Result<String, String> {
 
 fn screen_jpeg(peer_id: &str) -> Result<Vec<u8>, String> {
     let net = iroh_net().ok_or("internet transport is not ready")?;
-    net.allow_peer(peer_id);
     let _ = prove_and_ready(&net, peer_id);
     net.start_screen_stream(peer_id)?;
     for _ in 0..25 {
@@ -335,11 +387,18 @@ fn list_files(peer_id: &str) -> Result<String, String> {
         session,
         r#"{"v":1,"type":"COMMAND","seq":4,"ts":1,"payload":{"capability":"files.manage","operation":"list","requestId":"files"}}"#,
     )?;
-    Ok(crate::phone::desktop_list().unwrap_or_else(|_| "{\"files\":[]}".into()))
+    for _ in 0..20 {
+        let reply = read_session(&net, session).unwrap_or_default();
+        if reply.contains("RESULT") || reply.contains("files") {
+            return Ok(reply);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err("remote file list timed out".into())
 }
 
 fn prove_and_ready(net: &hive_net::HiveNet, peer_id: &str) -> Result<u64, String> {
-    net.allow_peer(peer_id);
+    net.prove_peer(peer_id)?;
     let session = net.connect_control(peer_id)?;
     let hello = read_session(net, session)?;
     let _ = hello;
@@ -428,6 +487,35 @@ fn query(path: &str, key: &str) -> String {
     String::new()
 }
 
+fn request_is_local(req: &str) -> bool {
+    let mut host_ok = false;
+    for line in req.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(host) = lower.strip_prefix("host:") {
+            let host = host.trim();
+            host_ok = host.starts_with("127.0.0.1:") || host.starts_with("localhost:");
+        }
+        if let Some(origin) = lower.strip_prefix("origin:") {
+            let origin = origin.trim();
+            if origin != "http://127.0.0.1:47820" && origin != "http://localhost:47820" {
+                return false;
+            }
+        }
+    }
+    host_ok
+}
+
+fn open_browser() {
+    let url = "http://127.0.0.1:47820";
+    let _ = if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(url).spawn()
+    } else if cfg!(target_os = "windows") {
+        std::process::Command::new("cmd").args(["/C", "start", url]).spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(url).spawn()
+    };
+}
+
 fn escape(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"")
 }
@@ -454,6 +542,7 @@ img{max-width:100%;background:#020617;border-radius:12px}
 <input id="code" type="password" placeholder="Hive code (min 8 characters)">
 <button onclick="post('/api/unlock')">Unlock</button>
 <button onclick="post('/api/create')">Create hive</button>
+<button onclick="post('/api/enroll-self')">Enroll this computer</button>
 <button onclick="post('/api/lock')">Lock</button>
 <button onclick="post('/api/leave')">Leave hive</button>
 <button onclick="post('/api/disconnect')">Disconnect control</button>

@@ -1949,7 +1949,17 @@ public final class MainActivity extends Activity {
                     .show();
             return;
         }
-        showCodeInputDialog(!configured && !enrolled);
+        if (!configured && !enrolled) {
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("Hive")
+                    .setMessage("Enter your hive code to control enrolled devices, or create a new hive.")
+                    .setPositiveButton("Enter my code", (d, w) -> showCodeInputDialog(false))
+                    .setNeutralButton("Create a new hive", (d, w) -> showCodeInputDialog(true))
+                    .setNegativeButton("Cancel", null)
+                    .show();
+            return;
+        }
+        showCodeInputDialog(false);
     }
 
     private void showCodeInputDialog(boolean settingNewCode) {
@@ -1984,11 +1994,38 @@ public final class MainActivity extends Activity {
                             if (result.success) {
                                 autoConnectAttempted = false;
                                 autoConnectPairedIfController();
+                                new Thread(() -> {
+                                    com.jeevesh415.blutoothconnector.hive.HiveMembership.discover(MainActivity.this);
+                                    runOnUiThread(this::refreshHiveDevices);
+                                }, "hive-discover-now").start();
                             }
                         });
                     }, "hive-unlock").start();
                 })
-                .setNeutralButton(settingNewCode ? null : "Create hive", (d, w) -> showCodeInputDialog(true))
+                .setNeutralButton(settingNewCode ? null : "Enroll this device", (d, w) -> confirmEnroll())
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void confirmEnroll() {
+        final android.widget.EditText input = new android.widget.EditText(this);
+        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        input.setHint("Hive code");
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Enroll this device?")
+                .setMessage("This device will join the hive and can be controlled by anyone who knows the code. Confirm only if this is your device.")
+                .setView(input)
+                .setPositiveButton("Enroll", (d, w) -> {
+                    String entered = input.getText() == null ? "" : input.getText().toString();
+                    new Thread(() -> {
+                        String result = com.jeevesh415.blutoothconnector.hive.HiveMembership.enrollThisDevice(
+                                this, entered);
+                        runOnUiThread(() -> updateStatus(result != null && result.startsWith("ok")
+                                ? "This device is enrolled in the hive."
+                                : (result == null ? "Enrollment failed" : result.replace("ERR:", ""))));
+                    }, "hive-enroll").start();
+                })
                 .setNegativeButton("Cancel", null)
                 .show();
     }

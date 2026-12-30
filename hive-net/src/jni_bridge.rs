@@ -484,3 +484,57 @@ pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBri
     };
     jstring_or_err(&mut env, text)
 }
+
+#[no_mangle]
+pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBridge_nativeHiveCacheController(
+    mut env: JNIEnv,
+    _class: JClass,
+    code: JString,
+    salt_hex: JString,
+) -> jstring {
+    let code = jstr(&mut env, code);
+    let salt = jstr(&mut env, salt_hex);
+    let text = net()
+        .and_then(|net| net.cache_controller(&code, &salt))
+        .map(|_| "ok".to_string())
+        .unwrap_or_else(|err| format!("ERR:{err}"));
+    jstring_or_err(&mut env, text)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBridge_nativeHiveSetPublic(
+    mut env: JNIEnv,
+    _class: JClass,
+    public_hex: JString,
+) -> jstring {
+    let public_hex = jstr(&mut env, public_hex);
+    let text = net()
+        .and_then(|net| net.set_hive_public_key(&public_hex))
+        .map(|_| "ok".to_string())
+        .unwrap_or_else(|err| format!("ERR:{err}"));
+    jstring_or_err(&mut env, text)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBridge_nativeHiveProve(
+    mut env: JNIEnv,
+    _class: JClass,
+    peer_id: JString,
+) -> jstring {
+    let peer_id = jstr(&mut env, peer_id);
+    let text = net()
+        .and_then(|net| net.prove_peer(&peer_id))
+        .map(|_| "ok".to_string())
+        .unwrap_or_else(|err| format!("ERR:{err}"));
+    jstring_or_err(&mut env, text)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBridge_nativeHiveClearController(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    if let Ok(net) = net() {
+        net.clear_controller();
+    }
+}

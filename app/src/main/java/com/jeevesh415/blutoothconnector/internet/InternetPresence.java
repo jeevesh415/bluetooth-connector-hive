@@ -50,7 +50,7 @@ public final class InternetPresence implements AutoCloseable {
             } catch (Exception error) {
                 notifyStatus("Internet reconnect: " + error.getMessage());
             }
-            try { Thread.sleep(4000); } catch (InterruptedException e) {
+            try { Thread.sleep(15000); } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return;
             }
@@ -70,7 +70,11 @@ public final class InternetPresence implements AutoCloseable {
         int connected = 0;
         for (PairingStore.Peer peer : paired) {
             if (peer.endpointId == null || peer.endpointId.isEmpty()) continue;
-            HiveNetBridge.allow(peer.endpointId);
+            if (com.jeevesh415.blutoothconnector.hive.ControllerAccessGate.isControllerUnlocked(context)) {
+                HiveNetBridge.hiveProve(peer.endpointId);
+            } else {
+                HiveNetBridge.allow(peer.endpointId);
+            }
             if (alreadyConnected(peer)) {
                 connected++;
                 continue;
