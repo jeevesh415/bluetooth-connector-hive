@@ -348,3 +348,139 @@ pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBri
         .map(|a| a.into_raw())
         .unwrap_or(std::ptr::null_mut())
 }
+
+fn jstr(env: &mut JNIEnv, value: JString) -> String {
+    env.get_string(&value).map(|s| s.into()).unwrap_or_default()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBridge_nativeHivePublicKey(
+    mut env: JNIEnv,
+    _class: JClass,
+    code: JString,
+    salt_hex: JString,
+) -> jstring {
+    let code = jstr(&mut env, code);
+    let salt = hive_core::hive_auth::unhex(&jstr(&mut env, salt_hex)).unwrap_or_default();
+    let text = hive_core::hive_auth::controller_public_key(&code, &salt)
+        .map(|pk| hive_core::hive_auth::hex(&pk))
+        .unwrap_or_else(|err| format!("ERR:{err}"));
+    jstring_or_err(&mut env, text)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBridge_nativeHiveSign(
+    mut env: JNIEnv,
+    _class: JClass,
+    code: JString,
+    salt_hex: JString,
+    nonce_hex: JString,
+    node_id: JString,
+    controller_id: JString,
+) -> jstring {
+    let code = jstr(&mut env, code);
+    let salt = hive_core::hive_auth::unhex(&jstr(&mut env, salt_hex)).unwrap_or_default();
+    let nonce = hive_core::hive_auth::unhex(&jstr(&mut env, nonce_hex)).unwrap_or_default();
+    let node_id = jstr(&mut env, node_id);
+    let controller_id = jstr(&mut env, controller_id);
+    let text = hive_core::hive_auth::sign_challenge(&code, &salt, &nonce, &node_id, &controller_id)
+        .map(|sig| hive_core::hive_auth::hex(&sig))
+        .unwrap_or_else(|err| format!("ERR:{err}"));
+    jstring_or_err(&mut env, text)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBridge_nativeHiveVerify(
+    mut env: JNIEnv,
+    _class: JClass,
+    public_hex: JString,
+    signature_hex: JString,
+    nonce_hex: JString,
+    node_id: JString,
+    controller_id: JString,
+) -> jint {
+    let public_key = hive_core::hive_auth::unhex(&jstr(&mut env, public_hex)).unwrap_or_default();
+    let signature = hive_core::hive_auth::unhex(&jstr(&mut env, signature_hex)).unwrap_or_default();
+    let nonce = hive_core::hive_auth::unhex(&jstr(&mut env, nonce_hex)).unwrap_or_default();
+    let node_id = jstr(&mut env, node_id);
+    let controller_id = jstr(&mut env, controller_id);
+    if hive_core::hive_auth::verify_challenge(&public_key, &signature, &nonce, &node_id, &controller_id)
+    {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBridge_nativeHiveBootstrapTopic(
+    mut env: JNIEnv,
+    _class: JClass,
+    code: JString,
+) -> jstring {
+    let code = jstr(&mut env, code);
+    let text = hive_core::hive_auth::bootstrap_topic(&code).unwrap_or_else(|err| format!("ERR:{err}"));
+    jstring_or_err(&mut env, text)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBridge_nativeHiveDiscoveryTopic(
+    mut env: JNIEnv,
+    _class: JClass,
+    code: JString,
+    salt_hex: JString,
+) -> jstring {
+    let code = jstr(&mut env, code);
+    let salt = hive_core::hive_auth::unhex(&jstr(&mut env, salt_hex)).unwrap_or_default();
+    let text = hive_core::hive_auth::discovery_topic(&code, &salt)
+        .unwrap_or_else(|err| format!("ERR:{err}"));
+    jstring_or_err(&mut env, text)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBridge_nativeHivePublishPresence(
+    mut env: JNIEnv,
+    _class: JClass,
+    topic: JString,
+    endpoint_id: JString,
+    name: JString,
+    kind: JString,
+    salt_hex: JString,
+    public_hex: JString,
+) -> jstring {
+    let presence = crate::HivePresence {
+        endpoint_id: jstr(&mut env, endpoint_id),
+        name: jstr(&mut env, name),
+        kind: jstr(&mut env, kind),
+        salt_hex: jstr(&mut env, salt_hex),
+        public_key_hex: jstr(&mut env, public_hex),
+    };
+    let topic = jstr(&mut env, topic);
+    let text = crate::publish_presence(&topic, &presence)
+        .map(|_| "ok".to_string())
+        .unwrap_or_else(|err| format!("ERR:{err}"));
+    jstring_or_err(&mut env, text)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBridge_nativeHivePollPresence(
+    mut env: JNIEnv,
+    _class: JClass,
+    topic: JString,
+) -> jstring {
+    let topic = jstr(&mut env, topic);
+    let text = match crate::poll_presence(&topic) {
+        Ok(items) => items
+            .iter()
+            .map(|item| {
+                format!(
+                    "{}|{}|{}|{}|{}",
+                    item.endpoint_id, item.name, item.kind, item.salt_hex, item.public_key_hex
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(err) => format!("ERR:{err}"),
+    };
+    jstring_or_err(&mut env, text)
+}

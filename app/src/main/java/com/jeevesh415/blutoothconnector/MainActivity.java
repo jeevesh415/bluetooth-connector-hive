@@ -1884,7 +1884,7 @@ public final class MainActivity extends Activity {
         boolean unlocked = ControllerAccessGate.isControllerUnlocked(this);
         boolean configured = ControllerAccessGate.isConfigured(this);
         if (unlocked) {
-            roleBadge.setText("●  CONTROLLER  •  PHONE A");
+            roleBadge.setText("●  CONTROLLER");
             roleBadge.setTextColor(android.graphics.Color.parseColor("#34D399"));
             roleBadge.setBackground(HiveUi.rippleCard(
                     HiveUi.withAlpha(HiveUi.GREEN, 38),
@@ -1897,9 +1897,9 @@ public final class MainActivity extends Activity {
                         android.content.res.ColorStateList.valueOf(HiveUi.GREEN));
             }
         } else {
-            roleBadge.setText(configured
-                    ? "●  LOCKED  •  TAP FOR CODE"
-                    : "●  SET ACCESS CODE");
+            roleBadge.setText(configured || com.jeevesh415.blutoothconnector.hive.HiveMembership.isEnrolled(this)
+                    ? "●  NODE  •  TAP FOR CODE"
+                    : "●  SET HIVE CODE");
             roleBadge.setTextColor(android.graphics.Color.parseColor("#FBBF24"));
             roleBadge.setBackground(HiveUi.rippleCard(
                     HiveUi.CARD_ELEVATED,
@@ -1918,7 +1918,7 @@ public final class MainActivity extends Activity {
         if (ControllerAccessGate.isControllerUnlocked(this)) {
             return true;
         }
-        updateStatus("Controller Access Code required for Phone A actions.");
+        updateStatus("Enter the hive access code to control devices.");
         showAccessCodeDialog();
         return false;
     }
@@ -1927,33 +1927,39 @@ public final class MainActivity extends Activity {
         if (isFinishing() || isDestroyed()) return;
         boolean configured = ControllerAccessGate.isConfigured(this);
         boolean unlocked = ControllerAccessGate.isControllerUnlocked(this);
+        boolean enrolled = com.jeevesh415.blutoothconnector.hive.HiveMembership.isEnrolled(this);
 
         if (unlocked) {
             new android.app.AlertDialog.Builder(this)
                     .setTitle("Controller Access Code")
-                    .setMessage("Phone A controller mode is currently unlocked on this device.")
+                    .setMessage("Controller mode is unlocked on this device.")
                     .setPositiveButton("Lock Now", (d, w) -> {
                         ControllerAccessGate.lock(this);
                         autoConnectAttempted = false;
                         refreshRoleUi();
-                        updateStatus("Returned to Node mode. Controller access locked.");
+                        updateStatus("Controller mode locked. This device is a node again.");
                     })
-                    .setNeutralButton("Change Code", (d, w) -> showCodeInputDialog(true))
+                    .setNeutralButton("Leave hive", (d, w) -> {
+                        ControllerAccessGate.lock(this);
+                        com.jeevesh415.blutoothconnector.hive.HiveMembership.leave(this);
+                        refreshRoleUi();
+                        updateStatus("Left the hive. This device is no longer enrolled.");
+                    })
                     .setNegativeButton("Close", null)
                     .show();
             return;
         }
-        showCodeInputDialog(!configured);
+        showCodeInputDialog(!configured && !enrolled);
     }
 
     private void showCodeInputDialog(boolean settingNewCode) {
         if (isFinishing() || isDestroyed()) return;
         final android.widget.EditText input = new android.widget.EditText(this);
-        input.setInputType(android.text.InputType.TYPE_CLASS_NUMBER
-                | android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
         input.setHint(settingNewCode
-                ? "Choose access code (min 4 digits)"
-                : "Enter controller access code");
+                ? "Choose hive code (min 8 characters)"
+                : "Enter hive access code");
 
         LinearLayout wrap = new LinearLayout(this);
         wrap.setOrientation(LinearLayout.VERTICAL);
@@ -1961,23 +1967,28 @@ public final class MainActivity extends Activity {
         wrap.addView(input);
 
         new android.app.AlertDialog.Builder(this)
-                .setTitle(settingNewCode ? "Set Controller Access Code" : "Unlock Controller Mode")
+                .setTitle(settingNewCode ? "Set Hive Access Code" : "Unlock Controller Mode")
                 .setMessage(settingNewCode
-                        ? "Only devices with this code can unlock Phone A full Hive control."
-                        : "Enter the Access Code to promote this device to Phone A controller mode.")
+                        ? "Anyone who knows this code can control enrolled hive devices. Use at least 8 characters."
+                        : "Enter the hive code to control enrolled devices from this phone.")
                 .setView(wrap)
                 .setPositiveButton(settingNewCode ? "Save & Unlock" : "Unlock", (d, w) -> {
                     String entered = input.getText() == null ? "" : input.getText().toString();
-                    ControllerAccessGate.Result result = settingNewCode
-                            ? ControllerAccessGate.setCode(this, entered)
-                            : ControllerAccessGate.unlock(this, entered);
-                    refreshRoleUi();
-                    updateStatus(result.message);
-                    if (result.success) {
-                        autoConnectAttempted = false;
-                        autoConnectPairedIfController();
-                    }
+                    new Thread(() -> {
+                        ControllerAccessGate.Result result = settingNewCode
+                                ? ControllerAccessGate.setCode(this, entered)
+                                : ControllerAccessGate.unlock(this, entered);
+                        runOnUiThread(() -> {
+                            refreshRoleUi();
+                            updateStatus(result.message);
+                            if (result.success) {
+                                autoConnectAttempted = false;
+                                autoConnectPairedIfController();
+                            }
+                        });
+                    }, "hive-unlock").start();
                 })
+                .setNeutralButton(settingNewCode ? null : "Create hive", (d, w) -> showCodeInputDialog(true))
                 .setNegativeButton("Cancel", null)
                 .show();
     }
@@ -2397,7 +2408,7 @@ public final class MainActivity extends Activity {
                 if (peer != null && !peer.isEmpty()) {
                     runOnUiThread(() -> new android.app.AlertDialog.Builder(this)
                             .setTitle("Allow this device?")
-                            .setMessage("A controller wants to pair:\n" + peer)
+                            .setMessage("Enroll this device into the hive?\n" + peer)
                             .setPositiveButton("Allow", (d, w) -> {
                                 com.jeevesh415.blutoothconnector.internet.HiveNetBridge.confirmPair(peer, true);
                                 com.jeevesh415.blutoothconnector.internet.PairingStore.put(
@@ -2406,7 +2417,7 @@ public final class MainActivity extends Activity {
                                                 peer, peer,
                                                 com.jeevesh415.blutoothconnector.internet.InternetCrypto.randomBytes(32),
                                                 "", 0, peer));
-                                updateStatus("Pairing confirmed.");
+                                updateStatus("Enrollment confirmed. A controller with the hive code can control this device.");
                                 refreshHiveDevices();
                             })
                             .setNegativeButton("Deny", (d, w) ->

@@ -38,6 +38,9 @@ public final class Protocol {
     public static final String EVENT = "EVENT";
     public static final String ERROR = "ERROR";
     public static final String PAIR_INTERNET = "PAIR_INTERNET";
+    public static final String HIVE_CHALLENGE = "HIVE_CHALLENGE";
+    public static final String HIVE_PROOF = "HIVE_PROOF";
+    public static final String HIVE_ENROLL = "HIVE_ENROLL";
 
     // Real-time media signaling carried over the authenticated control plane.
     public static final String RTC_OFFER = "RTC_OFFER";

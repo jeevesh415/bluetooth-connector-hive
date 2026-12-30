@@ -58,9 +58,13 @@ public final class InternetPresence implements AutoCloseable {
     }
 
     private void tick() {
+        com.jeevesh415.blutoothconnector.hive.HiveMembership.publishSelf(context);
+        if (com.jeevesh415.blutoothconnector.hive.ControllerAccessGate.isControllerUnlocked(context)) {
+            com.jeevesh415.blutoothconnector.hive.HiveMembership.discover(context);
+        }
         List<PairingStore.Peer> paired = PairingStore.list(context);
         if (paired.isEmpty()) {
-            notifyStatus("Internet ready. Pair a device once to auto-connect later.");
+            notifyStatus("Internet ready. Enter the hive code to find enrolled devices.");
             return;
         }
         int connected = 0;

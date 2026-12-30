@@ -6,6 +6,7 @@
 
 mod assembly;
 mod pairing;
+mod presence;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -23,6 +24,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
 pub use pairing::{pairing_topic, publish_pairing, resolve_pairing, PairingOffer};
+pub use presence::{poll_presence, publish_presence, HivePresence};
 
 pub const CONTROL_ALPN: &[u8] = b"hive/1";
 pub const FILE_ALPN: &[u8] = b"hive-file/1";
