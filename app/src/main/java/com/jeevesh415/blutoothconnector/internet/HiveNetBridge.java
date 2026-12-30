@@ -125,6 +125,8 @@ public final class HiveNetBridge {
     private static native String nativeHivePublishPresence(
             String topic, String endpointId, String name, String kind, String saltHex, String publicHex);
     private static native String nativeHivePollPresence(String topic);
+    private static native String nativeHiveDiscoverySeed(String code, String saltHex);
+    private static native String nativeHiveBootstrapSeed(String code);
 
     public static String hivePublicKey(String code, String saltHex) {
         return LOADED ? nativeHivePublicKey(code, saltHex) : "ERR:native hive_net library missing";
@@ -143,13 +145,19 @@ public final class HiveNetBridge {
     public static String hiveDiscoveryTopic(String code, String saltHex) {
         return LOADED ? nativeHiveDiscoveryTopic(code, saltHex) : "ERR:native hive_net library missing";
     }
-    public static String hivePublishPresence(String topic, String endpointId, String name, String kind,
+    public static String hivePublishPresence(String seedHex, String endpointId, String name, String kind,
                                              String saltHex, String publicHex) {
-        return LOADED ? nativeHivePublishPresence(topic, endpointId, name, kind, saltHex, publicHex)
+        return LOADED ? nativeHivePublishPresence(seedHex, endpointId, name, kind, saltHex, publicHex)
                 : "ERR:native hive_net library missing";
     }
-    public static String hivePollPresence(String topic) {
-        return LOADED ? nativeHivePollPresence(topic) : "ERR:native hive_net library missing";
+    public static String hivePollPresence(String seedHex) {
+        return LOADED ? nativeHivePollPresence(seedHex) : "ERR:native hive_net library missing";
+    }
+    public static String hiveDiscoverySeed(String code, String saltHex) {
+        return LOADED ? nativeHiveDiscoverySeed(code, saltHex) : "ERR:native hive_net library missing";
+    }
+    public static String hiveBootstrapSeed(String code) {
+        return LOADED ? nativeHiveBootstrapSeed(code) : "ERR:native hive_net library missing";
     }
     public static String hiveCacheController(String code, String saltHex) {
         return LOADED ? nativeHiveCacheController(code, saltHex) : "ERR:native hive_net library missing";

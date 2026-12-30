@@ -2382,7 +2382,7 @@ public final class MainActivity extends Activity {
                 .setPositiveButton("OK", null)
                 .show();
         new Thread(() -> {
-            for (int i = 0; i < 20; i++) {
+            for (int i = 0; i < 3; i++) {
                 String published = com.jeevesh415.blutoothconnector.internet.HiveNetBridge.publishPairing(
                         code, android.os.Build.MODEL);
                 if (published != null && published.startsWith("ERR:") && i == 0) {

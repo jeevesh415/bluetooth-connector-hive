@@ -44,6 +44,8 @@ pub struct HiveRecord {
     pub public_hex: String,
     pub topic: String,
     pub bootstrap: String,
+    pub seed_hex: String,
+    pub bootstrap_seed_hex: String,
 }
 
 impl HiveRecord {
@@ -421,6 +423,8 @@ fn run_json_session(
                     public_hex,
                     topic,
                     bootstrap,
+                    seed_hex: String::new(),
+                    bootstrap_seed_hex: String::new(),
                 };
                 save_hive(&record);
                 if let Ok(mut slot) = plane.hive.lock() {
@@ -736,6 +740,7 @@ fn spawn_iroh(plane: Arc<PhonePlane>) {
             kind: "desktop".into(),
         };
         let _ = hive_net::publish_pairing(&offer);
+        let pairing_until = Instant::now() + Duration::from_secs(600);
         println!("[hive-agent] INTERNET PAIRING CODE: {code}");
         println!("[hive-agent] iroh id {}", net.endpoint_id());
         println!("[hive-agent] Confirm pairing by typing 'yes' when a phone requests it.");
@@ -754,8 +759,10 @@ fn spawn_iroh(plane: Arc<PhonePlane>) {
             }
         });
         loop {
-            if last_publish.elapsed() > Duration::from_secs(180) {
-                let _ = hive_net::publish_pairing(&offer);
+            if last_publish.elapsed() > Duration::from_secs(1800) {
+                if Instant::now() < pairing_until {
+                    let _ = hive_net::publish_pairing(&offer);
+                }
                 if let Ok(hive) = plane.hive.lock() {
                     if hive.enrolled() {
                         let presence = hive_net::HivePresence {
@@ -765,11 +772,11 @@ fn spawn_iroh(plane: Arc<PhonePlane>) {
                             salt_hex: hive.salt_hex.clone(),
                             public_key_hex: hive.public_hex.clone(),
                         };
-                        if !hive.topic.is_empty() {
-                            let _ = hive_net::publish_presence(&hive.topic, &presence);
+                        if !hive.seed_hex.is_empty() {
+                            let _ = hive_net::publish_presence(&hive.seed_hex, &presence);
                         }
-                        if !hive.bootstrap.is_empty() {
-                            let _ = hive_net::publish_presence(&hive.bootstrap, &presence);
+                        if !hive.bootstrap_seed_hex.is_empty() {
+                            let _ = hive_net::publish_presence(&hive.bootstrap_seed_hex, &presence);
                         }
                     }
                 }
@@ -990,14 +997,17 @@ fn load_hive() -> HiveRecord {
         public_hex: lines.next().unwrap_or("").to_string(),
         topic: lines.next().unwrap_or("").to_string(),
         bootstrap: lines.next().unwrap_or("").to_string(),
+        seed_hex: lines.next().unwrap_or("").to_string(),
+        bootstrap_seed_hex: lines.next().unwrap_or("").to_string(),
     }
 }
 pub fn save_hive(record: &HiveRecord) {
     let _ = fs::write(
         hive_path(),
         format!(
-            "{}\n{}\n{}\n{}\n",
-            record.salt_hex, record.public_hex, record.topic, record.bootstrap
+            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            record.salt_hex, record.public_hex, record.topic, record.bootstrap,
+            record.seed_hex, record.bootstrap_seed_hex
         ),
     );
 }

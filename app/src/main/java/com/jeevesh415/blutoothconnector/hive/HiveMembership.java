@@ -104,17 +104,21 @@ public final class HiveMembership {
         if (topic.startsWith("ERR:") || bootstrap.startsWith("ERR:")) {
             return topic.startsWith("ERR:") ? topic : bootstrap;
         }
+        String seed = HiveNetBridge.hiveDiscoverySeed(code, saltHex);
+        String bootstrapSeed = HiveNetBridge.hiveBootstrapSeed(code);
         prefs(context).edit()
                 .putString("salt", saltHex)
                 .putString("pub", pub)
                 .putString("topic", topic)
                 .putString("bootstrap", bootstrap)
+                .putString("seed", seed)
+                .putString("bootstrapSeed", bootstrapSeed)
                 .putBoolean("enrolled", true)
                 .commit();
         controllerSalt = saltHex;
         controllerPub = pub;
-        controllerTopic = topic;
-        controllerBootstrap = bootstrap;
+        controllerTopic = seed;
+        controllerBootstrap = bootstrapSeed;
         rememberCode(code);
         HiveNetBridge.hiveSetPublic(pub);
         publishSelf(context);
@@ -129,13 +133,13 @@ public final class HiveMembership {
             if (!expected.equalsIgnoreCase(actual)) return "ERR:code does not match this hive";
             controllerSalt = saltHex(context);
             controllerPub = expected;
-            controllerTopic = discoveryTopic(context);
-            controllerBootstrap = bootstrapTopic(context);
+            controllerTopic = prefs(context).getString("seed", "");
+            controllerBootstrap = prefs(context).getString("bootstrapSeed", "");
             rememberCode(code);
             HiveNetBridge.hiveSetPublic(expected);
             return "ok";
         }
-        String bootstrap = HiveNetBridge.hiveBootstrapTopic(code);
+        String bootstrap = HiveNetBridge.hiveBootstrapSeed(code);
         if (bootstrap == null || bootstrap.startsWith("ERR:")) return bootstrap;
         String polled = HiveNetBridge.hivePollPresence(bootstrap);
         if (polled == null || polled.startsWith("ERR:") || polled.isEmpty()) {
@@ -158,7 +162,7 @@ public final class HiveMembership {
         }
         controllerSalt = salt;
         controllerPub = pub;
-        controllerTopic = HiveNetBridge.hiveDiscoveryTopic(code, salt);
+        controllerTopic = HiveNetBridge.hiveDiscoverySeed(code, salt);
         controllerBootstrap = bootstrap;
         rememberCode(code);
         return "ok";
@@ -172,9 +176,12 @@ public final class HiveMembership {
                 .putString("pub", controllerPub)
                 .putString("topic", controllerTopic)
                 .putString("bootstrap", controllerBootstrap)
+                .putString("seed", controllerTopic)
+                .putString("bootstrapSeed", HiveNetBridge.hiveBootstrapSeed(code))
                 .putBoolean("enrolled", true)
                 .commit();
         HiveNetBridge.hiveSetPublic(controllerPub);
+        lastPublishMs = 0;
         publishSelf(context);
         return "ok";
     }
@@ -205,33 +212,40 @@ public final class HiveMembership {
     public static void publishSelf(Context context) {
         if (!isEnrolled(context)) return;
         long now = System.currentTimeMillis();
-        if (now - lastPublishMs < 180_000L) return;
-        lastPublishMs = now;
+        long previous = prefs(context).getLong("publishedAt", 0L);
+        if (now - Math.max(lastPublishMs, previous) < 1_800_000L) return;
         String endpoint = HiveNetBridge.endpointId();
         if (endpoint == null || endpoint.isEmpty()) return;
         String name = android.os.Build.MODEL == null ? "phone" : android.os.Build.MODEL;
         String salt = saltHex(context);
         String pub = publicKeyHex(context);
-        String topic = discoveryTopic(context);
-        String bootstrap = bootstrapTopic(context);
+        String topic = prefs(context).getString("seed", "");
+        String bootstrap = prefs(context).getString("bootstrapSeed", "");
+        boolean published = false;
         if (!topic.isEmpty()) {
-            HiveNetBridge.hivePublishPresence(topic, endpoint, name, "phone", salt, pub);
+            String result = HiveNetBridge.hivePublishPresence(topic, endpoint, name, "phone", salt, pub);
+            published = result != null && !result.startsWith("ERR:");
         }
         if (!bootstrap.isEmpty()) {
-            HiveNetBridge.hivePublishPresence(bootstrap, endpoint, name, "phone", salt, pub);
+            String result = HiveNetBridge.hivePublishPresence(bootstrap, endpoint, name, "phone", salt, pub);
+            published = published || (result != null && !result.startsWith("ERR:"));
+        }
+        if (published) {
+            lastPublishMs = now;
+            prefs(context).edit().putLong("publishedAt", now).commit();
         }
     }
 
     public static List<Node> discover(Context context) {
         ArrayList<Node> out = new ArrayList<>();
         if (!hasControllerCode()) return out;
-        String topic = !controllerTopic.isEmpty() ? controllerTopic : discoveryTopic(context);
-        if (topic.isEmpty() && !controllerSalt.isEmpty()) {
-            topic = HiveNetBridge.hiveDiscoveryTopic(memoryCode, controllerSalt);
+        String topic = !controllerTopic.isEmpty() ? controllerTopic : prefs(context).getString("seed", "");
+        if ((topic == null || topic.isEmpty() || topic.length() != 64) && !controllerSalt.isEmpty()) {
+            topic = HiveNetBridge.hiveDiscoverySeed(memoryCode, controllerSalt);
         }
         String polled = HiveNetBridge.hivePollPresence(topic);
         if (polled == null || polled.startsWith("ERR:") || polled.isEmpty()) {
-            String bootstrap = !controllerBootstrap.isEmpty() ? controllerBootstrap : bootstrapTopic(context);
+            String bootstrap = HiveNetBridge.hiveBootstrapSeed(memoryCode);
             polled = HiveNetBridge.hivePollPresence(bootstrap);
         }
         if (polled == null || polled.startsWith("ERR:")) return out;
@@ -242,8 +256,15 @@ public final class HiveMembership {
             if (self != null && self.equals(parts[0])) continue;
             out.add(new Node(parts[0], parts[1], parts[2]));
             HiveNetBridge.hiveProve(parts[0]);
+            byte[] secret = InternetCrypto.randomBytes(32);
+            for (PairingStore.Peer existing : PairingStore.list(context)) {
+                if (parts[0].equals(existing.endpointId) || parts[0].equals(existing.hiveId)) {
+                    if (existing.secret != null && existing.secret.length == 32) secret = existing.secret;
+                    break;
+                }
+            }
             PairingStore.put(context, new PairingStore.Peer(
-                    parts[0], parts[1], InternetCrypto.randomBytes(32),
+                    parts[0], parts[1], secret,
                     "", 0, parts[0], parts[2]));
         }
         return out;

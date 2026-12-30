@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hive_core::hive_auth::{controller_public_key, discovery_topic, hex};
+use hive_core::hive_auth::{controller_public_key, hex};
 use hive_net::{publish_presence, HiveNet, HivePresence};
 
 fn read_frame(reader: &mut dyn Read) -> String {
@@ -66,13 +66,17 @@ fn code_only_controller_discovers_node_and_wrong_code_fails() {
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("hive-code-{stamp}"));
     std::fs::create_dir_all(&dir).unwrap();
-    std::env::set_var("HIVE_DISCOVERY_DIR", dir.join("discovery"));
+    let node_dir = dir.join("node-discovery");
+    let controller_dir = dir.join("controller-discovery");
+    std::fs::create_dir_all(&node_dir).unwrap();
+    std::fs::create_dir_all(&controller_dir).unwrap();
+    std::env::set_var("HIVE_DISCOVERY_DIR", &node_dir);
 
     let code = "correct-horse";
     let salt = b"0123456789abcdef";
     let salt_hex = hex(salt);
     let public = hex(&controller_public_key(code, salt).unwrap());
-    let topic = discovery_topic(code, salt).unwrap();
+    let topic = hex(&hive_core::hive_auth::discovery_seed(code, salt).unwrap());
 
     let node = HiveNet::start_with_dirs(&dir.join("node.key"), &dir.join("node"), &dir.join("node")).unwrap();
     node.set_hive_public_key(&public).unwrap();
@@ -111,7 +115,15 @@ fn code_only_controller_discovers_node_and_wrong_code_fails() {
         );
     });
 
-    let found = hive_net::poll_presence(&topic).unwrap();
+    std::env::set_var("HIVE_DISCOVERY_DIR", &controller_dir);
+    let mut found = Vec::new();
+    for _ in 0..20 {
+        found = hive_net::poll_presence(&topic).unwrap();
+        if found.iter().any(|item| item.name == "enrolled-node") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
     let peer = found
         .iter()
         .find(|item| item.name == "enrolled-node")

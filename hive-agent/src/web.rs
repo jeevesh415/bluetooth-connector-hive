@@ -16,6 +16,8 @@ static CONTROLLER_HIVE: Mutex<HiveRecord> = Mutex::new(HiveRecord {
     public_hex: String::new(),
     topic: String::new(),
     bootstrap: String::new(),
+    seed_hex: String::new(),
+    bootstrap_seed_hex: String::new(),
 });
 
 pub fn controller_code() -> Option<String> {
@@ -117,6 +119,15 @@ fn route(method: &str, path: &str, body: &str, plane: &PhonePlane) -> (&'static 
             }
             if let Some(net) = iroh_net() {
                 let _ = net.set_hive_public_key(&hive.public_hex);
+                let presence = hive_net::HivePresence {
+                    endpoint_id: net.endpoint_id(),
+                    name: plane.node_name.clone(),
+                    kind: "desktop".into(),
+                    salt_hex: hive.salt_hex.clone(),
+                    public_key_hex: hive.public_hex.clone(),
+                };
+                let _ = hive_net::publish_presence(&hive.seed_hex, &presence);
+                let _ = hive_net::publish_presence(&hive.bootstrap_seed_hex, &presence);
             }
             Ok("enrolled".into())
         }));
@@ -231,7 +242,7 @@ fn unlock(plane: &PhonePlane, code: &str) -> Result<String, String> {
         }
         return Ok("unlocked".into());
     }
-    let topic = hive_core::hive_auth::bootstrap_topic(code)?;
+    let topic = hive_core::hive_auth::hex(&hive_core::hive_auth::bootstrap_seed(code)?);
     let found = hive_net::poll_presence(&topic)?;
     let salt_hex = found
         .iter()
@@ -247,7 +258,9 @@ fn unlock(plane: &PhonePlane, code: &str) -> Result<String, String> {
         salt_hex: salt_hex.0.clone(),
         public_hex: public,
         topic: hive_core::hive_auth::discovery_topic(code, &salt)?,
-        bootstrap: topic,
+        bootstrap: hive_core::hive_auth::bootstrap_topic(code)?,
+        seed_hex: hive_core::hive_auth::hex(&hive_core::hive_auth::discovery_seed(code, &salt)?),
+        bootstrap_seed_hex: hive_core::hive_auth::hex(&hive_core::hive_auth::bootstrap_seed(code)?),
     };
     if let Ok(mut slot) = CONTROLLER_HIVE.lock() {
         *slot = record;
@@ -271,8 +284,21 @@ fn create_hive(plane: &PhonePlane, code: &str) -> Result<String, String> {
         public_hex: hive_core::hive_auth::hex(&public),
         topic: hive_core::hive_auth::discovery_topic(code, salt)?,
         bootstrap: hive_core::hive_auth::bootstrap_topic(code)?,
+        seed_hex: hive_core::hive_auth::hex(&hive_core::hive_auth::discovery_seed(code, salt)?),
+        bootstrap_seed_hex: hive_core::hive_auth::hex(&hive_core::hive_auth::bootstrap_seed(code)?),
     };
     save_hive(&record);
+    if let Some(net) = iroh_net() {
+        let presence = hive_net::HivePresence {
+            endpoint_id: net.endpoint_id(),
+            name: plane.node_name.clone(),
+            kind: "desktop".into(),
+            salt_hex: record.salt_hex.clone(),
+            public_key_hex: record.public_hex.clone(),
+        };
+        let _ = hive_net::publish_presence(&record.seed_hex, &presence);
+        let _ = hive_net::publish_presence(&record.bootstrap_seed_hex, &presence);
+    }
     if let Ok(mut hive) = plane.hive.lock() {
         *hive = record.clone();
     }
@@ -298,9 +324,9 @@ fn list_devices(plane: &PhonePlane) -> Result<String, String> {
     if !hive.enrolled() {
         hive = CONTROLLER_HIVE.lock().ok().map(|h| h.clone()).unwrap_or_default();
     }
-    let mut items = hive_net::poll_presence(&hive.topic).unwrap_or_default();
+    let mut items = hive_net::poll_presence(&hive.seed_hex).unwrap_or_default();
     if items.is_empty() {
-        items = hive_net::poll_presence(&hive.bootstrap).unwrap_or_default();
+        items = hive_net::poll_presence(&hive.bootstrap_seed_hex).unwrap_or_default();
     }
     let self_id = iroh_net().map(|n| n.endpoint_id()).unwrap_or_default();
     let mut json = String::from("[");

@@ -82,6 +82,16 @@ pub fn discovery_key(verifier: &[u8; 32]) -> [u8; 32] {
     hmac_sha256(verifier, b"hive-discovery-v1")
 }
 
+pub fn discovery_seed(code: &str, salt: &[u8]) -> Result<[u8; 32], String> {
+    let verifier = derive_verifier(code, salt)?;
+    Ok(hmac_sha256(&verifier, b"hive-pkarr-v1"))
+}
+
+pub fn bootstrap_seed(code: &str) -> Result<[u8; 32], String> {
+    let verifier = derive_verifier(code, BOOTSTRAP_SALT)?;
+    Ok(hmac_sha256(&verifier, b"hive-pkarr-bootstrap-v1"))
+}
+
 pub fn challenge_message(nonce: &[u8], node_id: &str, controller_id: &str) -> Vec<u8> {
     let mut msg = Vec::new();
     msg.extend_from_slice(b"hive-proof-v1");

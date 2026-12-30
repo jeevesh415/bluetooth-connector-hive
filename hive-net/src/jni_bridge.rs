@@ -463,6 +463,34 @@ pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBri
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBridge_nativeHiveDiscoverySeed(
+    mut env: JNIEnv,
+    _class: JClass,
+    code: JString,
+    salt_hex: JString,
+) -> jstring {
+    let code = jstr(&mut env, code);
+    let salt = hive_core::hive_auth::unhex(&jstr(&mut env, salt_hex)).unwrap_or_default();
+    let text = hive_core::hive_auth::discovery_seed(&code, &salt)
+        .map(|seed| hive_core::hive_auth::hex(&seed))
+        .unwrap_or_else(|err| format!("ERR:{err}"));
+    jstring_or_err(&mut env, text)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBridge_nativeHiveBootstrapSeed(
+    mut env: JNIEnv,
+    _class: JClass,
+    code: JString,
+) -> jstring {
+    let code = jstr(&mut env, code);
+    let text = hive_core::hive_auth::bootstrap_seed(&code)
+        .map(|seed| hive_core::hive_auth::hex(&seed))
+        .unwrap_or_else(|err| format!("ERR:{err}"));
+    jstring_or_err(&mut env, text)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_jeevesh415_blutoothconnector_internet_HiveNetBridge_nativeHivePollPresence(
     mut env: JNIEnv,
     _class: JClass,
