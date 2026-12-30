@@ -307,6 +307,19 @@ public final class MultiDeviceManager implements AutoCloseable {
         }
     }
 
+    private String internetEndpointFor(DeviceSession session) {
+        if (bulkContext == null || session == null) return null;
+        String hiveId = session.remoteHiveId;
+        for (com.jeevesh415.blutoothconnector.internet.PairingStore.Peer peer
+                : com.jeevesh415.blutoothconnector.internet.PairingStore.list(bulkContext)) {
+            if (hiveId != null && hiveId.equals(peer.hiveId) && peer.endpointId != null
+                    && !peer.endpointId.isEmpty()) {
+                return peer.endpointId;
+            }
+        }
+        return null;
+    }
+
     public void transferFile(String address, File file, TransferListener listener) {
         if (closed) {
             if (listener != null) {
@@ -335,6 +348,18 @@ public final class MultiDeviceManager implements AutoCloseable {
                 try {
                     List<BulkEndpointInfo> endpoints = session.bulkEndpoints;
                     if (endpoints.isEmpty()) {
+                        String endpointId = internetEndpointFor(session);
+                        if (endpointId != null && !endpointId.isEmpty()
+                                && com.jeevesh415.blutoothconnector.internet.HiveNetBridge.isLoaded()) {
+                            byte[] bytes = java.nio.file.Files.readAllBytes(file.toPath());
+                            String result = com.jeevesh415.blutoothconnector.internet.HiveNetBridge.sendFile(
+                                    endpointId, file.getName(), bytes);
+                            if (result != null && result.startsWith("ERR:")) {
+                                throw new IOException(result);
+                            }
+                            if (listener != null) listener.onComplete(session, file.length());
+                            return;
+                        }
                         throw new IllegalStateException("No bulk endpoint advertised");
                     }
 
@@ -379,8 +404,31 @@ public final class MultiDeviceManager implements AutoCloseable {
                     }
 
                     if (tcpEndpoints.isEmpty()) {
+                        String endpointId = internetEndpointFor(session);
+                        if (endpointId != null && !endpointId.isEmpty()
+                                && com.jeevesh415.blutoothconnector.internet.HiveNetBridge.isLoaded()) {
+                            byte[] payload = java.nio.file.Files.readAllBytes(file.toPath());
+                            String result = com.jeevesh415.blutoothconnector.internet.HiveNetBridge.sendFile(
+                                    endpointId, file.getName(), payload);
+                            if (result != null && result.startsWith("ERR:")) throw new IOException(result);
+                            if (listener != null) listener.onComplete(session, file.length());
+                            return;
+                        }
                         if (l2capFailure != null) throw l2capFailure;
                         throw new IllegalStateException("No usable bulk transport endpoint");
+                    }
+                    String internetId = internetEndpointFor(session);
+                    if (internetId != null && !internetId.isEmpty()
+                            && com.jeevesh415.blutoothconnector.internet.HiveNetBridge.isLoaded()) {
+                        try {
+                            byte[] payload = java.nio.file.Files.readAllBytes(file.toPath());
+                            String result = com.jeevesh415.blutoothconnector.internet.HiveNetBridge.sendFile(
+                                    internetId, file.getName(), payload);
+                            if (result == null || !result.startsWith("ERR:")) {
+                                if (listener != null) listener.onComplete(session, file.length());
+                                return;
+                            }
+                        } catch (Exception ignored) {}
                     }
                     try {
                         long bytes = MultipathFileTransfer.send(

@@ -29,7 +29,7 @@ use hive_core::protocol::{
     SESSION_NONCE_LEN,
 };
 
-const DEFAULT_BIND: &str = "127.0.0.1:47821";
+const DEFAULT_BIND: &str = "0.0.0.0:47821";
 const BEACON_INTERVAL: Duration = Duration::from_secs(2);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -69,7 +69,7 @@ where
             return Err("HIVE_SESSION_KEY is set but contains invalid UTF-8".to_string())
         }
     };
-    let mut enable_beacon = false;
+    let mut enable_beacon = true;
     let mut allow_loopback_beacon = false;
     let mut node_name = format!("hive-{}-{}", std::env::consts::OS, std::env::consts::ARCH);
 
@@ -95,6 +95,7 @@ where
                 session_key = Some(trimmed.as_bytes().to_vec());
             }
             "--beacon" => enable_beacon = true,
+            "--no-beacon" => enable_beacon = false,
             "--allow-loopback-beacon" => allow_loopback_beacon = true,
             "--name" => {
                 let n = iter.next().ok_or("missing value for --name")?;

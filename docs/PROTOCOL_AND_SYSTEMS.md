@@ -72,7 +72,7 @@ When the internet is available, previously paired devices prefer the internet pa
 4. If a direct candidate fails, both sides can meet at a self-hosted `hive-rendezvous` relay (`REGISTER` / `LOOKUP` / `RELAY`). The relay forwards opaque bytes only.
 5. Bluetooth, Wi-Fi Direct, Wi-Fi Aware, and LAN stay available as fallback and as extra multipath capacity.
 
-The owner must deploy `hive-rendezvous` (or another reachable relay) for reliable connections across different NATs/CGNAT. No paid account is required.
+The default internet path is iroh: public relays plus NAT hole punching, with direct peer-to-peer preferred for speed. First pairing can use an 8-digit code shown on the device being paired and confirmed there. `hive-rendezvous` is optional.
 
 ## Measurements
 

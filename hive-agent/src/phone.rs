@@ -64,6 +64,7 @@ impl PhonePlane {
         spawn_listener(Arc::clone(&plane), json_bind, false);
         spawn_listener(Arc::clone(&plane), overlay_bind, true);
         spawn_internet(Arc::clone(&plane));
+        spawn_iroh(Arc::clone(&plane));
         spawn_console(Arc::clone(&plane));
         println!(
             "[hive-agent] phone JSON on {JSON_CONTROL_PORT}, internet overlay on {OVERLAY_PORT}, hive id {}",
@@ -414,78 +415,21 @@ fn desktop_input(frame: &str) -> Result<String, String> {
 }
 
 fn run_click(x: f64, y: f64) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        let (w, h) = linux_screen_size();
-        let px = ((x.clamp(0.0, 1.0)) * w as f64) as i32;
-        let py = ((y.clamp(0.0, 1.0)) * h as f64) as i32;
-        let status = std::process::Command::new("xdotool")
-            .args(["mousemove", &px.to_string(), &py.to_string(), "click", "1"])
-            .status()
-            .map_err(|e| format!("xdotool unavailable: {e}"))?;
-        if status.success() {
-            return Ok(());
-        }
-        return Err("xdotool click failed".into());
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let script = format!(
-            "tell application \"System Events\" to click at {{{}, {}}}",
-            (x * 1440.0) as i32,
-            (y * 900.0) as i32
-        );
-        let status = std::process::Command::new("osascript")
-            .args(["-e", &script])
-            .status()
-            .map_err(|e| e.to_string())?;
-        return if status.success() {
-            Ok(())
-        } else {
-            Err("macOS click failed".into())
-        };
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; $w=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Width; $h=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Height; [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point([int]($w*{}),[int]($h*{}));",
-            x, y
-        );
-        let status = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &script])
-            .status()
-            .map_err(|e| e.to_string())?;
-        return if status.success() {
-            Ok(())
-        } else {
-            Err("Windows pointer move failed".into())
-        };
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        let _ = (x, y);
-        Err("desktop input unsupported on this OS".into())
-    }
+    use enigo::{Button, Coordinate, Direction, Enigo, Mouse, Settings};
+    let mut enigo = Enigo::new(&Settings::default()).map_err(|e| e.to_string())?;
+    let (w, h) = enigo.main_display().map_err(|e| e.to_string())?;
+    let px = (x.clamp(0.0, 1.0) * w as f64) as i32;
+    let py = (y.clamp(0.0, 1.0) * h as f64) as i32;
+    enigo.move_mouse(px, py, Coordinate::Abs).map_err(|e| e.to_string())?;
+    enigo.button(Button::Left, Direction::Click).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn run_input_text(text: &str) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        let status = std::process::Command::new("xdotool")
-            .args(["type", "--", text])
-            .status()
-            .map_err(|e| e.to_string())?;
-        return if status.success() {
-            Ok(())
-        } else {
-            Err("xdotool type failed".into())
-        };
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = text;
-        Ok(())
-    }
+    use enigo::{Enigo, Keyboard, Settings};
+    let mut enigo = Enigo::new(&Settings::default()).map_err(|e| e.to_string())?;
+    enigo.text(text).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn desktop_list() -> Result<String, String> {
@@ -503,40 +447,23 @@ fn desktop_list() -> Result<String, String> {
 }
 
 fn desktop_screenshot() -> Result<String, String> {
-    let path = std::env::temp_dir().join("hive-screen.jpg");
-    #[cfg(target_os = "linux")]
-    {
-        let _ = std::process::Command::new("import")
-            .args(["-window", "root", "-resize", "640x360", path.to_str().unwrap()])
-            .status();
+    let jpeg = capture_jpeg()?;
+    if jpeg.len() > 40_000 {
+        return Ok(format!("{{\"bytes\":{}}}", jpeg.len()));
     }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("screencapture")
-            .args(["-x", "-t", "jpg", path.to_str().unwrap()])
-            .status();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=New-Object System.Drawing.Bitmap 640,360; $g=[System.Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0,0,0,0,$b.Size); $b.Save('{}')",
-            path.display()
-        );
-        let _ = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &script])
-            .status();
-    }
-    let bytes = fs::read(&path).map_err(|e| format!("screenshot unavailable: {e}"))?;
-    if bytes.len() > 40_000 {
-        return Ok(format!(
-            "{{\"bytes\":{},\"note\":\"screenshot captured on the computer\"}}",
-            bytes.len()
-        ));
-    }
-    Ok(format!(
-        "{{\"jpeg\":\"{}\"}}",
-        b64(&bytes)
-    ))
+    Ok(format!("{{\"jpeg\":\"{}\"}}", b64(&jpeg)))
+}
+
+fn capture_jpeg() -> Result<Vec<u8>, String> {
+    let monitors = xcap::Monitor::all().map_err(|e| e.to_string())?;
+    let monitor = monitors.into_iter().next().ok_or("no monitor")?;
+    let image = monitor.capture_image().map_err(|e| e.to_string())?;
+    let mut jpeg = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut jpeg);
+    image
+        .write_to(&mut cursor, image::ImageFormat::Jpeg)
+        .map_err(|e| e.to_string())?;
+    Ok(jpeg)
 }
 
 #[cfg(target_os = "linux")]
@@ -588,6 +515,68 @@ fn spawn_internet(plane: Arc<PhonePlane>) {
     });
 }
 
+static IROH: Mutex<Option<Arc<hive_net::HiveNet>>> = Mutex::new(None);
+
+fn spawn_iroh(plane: Arc<PhonePlane>) {
+    thread::spawn(move || {
+        let key_path = dirs_home().join(".hive-agent-iroh.key");
+        let net = match hive_net::HiveNet::start(&key_path) {
+            Ok(net) => Arc::new(net),
+            Err(err) => {
+                eprintln!("[hive-agent] internet transport failed: {err}");
+                return;
+            }
+        };
+        if let Ok(mut slot) = IROH.lock() {
+            *slot = Some(Arc::clone(&net));
+        }
+        let code = format!("{:08}", rand_code());
+        net.open_pairing();
+        let _ = hive_net::publish_pairing(&hive_net::PairingOffer {
+            code: code.clone(),
+            endpoint_id: net.endpoint_id(),
+            name: plane.node_name.clone(),
+        });
+        println!("[hive-agent] INTERNET PAIRING CODE: {code}");
+        println!("[hive-agent] iroh id {}", net.endpoint_id());
+        println!("[hive-agent] Confirm pairing by typing 'yes' when a phone requests it.");
+        loop {
+            if let Some(peer) = net.poll_pair_request() {
+                println!("[hive-agent] Pair request from {peer}. Type yes or no.");
+            }
+            if let Some(incoming) = net.poll_incoming() {
+                if plane.allow_control.load(Ordering::SeqCst) {
+                    plane.remote_active.store(true, Ordering::SeqCst);
+                    println!("\n*** REMOTE CONTROL ACTIVE from {} ***\n", incoming.peer_id);
+                    let text = String::from_utf8_lossy(&incoming.payload);
+                    if text.contains("\"operation\":\"input\"") {
+                        let _ = desktop_input(&text);
+                    }
+                }
+            }
+            if plane.remote_active.load(Ordering::SeqCst) {
+                if let Some(peer) = net.poll_pair_request() {
+                    let _ = peer;
+                }
+                if let Ok(pairs) = plane.pairs.lock() {
+                    if let Some((peer, _)) = pairs.iter().next() {
+                        if let Ok(jpeg) = capture_jpeg() {
+                            let _ = net.send_screen_frame(peer, &jpeg);
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(300));
+        }
+    });
+}
+
+fn rand_code() -> u32 {
+    hive_core::crypto::random_bytes_32()
+        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) % 100_000_000)
+        .unwrap_or(12_345_678)
+}
+
 fn spawn_console(plane: Arc<PhonePlane>) {
     thread::spawn(move || {
         let stdin = std::io::stdin();
@@ -598,6 +587,29 @@ fn spawn_console(plane: Arc<PhonePlane>) {
                 break;
             }
             match line.trim() {
+                "yes" | "no" => {
+                    if let Ok(slot) = IROH.lock() {
+                        if let Some(net) = slot.as_ref() {
+                            if let Some(peer) = net.poll_pair_request() {
+                                let accept = line.trim() == "yes";
+                                net.confirm_pair(&peer, accept);
+                                if accept {
+                                    net.allow_peer(&peer);
+                                    if let Ok(mut pairs) = plane.pairs.lock() {
+                                        pairs.insert(peer.clone(), PairRecord {
+                                            name: peer,
+                                            secret: [0u8; 32],
+                                        });
+                                        save_pairs(&pairs);
+                                    }
+                                    println!("[hive-agent] Pairing confirmed.");
+                                } else {
+                                    println!("[hive-agent] Pairing denied.");
+                                }
+                            }
+                        }
+                    }
+                }
                 "disconnect" => {
                     plane.remote_active.store(false, Ordering::SeqCst);
                     plane.allow_control.store(false, Ordering::SeqCst);

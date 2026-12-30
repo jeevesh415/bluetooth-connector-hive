@@ -20,13 +20,19 @@ public final class PairingStore {
         public final byte[] secret;
         public final String lastHost;
         public final int lastPort;
+        public final String endpointId;
 
         public Peer(String hiveId, String name, byte[] secret, String lastHost, int lastPort) {
+            this(hiveId, name, secret, lastHost, lastPort, "");
+        }
+
+        public Peer(String hiveId, String name, byte[] secret, String lastHost, int lastPort, String endpointId) {
             this.hiveId = hiveId;
             this.name = name;
             this.secret = secret;
             this.lastHost = lastHost;
             this.lastPort = lastPort;
+            this.endpointId = endpointId == null ? "" : endpointId;
         }
     }
 
@@ -47,7 +53,8 @@ public final class PairingStore {
                         item.optString("name", id),
                         InternetCrypto.unhex(secretHex),
                         item.optString("host", ""),
-                        item.optInt("port", OverlayListener.PORT)));
+                        item.optInt("port", OverlayListener.PORT),
+                        item.optString("endpointId", "")));
             }
         } catch (Exception ignored) {}
         return out;
@@ -101,7 +108,8 @@ public final class PairingStore {
                 .put("name", peer.name)
                 .put("secret", InternetCrypto.hex(peer.secret))
                 .put("host", peer.lastHost == null ? "" : peer.lastHost)
-                .put("port", peer.lastPort);
+                .put("port", peer.lastPort)
+                .put("endpointId", peer.endpointId);
     }
 
     private static SharedPreferences prefs(Context context) {

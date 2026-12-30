@@ -74,10 +74,12 @@ cargo build --release --workspace
 HIVE_SESSION_KEY="replace-with-random-secret" \
   cargo run --release -p hive-agent -- 0.0.0.0:47821 --beacon --name my-pc
 
-# Optional self-hosted internet relay for NAT/CGNAT (run on any reachable VPS)
+# Default start is enough: hive-agent listens on all interfaces, beacons,
+# and publishes an internet pairing code. No extra flags are required.
+cargo run --release -p hive-agent -- --name my-pc
+
+# Optional self-hosted relay. Public iroh relays are used automatically.
 cargo run --release -p hive-rendezvous -- 0.0.0.0:47824
-# Then set HIVE_RENDEZVOUS=your.vps:47824 on the computer, and paste the same
-# host:port into Phone A → Internet → Set relay.
 
 # Run MCP server for AI agents (stdio JSON-RPC 2.0 + optional loopback OAuth 2.0 PKCE)
 HIVE_MCP_BEARER_TOKEN="replace-with-random-token" \
@@ -112,7 +114,7 @@ HIVE_MCP_ALLOWED_HOSTS="192.168.1.50:47821" \
   - Bluetooth Classic RFCOMM pairing, discoverability, auto-reconnect across sleep/OEM battery killers, and BLE L2CAP CoC throughput.
   - Wi-Fi Direct / Wi-Fi Aware hardware negotiation, Tailscale/WireGuard/TURN live WebRTC screen/camera/mic streaming, Accessibility gesture dispatch, AirMirror UI visual layout across screen densities/Android 16–17, and flashlight/sensor HAL rates.
 - **Deployment notes / remaining external boundaries:**
-  - **Internet-first connectivity:** after a one-time pairing, devices exchange a pairing secret and reconnect over the internet automatically. Overlay sessions are AES-256-GCM encrypted and HMAC-authenticated; only paired hive IDs can finish the handshake. Direct overlay uses port `47826`. If both sides are behind NAT/CGNAT, deploy `hive-rendezvous` (default `47824`) and set the relay address. Tailscale is optional, not required.
+  - **Internet-first connectivity:** devices use iroh. They hole-punch a direct QUIC path when possible and fall back to n0 public relays. No server deploy and no Tailscale setup are required. First pairing can happen over the internet with an 8-digit code shown on the device being paired and confirmed there. Unpaired controllers are rejected. `hive-rendezvous` remains an optional self-hosted extra.
   - **TCP LAN control plane:** port `47823` still performs mutual ECDSA-P256 identity authentication for first pairing on a trusted LAN.
   - **What Lean 4 proves (and doesn't):** `formal/HiveCoreFormalProof.lean` proves mathematical invariants of the abstract protocol/authorization/shield specs — it does not formally verify Android OS frameworks, JVM bytecode, or radio hardware.
   - **Desktop `hive-agent` scope:** speaks the Android JSON control plane on `47823`, internet overlay on `47826`, and can perform visible remote input, file listing, and screen snapshots on Windows/Linux/macOS. The computer terminal prints **REMOTE CONTROL ACTIVE**; type `disconnect` or `revoke` to stop or forget pairings.

@@ -2243,10 +2243,90 @@ public final class MainActivity extends Activity {
         new android.app.AlertDialog.Builder(this)
                 .setTitle("Internet is the primary path")
                 .setMessage(status + "\n\nAfter the first pairing, devices reconnect over the internet automatically. Bluetooth and local Wi-Fi stay available as fallback.")
-                .setPositiveButton("Set relay", (d, w) -> showRendezvousDialog())
-                .setNeutralButton("Manual IP", (d, w) -> showRemoteIpDialog())
+                .setPositiveButton("Pair with code", (d, w) -> showPairCodeDialog())
+                .setNeutralButton("Show my code", (d, w) -> showMyPairingCode())
                 .setNegativeButton("Close", null)
                 .show();
+    }
+
+    private void showMyPairingCode() {
+        String code = String.format(java.util.Locale.US, "%08d",
+                Math.abs(com.jeevesh415.blutoothconnector.hive.DeviceIdentity.getHiveId(this).hashCode()) % 100_000_000);
+        com.jeevesh415.blutoothconnector.internet.HiveNetBridge.openPairing();
+        String published = com.jeevesh415.blutoothconnector.internet.HiveNetBridge.publishPairing(
+                code, android.os.Build.MODEL);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Pairing code")
+                .setMessage("Show this code on the other device:\n\n" + code
+                        + "\n\nConfirm the request on this phone when it appears.\n" + published)
+                .setPositiveButton("OK", null)
+                .show();
+        pollPairingConfirmation();
+    }
+
+    private void showPairCodeDialog() {
+        android.widget.EditText input = new android.widget.EditText(this);
+        input.setHint("8-digit code");
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Enter pairing code")
+                .setView(input)
+                .setPositiveButton("Pair", (d, w) -> {
+                    String code = input.getText() == null ? "" : input.getText().toString().trim();
+                    new Thread(() -> {
+                        String resolved = com.jeevesh415.blutoothconnector.internet.HiveNetBridge.resolvePairing(code);
+                        if (resolved == null || resolved.startsWith("ERR:")) {
+                            runOnUiThread(() -> updateStatus(resolved == null ? "Pairing failed" : resolved));
+                            return;
+                        }
+                        String[] parts = resolved.split("\\|", 2);
+                        String endpointId = parts[0];
+                        String name = parts.length > 1 ? parts[1] : endpointId;
+                        String result = com.jeevesh415.blutoothconnector.internet.HiveNetBridge.requestPair(
+                                endpointId, android.os.Build.MODEL);
+                        if (result != null && result.startsWith("ERR:")) {
+                            runOnUiThread(() -> updateStatus(result));
+                            return;
+                        }
+                        com.jeevesh415.blutoothconnector.internet.HiveNetBridge.allow(endpointId);
+                        com.jeevesh415.blutoothconnector.internet.PairingStore.put(
+                                this,
+                                new com.jeevesh415.blutoothconnector.internet.PairingStore.Peer(
+                                        endpointId, name,
+                                        com.jeevesh415.blutoothconnector.internet.InternetCrypto.randomBytes(32),
+                                        "", 0, endpointId));
+                        runOnUiThread(() -> updateStatus("Paired with " + name + " over the internet."));
+                    }, "hive-pair").start();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void pollPairingConfirmation() {
+        new Thread(() -> {
+            for (int i = 0; i < 60; i++) {
+                String peer = com.jeevesh415.blutoothconnector.internet.HiveNetBridge.pollPairRequest();
+                if (peer != null && !peer.isEmpty()) {
+                    runOnUiThread(() -> new android.app.AlertDialog.Builder(this)
+                            .setTitle("Allow this device?")
+                            .setMessage("A controller wants to pair:\n" + peer)
+                            .setPositiveButton("Allow", (d, w) -> {
+                                com.jeevesh415.blutoothconnector.internet.HiveNetBridge.confirmPair(peer, true);
+                                com.jeevesh415.blutoothconnector.internet.PairingStore.put(
+                                        this,
+                                        new com.jeevesh415.blutoothconnector.internet.PairingStore.Peer(
+                                                peer, peer,
+                                                com.jeevesh415.blutoothconnector.internet.InternetCrypto.randomBytes(32),
+                                                "", 0, peer));
+                                updateStatus("Pairing confirmed.");
+                            })
+                            .setNegativeButton("Deny", (d, w) ->
+                                    com.jeevesh415.blutoothconnector.internet.HiveNetBridge.confirmPair(peer, false))
+                            .show());
+                    return;
+                }
+                try { Thread.sleep(500); } catch (InterruptedException e) { return; }
+            }
+        }, "hive-pair-wait").start();
     }
 
     private void showRendezvousDialog() {

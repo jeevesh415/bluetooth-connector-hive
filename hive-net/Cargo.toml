@@ -1,0 +1,17 @@
+[package]
+name = "hive-net"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-setup Hive internet transport using iroh hole punching and public relays."
+license = "MIT"
+
+[lib]
+name = "hive_net"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[dependencies]
+hive-core = { path = "../hive-core" }
+iroh = "1.7"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "fs"] }
+jni = "0.21"
+ureq = { version = "2", default-features = false, features = ["tls"] }

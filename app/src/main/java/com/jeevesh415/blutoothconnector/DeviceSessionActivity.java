@@ -672,6 +672,18 @@ public final class DeviceSessionActivity extends Activity {
     private void openDesktopOrViewer() {
         DeviceSession session = selectedSession();
         if (session == null) { status.setText("No connected device."); return; }
+        String endpointId = null;
+        for (com.jeevesh415.blutoothconnector.internet.PairingStore.Peer peer
+                : com.jeevesh415.blutoothconnector.internet.PairingStore.list(this)) {
+            if (session.remoteHiveId != null && session.remoteHiveId.equals(peer.hiveId)) {
+                endpointId = peer.endpointId;
+            }
+        }
+        if (endpointId != null && !endpointId.isEmpty()) {
+            startActivity(new Intent(this, DesktopViewerActivity.class)
+                    .putExtra("endpoint_id", endpointId));
+            return;
+        }
         if (session.isIpSession()) {
             try {
                 clientFor(session)

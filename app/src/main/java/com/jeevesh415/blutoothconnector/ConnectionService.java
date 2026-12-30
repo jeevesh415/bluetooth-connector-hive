@@ -833,6 +833,23 @@ public final class ConnectionService extends Service {
                     status -> internetStatus = status);
             internetPresence.start();
         }
+        try {
+            java.io.File secret = new java.io.File(getFilesDir(), "hive-iroh.key");
+            String started = com.jeevesh415.blutoothconnector.internet.HiveNetBridge.start(secret);
+            if (started != null && !started.startsWith("ERR:")) {
+                for (com.jeevesh415.blutoothconnector.internet.PairingStore.Peer peer
+                        : com.jeevesh415.blutoothconnector.internet.PairingStore.list(this)) {
+                    if (peer.endpointId != null && !peer.endpointId.isEmpty()) {
+                        com.jeevesh415.blutoothconnector.internet.HiveNetBridge.allow(peer.endpointId);
+                    }
+                }
+                internetStatus = "Internet ready • iroh " + started;
+            } else if (started != null) {
+                internetStatus = started;
+            }
+        } catch (Exception error) {
+            lastServiceError = formatError(error);
+        }
     }
 
     public String internetStatus() {

@@ -10,3 +10,7 @@ hive-core = { path = "../hive-core" }
 aes-gcm = "0.10"
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
+hive-net = { path = "../hive-net" }
+xcap = "0.11"
+enigo = "0.6"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
