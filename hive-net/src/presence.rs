@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -27,16 +28,23 @@ fn keypair(seed: &[u8; 32]) -> Keypair {
     Keypair::from_secret_key(seed)
 }
 
-fn record_json(presence: &HivePresence) -> String {
+fn record_line(presence: &HivePresence) -> String {
+    let name: String = presence
+        .name
+        .chars()
+        .map(|ch| if ch == '|' { '/' } else { ch })
+        .take(24)
+        .collect();
+    let kind = if presence.kind.is_empty() {
+        "phone"
+    } else {
+        presence.kind.as_str()
+    };
     format!(
-        "{{\"id\":\"{}\",\"name\":\"{}\",\"kind\":\"{}\",\"salt\":\"{}\",\"pub\":\"{}\",\"seen\":{}}}",
+        "v1|{}|{}|{}|{}|{}|{}",
         presence.endpoint_id,
-        presence.name.replace('\\', "\\\\").replace('"', "\\\""),
-        if presence.kind.is_empty() {
-            "phone"
-        } else {
-            presence.kind.as_str()
-        },
+        name,
+        kind,
         presence.salt_hex,
         presence.public_key_hex,
         now_secs()
@@ -45,69 +53,127 @@ fn record_json(presence: &HivePresence) -> String {
 
 pub fn publish_presence(seed_hex: &str, presence: &HivePresence) -> Result<(), String> {
     let seed = parse_seed(seed_hex)?;
-    let body = record_json(presence);
+    let body = record_line(presence);
     let _ = write_local_presence(seed_hex, &body);
     if backoff_active() {
         return Err("discovery publish is backing off after a failure".into());
     }
-    match publish_merged(&seed, presence, &body) {
-        Ok(()) => {
-            clear_backoff();
-            Ok(())
-        }
-        Err(err) => {
-            note_failure();
-            Err(err)
+    let mut last_err = String::new();
+    for attempt in 0..4 {
+        match publish_merged(&seed, presence, &body) {
+            Ok(()) => {
+                clear_backoff();
+                return Ok(());
+            }
+            Err(err) => {
+                last_err = err;
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            }
         }
     }
+    note_failure();
+    Err(last_err)
 }
 
 fn publish_merged(seed: &[u8; 32], presence: &HivePresence, body: &str) -> Result<(), String> {
-    let keys = keypair(seed);
-    let client = client()?;
+    let shard = hive_core::hive_auth::shard_for_endpoint(&presence.endpoint_id);
+    let shard_seed = hive_core::hive_auth::shard_seed(seed, shard);
+    let keys = keypair(&shard_seed);
+    let pkarr_client = client()?;
     let mut records = Vec::new();
-    if let Some(packet) = client.as_blocking().resolve(&keys.public_key()) {
+    let existing = match relay_resolve(&keys.public_key()) {
+        RelayLookup::Found(packet) => Some(packet),
+        RelayLookup::Missing => None,
+        RelayLookup::Unavailable =>         pkarr_client
+            .as_blocking()
+            .resolve_most_recent(&keys.public_key()),
+    };
+    if let Some(packet) = existing {
         for existing in records_from_packet(&packet) {
-            if existing.endpoint_id != presence.endpoint_id && fresh(&existing) {
-                records.push(record_json(&existing));
+            if existing.endpoint_id != presence.endpoint_id
+                && hive_core::hive_auth::shard_for_endpoint(&existing.endpoint_id) == shard
+            {
+                records.push(record_line(&existing));
             }
         }
     }
     records.push(body.to_string());
     records.sort();
     records.dedup();
+    // A pkarr packet is limited to 1000 bytes. Keep this device and as many
+    // recent peers as fit, dropping older merged entries first.
+    loop {
+        match sign_records(&keys, &records) {
+            Ok(packet) => {
+                if relay_publish(&packet).is_ok() {
+                    let packet = packet.clone();
+                    std::thread::spawn(move || {
+                        if let Ok(client) = client() {
+                            let _ = client.as_blocking().publish(&packet, None);
+                        }
+                    });
+                    return Ok(());
+                }
+                return pkarr_client
+                    .as_blocking()
+                    .publish(&packet, None)
+                    .map_err(|e| e.to_string());
+            }
+            Err(err) if records.len() > 1 && err.contains("too large") => {
+                if let Some(index) = records.iter().position(|record| record != body) {
+                    records.remove(index);
+                } else {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn sign_records(keys: &Keypair, records: &[String]) -> Result<SignedPacket, String> {
     let mut builder = SignedPacket::builder();
-    for (index, record) in records.iter().take(12).enumerate() {
+    for (index, record) in records.iter().enumerate() {
+        if record.len() > 255 {
+            return Err("discovery record is too long".into());
+        }
         let name = format!("n{index}");
         let txt = TXT::try_from(record.as_str()).map_err(|e| e.to_string())?;
         builder = builder.txt(name.as_str().try_into().map_err(|e| format!("{e:?}"))?, txt, 3600);
     }
-    let packet = builder.sign(&keys).map_err(|e| e.to_string())?;
-    client
-        .as_blocking()
-        .publish(&packet, None)
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    builder.sign(keys).map_err(|e| e.to_string())
 }
 
 pub fn poll_presence(seed_hex: &str) -> Result<Vec<HivePresence>, String> {
     let mut out = read_local_presence(seed_hex);
     let seed = parse_seed(seed_hex)?;
-    let public = keypair(&seed).public_key();
-    if let Ok(client) = client() {
-        if let Some(packet) = client.as_blocking().resolve(&public) {
-            for item in records_from_packet(&packet) {
-                if !fresh(&item) {
-                    continue;
-                }
-                if !out.iter().any(|seen| seen.endpoint_id == item.endpoint_id) {
-                    let _ = write_local_presence(seed_hex, &record_json(&item));
-                    out.push(item);
-                }
+    let packets = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for shard in 0..hive_core::hive_auth::DISCOVERY_SHARDS {
+            let public = keypair(&hive_core::hive_auth::shard_seed(&seed, shard)).public_key();
+            handles.push(scope.spawn(move || match relay_resolve(&public) {
+                RelayLookup::Found(packet) => Some(packet),
+                RelayLookup::Missing => None,
+                RelayLookup::Unavailable => client()
+                    .ok()
+                    .and_then(|client| client.as_blocking().resolve_most_recent(&public)),
+            }));
+        }
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok().flatten())
+            .collect::<Vec<_>>()
+    });
+    for packet in packets {
+        for item in records_from_packet(&packet) {
+            if !out.iter().any(|seen| seen.endpoint_id == item.endpoint_id) {
+                let _ = write_local_presence(seed_hex, &record_line(&item));
+                out.push(item);
             }
         }
     }
-    let _ = PublicKey::try_from(public.as_bytes());
     Ok(out)
 }
 
@@ -130,6 +196,27 @@ fn records_from_packet(packet: &SignedPacket) -> Vec<HivePresence> {
 }
 
 fn parse_presence(body: &str) -> Option<HivePresence> {
+    if let Some(rest) = body.strip_prefix("v1|") {
+        let parts: Vec<&str> = rest.split('|').collect();
+        if parts.len() < 5 || parts[0].len() < 16 {
+            return None;
+        }
+        return Some(HivePresence {
+            endpoint_id: parts[0].to_string(),
+            name: if parts[1].is_empty() {
+                "Hive device".into()
+            } else {
+                parts[1].to_string()
+            },
+            kind: if parts[2].is_empty() {
+                "phone".into()
+            } else {
+                parts[2].to_string()
+            },
+            salt_hex: parts[3].to_string(),
+            public_key_hex: parts[4].to_string(),
+        });
+    }
     let id = extract(body, "id")?;
     if id.len() < 16 {
         return None;
@@ -143,9 +230,59 @@ fn parse_presence(body: &str) -> Option<HivePresence> {
     })
 }
 
-fn fresh(item: &HivePresence) -> bool {
-    let _ = item;
-    true
+const RELAYS: [&str; 2] = ["https://relay.pkarr.org", "https://pkarr.pubky.org"];
+
+fn relay_publish(packet: &SignedPacket) -> Result<(), String> {
+    let key = packet.public_key().to_z32();
+    let body = packet.to_relay_payload();
+    let mut last = "pkarr relay publish failed".to_string();
+    for relay in RELAYS {
+        match ureq::put(&format!("{relay}/{key}"))
+            .timeout(Duration::from_secs(20))
+            .send_bytes(body.as_ref())
+        {
+            Ok(_) => return Ok(()),
+            Err(err) => last = err.to_string(),
+        }
+    }
+    Err(last)
+}
+
+enum RelayLookup {
+    Found(SignedPacket),
+    Missing,
+    Unavailable,
+}
+
+fn relay_resolve(public: &PublicKey) -> RelayLookup {
+    let key = public.to_z32();
+    let mut reached = false;
+    for relay in RELAYS {
+        match ureq::get(&format!("{relay}/{key}"))
+            .timeout(Duration::from_secs(8))
+            .call()
+        {
+            Ok(resp) => {
+                reached = true;
+                let mut body = Vec::new();
+                if resp.into_reader().read_to_end(&mut body).is_err() {
+                    continue;
+                }
+                if let Ok(packet) =
+                    SignedPacket::from_relay_payload(public, &bytes::Bytes::from(body))
+                {
+                    return RelayLookup::Found(packet);
+                }
+            }
+            Err(ureq::Error::Status(404, _)) => reached = true,
+            Err(_) => {}
+        }
+    }
+    if reached {
+        RelayLookup::Missing
+    } else {
+        RelayLookup::Unavailable
+    }
 }
 
 fn parse_seed(seed_hex: &str) -> Result<[u8; 32], String> {
@@ -185,7 +322,9 @@ fn discovery_dir() -> std::path::PathBuf {
 fn write_local_presence(key: &str, body: &str) -> Result<(), String> {
     let dir = discovery_dir().join(key);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let id = extract(body, "id").unwrap_or_else(|| "node".into());
+    let id = parse_presence(body)
+        .map(|item| item.endpoint_id)
+        .unwrap_or_else(|| "node".into());
     std::fs::write(dir.join(format!("{id}.json")), body).map_err(|e| e.to_string())
 }
 

@@ -73,17 +73,19 @@ fn code_only_controller_discovers_node_and_wrong_code_fails() {
     std::env::set_var("HIVE_DISCOVERY_DIR", &node_dir);
 
     let code = "correct-horse";
-    let salt = b"0123456789abcdef";
-    let salt_hex = hex(salt);
-    let public = hex(&controller_public_key(code, salt).unwrap());
-    let topic = hex(&hive_core::hive_auth::discovery_seed(code, salt).unwrap());
+    let salt_hex = format!("{stamp:032x}");
+    let salt_hex = salt_hex[salt_hex.len() - 32..].to_string();
+    let salt = hive_core::hive_auth::unhex(&salt_hex).unwrap();
+    let public = hex(&controller_public_key(code, &salt).unwrap());
+    let topic = hex(&hive_core::hive_auth::discovery_seed(code, &salt).unwrap());
 
     let node = HiveNet::start_with_dirs(&dir.join("node.key"), &dir.join("node"), &dir.join("node")).unwrap();
+    let node_id = node.endpoint_id();
     node.set_hive_public_key(&public).unwrap();
     publish_presence(
         &topic,
         &HivePresence {
-            endpoint_id: node.endpoint_id(),
+            endpoint_id: node_id.clone(),
             name: "enrolled-node".into(),
             kind: "desktop".into(),
             salt_hex: salt_hex.clone(),
@@ -119,15 +121,15 @@ fn code_only_controller_discovers_node_and_wrong_code_fails() {
     let mut found = Vec::new();
     for _ in 0..20 {
         found = hive_net::poll_presence(&topic).unwrap();
-        if found.iter().any(|item| item.name == "enrolled-node") {
+        if found.iter().any(|item| item.endpoint_id == node_id) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
     }
     let peer = found
         .iter()
-        .find(|item| item.name == "enrolled-node")
-        .expect("enrolled node discovered from the hive code topic");
+        .find(|item| item.endpoint_id == node_id)
+        .expect("enrolled node discovered without the node's local discovery files");
 
     let controller =
         HiveNet::start_with_dirs(&dir.join("ctrl.key"), &dir.join("ctrl"), &dir.join("ctrl")).unwrap();

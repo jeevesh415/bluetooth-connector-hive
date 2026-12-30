@@ -1492,6 +1492,7 @@ dependencies = [
 name = "hive-net"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "hive-core",
  "iroh",
  "jni 0.21.1",

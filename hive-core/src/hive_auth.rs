@@ -92,6 +92,18 @@ pub fn bootstrap_seed(code: &str) -> Result<[u8; 32], String> {
     Ok(hmac_sha256(&verifier, b"hive-pkarr-bootstrap-v1"))
 }
 
+pub const DISCOVERY_SHARDS: u8 = 8;
+
+pub fn shard_seed(seed: &[u8; 32], shard: u8) -> [u8; 32] {
+    let mut label = b"hive-pkarr-shard-v1".to_vec();
+    label.push(shard);
+    hmac_sha256(seed, &label)
+}
+
+pub fn shard_for_endpoint(endpoint_id: &str) -> u8 {
+    sha256(endpoint_id.as_bytes())[0] % DISCOVERY_SHARDS
+}
+
 pub fn challenge_message(nonce: &[u8], node_id: &str, controller_id: &str) -> Vec<u8> {
     let mut msg = Vec::new();
     msg.extend_from_slice(b"hive-proof-v1");
