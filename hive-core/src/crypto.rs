@@ -218,7 +218,51 @@ pub fn fill_random_bytes(out: &mut [u8]) -> Result<(), EntropyError> {
     file.read_exact(out).map_err(|_| EntropyError::Unavailable)
 }
 
-#[cfg(not(unix))]
+/// Windows OS CSPRNG via `BCryptGenRandom` with the system-preferred RNG.
+///
+/// `BCRYPT_USE_SYSTEM_PREFERRED_RNG` requires a null algorithm handle and draws from
+/// the same kernel CSPRNG used by the rest of the OS. There is no userspace fallback.
+#[cfg(windows)]
+pub fn fill_random_bytes(out: &mut [u8]) -> Result<(), EntropyError> {
+    if out.is_empty() {
+        return Ok(());
+    }
+
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut core::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let mut filled = 0usize;
+    while filled < out.len() {
+        let chunk = (out.len() - filled).min(u32::MAX as usize);
+        // SAFETY: `out[filled..]` is a writable buffer of `chunk` bytes. A null
+        // algorithm handle is required when using BCRYPT_USE_SYSTEM_PREFERRED_RNG.
+        let status = unsafe {
+            BCryptGenRandom(
+                core::ptr::null_mut(),
+                out[filled..].as_mut_ptr(),
+                chunk as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        // NTSTATUS: STATUS_SUCCESS is 0; any other value is a failure.
+        if status != 0 {
+            return Err(EntropyError::Unavailable);
+        }
+        filled += chunk;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn fill_random_bytes(_out: &mut [u8]) -> Result<(), EntropyError> {
     Err(EntropyError::Unavailable)
 }
@@ -288,5 +332,13 @@ mod tests {
         let a = random_bytes_32().unwrap();
         let b = random_bytes_32().unwrap();
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn os_csprng_fills_requested_buffer_lengths() {
+        fill_random_bytes(&mut []).unwrap();
+        let mut buf = [0u8; 64];
+        fill_random_bytes(&mut buf).unwrap();
+        assert_ne!(buf, [0u8; 64]);
     }
 }
