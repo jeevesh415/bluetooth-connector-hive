@@ -20,8 +20,11 @@ public final class DeviceSession {
     public final BluetoothDevice device;
     public final BluetoothSocket socket;
     public final java.net.Socket tcpSocket;
-    private final String peerKey;
+    private volatile String peerKey;
     private final String displayName;
+    public final String tcpHost;
+    public final int tcpPort;
+    public final boolean outgoingIp;
     public final FramedConnection connection;
     public final ConnectionMetrics metrics = new ConnectionMetrics();
     public volatile List<BulkEndpointInfo> bulkEndpoints = java.util.Collections.emptyList();
@@ -66,6 +69,9 @@ public final class DeviceSession {
         this.tcpSocket = null;
         this.peerKey = device.getAddress();
         this.displayName = null;
+        this.tcpHost = null;
+        this.tcpPort = 0;
+        this.outgoingIp = false;
         this.connection = connection;
         this.connectedAtMs = System.currentTimeMillis();
         this.lastRxMs = this.connectedAtMs;
@@ -74,12 +80,21 @@ public final class DeviceSession {
 
     public DeviceSession(String peerKey, String displayName, java.net.Socket tcpSocket,
                          FramedConnection connection) {
+        this(peerKey, displayName, tcpSocket, connection, null, 0, false);
+    }
+
+    public DeviceSession(String peerKey, String displayName, java.net.Socket tcpSocket,
+                         FramedConnection connection, String tcpHost, int tcpPort,
+                         boolean outgoingIp) {
         if (peerKey == null || peerKey.isEmpty()) throw new IllegalArgumentException("peerKey");
         this.device = null;
         this.socket = null;
         this.tcpSocket = tcpSocket;
         this.peerKey = peerKey;
         this.displayName = displayName == null || displayName.isEmpty() ? peerKey : displayName;
+        this.tcpHost = tcpHost;
+        this.tcpPort = tcpPort;
+        this.outgoingIp = outgoingIp;
         this.connection = connection;
         this.connectedAtMs = System.currentTimeMillis();
         this.lastRxMs = this.connectedAtMs;
@@ -121,4 +136,11 @@ public final class DeviceSession {
     }
 
     public String address() { return peerKey; }
+
+    public void rekey(String nextKey) {
+        if (nextKey == null || nextKey.isEmpty()) {
+            throw new IllegalArgumentException("peerKey");
+        }
+        this.peerKey = nextKey;
+    }
 }

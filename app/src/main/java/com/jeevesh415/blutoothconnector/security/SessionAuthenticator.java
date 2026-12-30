@@ -389,6 +389,10 @@ public final class SessionAuthenticator {
         }
     }
 
+    public static String identityPeerKey(byte[] publicKey) {
+        return "id:" + publicKeyFingerprint(publicKey);
+    }
+
     public static String publicKeyFingerprint(byte[] publicKey) {
         validateBlob(publicKey, "publicKey");
         try {
@@ -471,6 +475,10 @@ public final class SessionAuthenticator {
         if (address == null) return false;
         String trimmed = address.trim();
         if (trimmed.matches("(?i)[0-9A-F]{2}(:[0-9A-F]{2}){5}")) return true;
+        if (trimmed.startsWith("id:")) {
+            String fingerprint = trimmed.substring(3);
+            return fingerprint.matches("(?i)[0-9a-f]{64}");
+        }
         if (!trimmed.startsWith("ip:")) return false;
         String rest = trimmed.substring(3);
         if (rest.isEmpty() || rest.length() > 260) return false;

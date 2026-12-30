@@ -72,7 +72,8 @@ public final class MultiDeviceManager implements AutoCloseable {
     private final Map<String, BluetoothDevice> knownDevices = new ConcurrentHashMap<>();
     private final Map<String, Integer> retryAttempts = new ConcurrentHashMap<>();
     private final Map<String, Boolean> connecting = new ConcurrentHashMap<>();
-    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
+    private final Map<String, TcpRetryTarget> tcpRetryTargets = new ConcurrentHashMap<>();
+    private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2, runnable -> {
         Thread t = new Thread(runnable, "hive-peer-scheduler");
         t.setDaemon(true);
         return t;
@@ -549,6 +550,7 @@ public final class MultiDeviceManager implements AutoCloseable {
         try {
             controlIoExecutor.execute(() -> {
                 try {
+                    notifyConnected(session);
                     conn.startReader();
                     JSONObject hello = new JSONObject()
                             .put("role", "peer")
@@ -563,7 +565,6 @@ public final class MultiDeviceManager implements AutoCloseable {
                                 session.localEphemeralKeyPair.getPublic().getEncoded()));
                     }
                     session.sendSequenced(Protocol.VERSION, Protocol.HELLO, System.currentTimeMillis(), hello);
-                    notifyConnected(session);
                 } catch (Exception e) {
                     if (sessions.remove(address, session)) {
                         session.clearEphemeralKeys();
@@ -627,28 +628,57 @@ public final class MultiDeviceManager implements AutoCloseable {
                         socket.getOutputStream(),
                         new FramedConnection.Listener() {
                             @Override public void onFrame(Frame frame) {
-                                DeviceSession current = sessions.get(peerKey);
-                                if (current == null || current != sessionHolder[0]) return;
+                                DeviceSession current = sessionHolder[0];
+                                if (current == null || sessions.get(current.address()) != current) return;
                                 if (!acceptFrameSequence(current, frame)) return;
                                 notifyFrame(current, frame);
                             }
 
                             @Override public void onClosed(Exception error) {
                                 DeviceSession current = sessionHolder[0];
-                                if (current != null && sessions.remove(peerKey, current)) {
+                                if (current != null && sessions.remove(current.address(), current)) {
                                     current.clearEphemeralKeys();
-                                    telemetryHub.removePeer(peerKey);
+                                    telemetryHub.removePeer(current.address());
                                     closeQuietly(socket);
-                                    current.state = DeviceSession.State.CLOSED;
+                                    boolean retry = current.outgoingIp
+                                            && current.tcpHost != null
+                                            && current.tcpPort > 0;
+                                    current.state = retry
+                                            ? DeviceSession.State.RECONNECTING
+                                            : DeviceSession.State.CLOSED;
                                     notifyDisconnected(current, error);
+                                    if (retry) {
+                                        retryTcpLater(current.tcpHost, current.tcpPort);
+                                    }
                                 }
                             }
                         });
 
-                DeviceSession session = new DeviceSession(peerKey, displayName, socket, connHolder[0]);
+                String host = null;
+                int port = 0;
+                if (!incoming && socket.getRemoteSocketAddress() instanceof java.net.InetSocketAddress) {
+                    java.net.InetSocketAddress remote =
+                            (java.net.InetSocketAddress) socket.getRemoteSocketAddress();
+                    host = remote.getAddress() == null
+                            ? remote.getHostString()
+                            : remote.getAddress().getHostAddress();
+                    port = remote.getPort();
+                } else if (!incoming) {
+                    int colon = peerKey.lastIndexOf(':');
+                    if (peerKey.startsWith("ip:") && colon > 3) {
+                        host = peerKey.substring(3, colon);
+                        try { port = Integer.parseInt(peerKey.substring(colon + 1)); }
+                        catch (NumberFormatException ignored) { port = 0; }
+                    }
+                }
+                DeviceSession session = new DeviceSession(
+                        peerKey, displayName, socket, connHolder[0], host, port, !incoming);
                 sessionHolder[0] = session;
                 sessions.put(peerKey, session);
                 retryAttempts.remove(peerKey);
+                if (!incoming && host != null && port > 0) {
+                    tcpRetryTargets.put(peerKey, new TcpRetryTarget(host, port));
+                }
             } catch (Exception e) {
                 closeQuietly(socket);
                 notifyConnectError(null, e);
@@ -665,6 +695,7 @@ public final class MultiDeviceManager implements AutoCloseable {
         try {
             controlIoExecutor.execute(() -> {
                 try {
+                    notifyConnected(session);
                     conn.startReader();
                     String localName = android.os.Build.MODEL;
                     if (localName == null || localName.isEmpty()) localName = "Android";
@@ -681,7 +712,6 @@ public final class MultiDeviceManager implements AutoCloseable {
                                 session.localEphemeralKeyPair.getPublic().getEncoded()));
                     }
                     session.sendSequenced(Protocol.VERSION, Protocol.HELLO, System.currentTimeMillis(), hello);
-                    notifyConnected(session);
                 } catch (Exception e) {
                     if (sessions.remove(peerKey, session)) {
                         session.clearEphemeralKeys();
@@ -762,6 +792,8 @@ public final class MultiDeviceManager implements AutoCloseable {
             if (!session.isIpSession()) {
                 BluetoothL2capBulkTransport.forgetPeer(address);
                 session.state = DeviceSession.State.RECONNECTING;
+            } else if (session.outgoingIp && session.tcpHost != null && session.tcpPort > 0) {
+                session.state = DeviceSession.State.RECONNECTING;
             } else {
                 session.state = DeviceSession.State.CLOSED;
             }
@@ -773,7 +805,66 @@ public final class MultiDeviceManager implements AutoCloseable {
             notifyDisconnected(session, error);
             if (session.device != null) {
                 retryLater(session.device);
+            } else if (session.outgoingIp && session.tcpHost != null && session.tcpPort > 0) {
+                retryTcpLater(session.tcpHost, session.tcpPort);
             }
+        }
+    }
+
+    public void closeUnauthenticated(DeviceSession session, Exception error) {
+        if (session == null || session.authenticated) return;
+        closeSession(session, error == null
+                ? new IOException("Peer setup failed")
+                : error);
+    }
+
+    public void rekeySession(DeviceSession session, String nextKey) {
+        if (session == null || nextKey == null || nextKey.isEmpty()) return;
+        String previous = session.address();
+        if (nextKey.equals(previous)) return;
+        synchronized (admissionLock) {
+            DeviceSession mapped = sessions.get(previous);
+            if (mapped != session) return;
+            DeviceSession existing = sessions.get(nextKey);
+            if (existing != null && existing != session) {
+                sessions.remove(nextKey, existing);
+                try { existing.connection.close(); } catch (Exception ignored) {}
+                closeQuietly(existing.tcpSocket);
+            }
+            sessions.remove(previous, session);
+            session.rekey(nextKey);
+            sessions.put(nextKey, session);
+            TcpRetryTarget retry = tcpRetryTargets.remove(previous);
+            if (retry != null) tcpRetryTargets.put(nextKey, retry);
+            Integer attempts = retryAttempts.remove(previous);
+            if (attempts != null) retryAttempts.put(nextKey, attempts);
+        }
+    }
+
+    private void retryTcpLater(String host, int port) {
+        if (closed || host == null || host.isEmpty() || port < 1) return;
+        String key = TcpControlTransport.formatPeerKey(host, port);
+        int attempt = retryAttempts.merge(key, 1, Integer::sum);
+        if (attempt > MAX_RETRY_ATTEMPTS) return;
+        long delay = Math.min(30L, 3L << Math.min(attempt - 1, 4));
+        try {
+            scheduler.schedule(() -> {
+                if (closed) return;
+                boolean already = false;
+                for (DeviceSession session : sessions.values()) {
+                    if (session.outgoingIp
+                            && host.equals(session.tcpHost)
+                            && port == session.tcpPort) {
+                        already = true;
+                        break;
+                    }
+                }
+                if (!already && connecting.putIfAbsent(key, Boolean.TRUE) == null) {
+                    tcpTransport.connect(host, port);
+                }
+            }, delay, TimeUnit.SECONDS);
+        } catch (RejectedExecutionException ignored) {
+            // Manager closed concurrently.
         }
     }
 
@@ -827,6 +918,15 @@ public final class MultiDeviceManager implements AutoCloseable {
             return name == null ? "unknown" : name;
         } catch (Exception e) {
             return "unknown";
+        }
+    }
+
+    private static final class TcpRetryTarget {
+        final String host;
+        final int port;
+        TcpRetryTarget(String host, int port) {
+            this.host = host;
+            this.port = port;
         }
     }
 

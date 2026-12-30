@@ -73,7 +73,7 @@ fn tools_list_json() -> &'static str {
       {"name":"hive_optimal_transfer_plan","description":"Compute optimal BDP in-flight chunk window and adaptive FEC parity shards for a wireless link.","inputSchema":{"type":"object","properties":{"throughput_bps":{"type":"number"},"rtt_ms":{"type":"number"},"chunk_bytes":{"type":"integer"},"data_shards":{"type":"integer"},"loss_rate":{"type":"number"}},"required":["throughput_bps","rtt_ms"]}},
       {"name":"hive_predict_pointer","description":"Predict latency-compensated pointer position using the 2-state KalmanMotion1D filter.","inputSchema":{"type":"object","properties":{"samples":{"type":"array","items":{"type":"object","properties":{"pos":{"type":"number"},"t_sec":{"type":"number"}},"required":["pos","t_sec"]}},"lookahead_sec":{"type":"number"}},"required":["samples","lookahead_sec"]}},
       {"name":"hive_oauth_status","description":"Show RFC 7636 OAuth 2.0 PKCE loopback gateway active code/token counts.","inputSchema":{"type":"object","properties":{}}},
-      {"name":"hive_oauth_revoke","description":"Revoke a specific OAuth token or all active tokens/codes.","inputSchema":{"type":"object","properties":{"token":{"type":"string"},"all":{"type":"boolean"}}}},
+      {"name":"hive_oauth_revoke","description":"Revoke a specific OAuth token or all active tokens/codes.","inputSchema":{"type":"object","properties":{"token":{"type":"string"},"all":{"type":"boolean"},"auth_token":{"type":"string"}}}},
       {"name":"hive_ping_agent","description":"Ping a live hive-agent node over the Hive binary protocol with mutual fresh-nonce auth when HIVE_SESSION_KEY is set.","inputSchema":{"type":"object","properties":{"addr":{"type":"string"},"payload":{"type":"string"},"auth_token":{"type":"string"}}}},
       {"name":"hive_send_control","description":"Send a control command to a hive-agent node with mutual fresh-nonce auth when HIVE_SESSION_KEY is set.","inputSchema":{"type":"object","properties":{"addr":{"type":"string"},"command":{"type":"string"},"auth_token":{"type":"string"}},"required":["command"]}}
     ]}"#
@@ -193,6 +193,21 @@ fn write_signed_frame(
         .write_all(&encoded)
         .map_err(|e| format!("write error: {e}"))?;
     stream.flush().map_err(|e| format!("flush error: {e}"))
+}
+
+fn connect_agent(addr: &str, timeout: Duration) -> Result<TcpStream, String> {
+    use std::net::ToSocketAddrs;
+    let mut last_err = format!("could not resolve {addr}");
+    let addrs = addr
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve failed ({addr}): {e}"))?;
+    for sock in addrs {
+        match TcpStream::connect_timeout(&sock, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = err.to_string(),
+        }
+    }
+    Err(last_err)
 }
 
 fn exchange_agent_frame(
@@ -730,6 +745,8 @@ mod tests {
         assert!(list.contains("hive_oauth_status"));
         assert!(list.contains("hive_predict_pointer"));
         assert!(list.contains("hive_send_control"));
+        assert!(list.contains("\"hive_oauth_revoke\""));
+        assert!(list.contains("\"auth_token\""));
 
         let bad_ver = handle_rpc_line(r#"{"jsonrpc":"1.0","id":9,"method":"ping"}"#, None, None).unwrap();
         assert!(bad_ver.contains("-32600"));
@@ -873,5 +890,16 @@ mod tests {
         )
         .unwrap();
         assert!(blocked.contains("Unauthorized"));
+    }
+
+    #[test]
+    fn connect_agent_times_out_quickly_on_unresponsive_target() {
+        let start = Instant::now();
+        let result = connect_agent("192.0.2.1:9", Duration::from_millis(250));
+        assert!(result.is_err());
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "connect_timeout should fail well before the OS default hang"
+        );
     }
 }

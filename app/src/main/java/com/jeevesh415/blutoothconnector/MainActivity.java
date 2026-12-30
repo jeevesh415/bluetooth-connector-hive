@@ -8,7 +8,6 @@ import android.content.ComponentName;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
-import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -136,8 +135,9 @@ public final class MainActivity extends Activity {
             if (destroyed) return;
             runOnUiThread(() -> {
                 if (destroyed || isFinishing() || isDestroyed()) return;
+                boolean retrying = session.state == DeviceSession.State.RECONNECTING;
                 updateStatus(
-                        "Reconnecting: " + safeName(session)
+                        (retrying ? "Reconnecting: " : "Disconnected: ") + safeName(session)
                                 + "\nConnected peers: " + peerCount());
                 lastDeviceRefreshMs = System.currentTimeMillis();
                 refreshHiveDevices();
@@ -1729,14 +1729,17 @@ public final class MainActivity extends Activity {
         Thread t = new Thread(() -> {
             File staged = null;
             try {
-                staged = stageUri(uri);
+                staged = com.jeevesh415.blutoothconnector.transport.FileStaging.stage(
+                        getContentResolver(), uri, getCacheDir());
                 if (destroyed || isFinishing() || isDestroyed()) {
-                    staged.delete();
+                    com.jeevesh415.blutoothconnector.transport.FileStaging.deleteStaged(staged);
                     return;
                 }
                 sendStagedFile(staged);
             } catch (Exception error) {
-                if (staged != null) staged.delete();
+                if (staged != null) {
+                    com.jeevesh415.blutoothconnector.transport.FileStaging.deleteStaged(staged);
+                }
                 runOnUiThread(() -> {
                     if (!destroyed && !isFinishing() && !isDestroyed()) {
                         updateStatus("Could not stage file: " + safeError(error));
@@ -1748,47 +1751,11 @@ public final class MainActivity extends Activity {
         t.start();
     }
 
-    private File stageUri(Uri uri) throws Exception {
-        String safeSuffix = ".bin";
-        Cursor cursor = getContentResolver().query(
-                uri, new String[] {"_display_name"}, null, null, null);
-        if (cursor != null) {
-            try {
-                if (cursor.moveToFirst()) {
-                    String display = cursor.getString(0);
-                    if (display != null && !display.isEmpty()) {
-                        String cleaned = display.replaceAll("[^a-zA-Z0-9._-]", "_");
-                        int dot = cleaned.lastIndexOf('.');
-                        if (dot > 0 && dot < cleaned.length() - 1 && cleaned.length() - dot <= 16) {
-                            safeSuffix = cleaned.substring(dot);
-                        }
-                    }
-                }
-            } finally {
-                cursor.close();
-            }
-        }
-
-        File target = File.createTempFile("hive-send-", safeSuffix, getCacheDir());
-        try (java.io.InputStream in = getContentResolver().openInputStream(uri);
-             java.io.OutputStream out = new java.io.BufferedOutputStream(
-                     new java.io.FileOutputStream(target), 1024 * 1024)) {
-            if (in == null) throw new java.io.IOException("Cannot open selected file");
-            byte[] buffer = new byte[1024 * 1024];
-            int n;
-            while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
-        } catch (Exception error) {
-            target.delete();
-            throw error;
-        }
-        return target;
-    }
-
     private void sendStagedFile(File file) {
         MultiDeviceManager localPeers = peers;
         List<DeviceSession> snapshot = localPeers == null ? Collections.emptyList() : localPeers.sessions();
         if (snapshot.isEmpty()) {
-            file.delete();
+            com.jeevesh415.blutoothconnector.transport.FileStaging.deleteStaged(file);
             runOnUiThread(() -> {
                 if (!destroyed && !isFinishing() && !isDestroyed()) {
                     updateStatus("No connected peers.");
@@ -1810,7 +1777,9 @@ public final class MainActivity extends Activity {
                 localPeers.transferFile(session.address(), file, new MultiDeviceManager.TransferListener() {
                     @Override public void onComplete(DeviceSession peer, long bytes) {
                         int done = complete.incrementAndGet();
-                        if (done == total) file.delete();
+                        if (done == total) {
+                            com.jeevesh415.blutoothconnector.transport.FileStaging.deleteStaged(file);
+                        }
                         runOnUiThread(() -> {
                             if (!destroyed && !isFinishing() && !isDestroyed()) {
                                 updateStatus("Transfer complete: " + safeName(peer)
@@ -1821,7 +1790,9 @@ public final class MainActivity extends Activity {
 
                     @Override public void onError(DeviceSession peer, Exception error) {
                         int done = complete.incrementAndGet();
-                        if (done == total) file.delete();
+                        if (done == total) {
+                            com.jeevesh415.blutoothconnector.transport.FileStaging.deleteStaged(file);
+                        }
                         runOnUiThread(() -> {
                             if (!destroyed && !isFinishing() && !isDestroyed()) {
                                 updateStatus("Transfer failed: " + safeName(peer)

@@ -273,10 +273,13 @@ public final class WebDashboardActivity extends Activity {
             ConnectionService localService = service;
             if (localService == null) return "Connection service is not ready.";
             localService.startWifiDirect();
-            return localService.wifiDirect() != null
-                    ? "Wi-Fi Direct discovery started."
-                    : "Wi-Fi Direct failed: " + (localService.lastServiceError() == null
-                            ? "unavailable" : localService.lastServiceError());
+            if (localService.wifiDirect() != null && localService.wifiDirect().isStarted()) {
+                return "Wi-Fi Direct discovery started.";
+            }
+            String error = localService.lastServiceError();
+            return error == null || error.isEmpty()
+                    ? "Wi-Fi Direct did not start. Grant nearby Wi-Fi permission and try again."
+                    : ("Wi-Fi Direct did not start: " + error);
         }
 
         @android.webkit.JavascriptInterface
