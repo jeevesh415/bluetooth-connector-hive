@@ -42,7 +42,7 @@ pub enum BeaconError {
 }
 
 fn validate_name(name: &str) -> Result<(), BeaconError> {
-    if name.is_empty() {
+    if name.trim().is_empty() {
         return Err(BeaconError::EmptyName);
     }
     if name.len() > MAX_NAME_LEN {

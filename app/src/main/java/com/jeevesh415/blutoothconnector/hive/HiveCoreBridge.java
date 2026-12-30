@@ -106,10 +106,14 @@ public final class HiveCoreBridge {
                 || distanceM <= 0.0 || freqHz <= 0.0) {
             return 0.0;
         }
-        double ratio = (4.0 * Math.PI * distanceM * freqHz) / SPEED_OF_LIGHT;
-        if (!Double.isFinite(ratio) || ratio <= 1.0) return 0.0;
-        double loss = 20.0 * Math.log10(ratio);
-        return Double.isFinite(loss) ? Math.max(0.0, loss) : 0.0;
+        double logRatio = Math.log10(4.0 * Math.PI)
+                + Math.log10(distanceM)
+                + Math.log10(freqHz)
+                - Math.log10(SPEED_OF_LIGHT);
+        if (!Double.isFinite(logRatio)) return Double.POSITIVE_INFINITY;
+        if (logRatio <= 0.0) return 0.0;
+        double loss = 20.0 * logRatio;
+        return Double.isFinite(loss) ? Math.max(0.0, loss) : Double.POSITIVE_INFINITY;
     }
 
     /** Shannon-Hartley theoretical capacity bound in bits/sec: {@code B * log2(1 + SNR)}. */

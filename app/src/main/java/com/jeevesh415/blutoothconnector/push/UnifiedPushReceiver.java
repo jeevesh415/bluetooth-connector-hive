@@ -1,5 +1,6 @@
 package com.jeevesh415.blutoothconnector.push;
 
+import android.annotation.TargetApi;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -16,9 +17,9 @@ import java.util.UUID;
 
 /**
  * Receives UnifiedPush AND_3.1.0 broadcasts from the user's chosen distributor
- * (e.g. ntfy or NextPush). Validates connection token, sends MESSAGE_ACK per spec,
- * verifies HMAC-SHA256 + timestamp + replay nonce, and starts a bounded wake session
- * on ConnectionService.
+ * (e.g. ntfy or NextPush). Validates connection token (and sender package on API 34+
+ * when shared), sends MESSAGE_ACK per spec, verifies HMAC-SHA256 + timestamp + persisted
+ * replay nonce, and starts a bounded wake session on ConnectionService.
  *
  * Media requests (camera/mic/screen) always post a visible tap-to-open notification
  * to satisfy Android 14+ while-in-use privacy requirements legally.
@@ -38,6 +39,12 @@ public final class UnifiedPushReceiver extends BroadcastReceiver {
         if (expectedToken.isEmpty() || !expectedToken.equals(incomingToken)) {
             return;
         }
+        if (Build.VERSION.SDK_INT >= 34 && !distributorPkg.isEmpty()) {
+            String sender = Api34SenderHelper.sentFromPackage(this);
+            if (sender != null && !sender.equals(distributorPkg)) {
+                return;
+            }
+        }
 
         String msgId = intent.getStringExtra(UnifiedPushClient.EXTRA_MESSAGE_ID);
 
@@ -56,15 +63,13 @@ public final class UnifiedPushReceiver extends BroadcastReceiver {
         }
 
         if (UnifiedPushClient.ACTION_UNREGISTERED.equals(action)) {
-            String nextDistributor = intent.getStringExtra(UnifiedPushClient.EXTRA_USE_DISTRIBUTOR);
+            // Never silently switch to EXTRA_USE_DISTRIBUTOR without explicit user consent.
             UnifiedPushStore.clearRegistration(context);
-            if (nextDistributor != null && !nextDistributor.trim().isEmpty()
-                    && !nextDistributor.trim().equals(distributorPkg)) {
-                try {
-                    UnifiedPushClient.register(context, nextDistributor.trim());
-                } catch (Exception ignored) {
-                    UnifiedPushStore.setLastStatus(context, "Unregistered by distributor");
-                }
+            String nextDistributor = intent.getStringExtra(UnifiedPushClient.EXTRA_USE_DISTRIBUTOR);
+            if (nextDistributor != null && !nextDistributor.trim().isEmpty()) {
+                UnifiedPushStore.setLastStatus(
+                        context,
+                        "Unregistered — open Permissions to approve a new distributor");
             } else {
                 UnifiedPushStore.setLastStatus(context, "Unregistered by distributor");
             }
@@ -76,7 +81,9 @@ public final class UnifiedPushReceiver extends BroadcastReceiver {
                 return;
             }
             String reason = intent.getStringExtra(UnifiedPushClient.EXTRA_REASON);
-            String safeReason = (reason == null || reason.isEmpty()) ? "UNKNOWN" : reason;
+            String safeReason = (reason == null || reason.isEmpty())
+                    ? "UNKNOWN"
+                    : UnifiedPushStore.sanitizeStatus(reason);
             // Per AND_3.1.0, rotate token before retrying after registration failure.
             UnifiedPushStore.setEndpoint(context, "");
             UnifiedPushStore.setConnectionToken(context, UUID.randomUUID().toString());
@@ -96,11 +103,13 @@ public final class UnifiedPushReceiver extends BroadcastReceiver {
             byte[] payload = intent.getByteArrayExtra(UnifiedPushClient.EXTRA_BYTES_MESSAGE);
             String secret = UnifiedPushStore.getOrCreateSecret(context);
             long nowMs = System.currentTimeMillis();
+            UnifiedPushStore.ensureReplayCacheLoaded(context, nowMs);
             WakeProtocol.KnockPayload knock = WakeProtocol.verifyKnock(
                     payload, secret, nowMs, UnifiedPushStore.REPLAY_CACHE);
             if (knock == null) {
                 return;
             }
+            UnifiedPushStore.persistReplayCache(context, nowMs);
             UnifiedPushStore.recordWake(context, nowMs);
             UnifiedPushStore.setLastStatus(context, "Woken by " + knock.fromId);
             handleValidWake(context, knock);
@@ -129,12 +138,12 @@ public final class UnifiedPushReceiver extends BroadcastReceiver {
 
         boolean needsUserTap = !"none".equals(knock.media) || !started;
         if (needsUserTap) {
-            postWakeNotification(context, knock, started);
+            postWakeNotification(context, knock.fromId, knock.media, started);
         }
     }
 
-    private static void postWakeNotification(
-            Context context, WakeProtocol.KnockPayload knock, boolean serviceStarted) {
+    public static void postWakeNotification(
+            Context context, String fromId, String media, boolean serviceStarted) {
         NotificationManager nm = context.getSystemService(NotificationManager.class);
         if (nm == null) return;
         if (Build.VERSION.SDK_INT >= 26) {
@@ -143,10 +152,13 @@ public final class UnifiedPushReceiver extends BroadcastReceiver {
                     "Incoming wake requests",
                     NotificationManager.IMPORTANCE_HIGH));
         }
+        String safeFrom = UnifiedPushStore.sanitizeStatus(fromId);
+        if (safeFrom.isEmpty()) safeFrom = "Peer";
+        String safeMedia = WakeProtocol.normalizeMedia(media);
         String label;
-        if ("camera".equals(knock.media)) label = "requests camera — tap to open";
-        else if ("mic".equals(knock.media)) label = "requests microphone — tap to open";
-        else if ("screen".equals(knock.media)) label = "requests screen share — tap to open";
+        if ("camera".equals(safeMedia)) label = "requests camera — tap to open";
+        else if ("mic".equals(safeMedia)) label = "requests microphone — tap to open";
+        else if ("screen".equals(safeMedia)) label = "requests screen share — tap to open";
         else label = serviceStarted
                 ? "is connecting — tap to view"
                 : "wants to connect — tap to open Hive";
@@ -162,7 +174,7 @@ public final class UnifiedPushReceiver extends BroadcastReceiver {
         Notification.Builder b = Build.VERSION.SDK_INT >= 26
                 ? new Notification.Builder(context, WAKE_CHANNEL)
                 : new Notification.Builder(context);
-        b.setContentTitle("Hive Wake • " + knock.fromId)
+        b.setContentTitle("Hive Wake • " + safeFrom)
                 .setContentText(label)
                 .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
                 .setAutoCancel(true)
@@ -170,5 +182,12 @@ public final class UnifiedPushReceiver extends BroadcastReceiver {
         try {
             nm.notify(WAKE_NOTIFICATION_ID, b.build());
         } catch (Exception ignored) {}
+    }
+
+    @TargetApi(34)
+    private static final class Api34SenderHelper {
+        static String sentFromPackage(BroadcastReceiver receiver) {
+            return receiver.getSentFromPackage();
+        }
     }
 }

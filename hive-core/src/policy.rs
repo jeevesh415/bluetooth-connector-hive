@@ -259,11 +259,19 @@ impl PolicyWeights {
     /// Symmetric per-tensor INT8 quantization (16.3 KB footprint).
     pub fn quantize_i8(&self) -> (Vec<i8>, f32) {
         let flat = self.to_flat();
-        let max_abs = flat.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-        let scale = if max_abs > 1e-12 { max_abs / 127.0 } else { 1.0 };
+        let max_abs = flat.iter().fold(0.0f32, |m, &v| {
+            if v.is_finite() { m.max(v.abs()) } else { m }
+        });
+        let scale = if max_abs > 1e-12 && max_abs.is_finite() { max_abs / 127.0 } else { 1.0 };
         let q = flat
             .iter()
-            .map(|&v| (v / scale).round().clamp(-127.0, 127.0) as i8)
+            .map(|&v| {
+                if v.is_finite() {
+                    (v / scale).round().clamp(-127.0, 127.0) as i8
+                } else {
+                    0
+                }
+            })
             .collect();
         (q, scale)
     }
@@ -454,8 +462,9 @@ pub fn forward_raw(
         for i in 0..HIDDEN_DIM {
             sn += weights.w_n_h[j][i] * (r[i] * h_prev[i]);
         }
-        let n = sn.tanh();
-        h_next[j] = (1.0 - z[j]) * n + z[j] * h_prev[j];
+        let n = if sn.is_finite() { sn.tanh() } else { 0.0 };
+        let hn = (1.0 - z[j]) * n + z[j] * h_prev[j];
+        h_next[j] = if hn.is_finite() { hn } else { 0.0 };
     }
     state.h = h_next;
 
@@ -465,7 +474,7 @@ pub fn forward_raw(
         for i in 0..HIDDEN_DIM {
             s += weights.w_mlp1[j][i] * h_next[i];
         }
-        mlp1[j] = s.tanh();
+        mlp1[j] = if s.is_finite() { s.tanh() } else { 0.0 };
     }
 
     let mut out = [0.0f32; OUTPUT_DIM];
@@ -514,8 +523,9 @@ pub fn forward_cached(
         for i in 0..HIDDEN_DIM {
             sn += weights.w_n_h[j][i] * (r[i] * h_prev[i]);
         }
-        n[j] = sn.tanh();
-        h_next[j] = (1.0 - z[j]) * n[j] + z[j] * h_prev[j];
+        n[j] = if sn.is_finite() { sn.tanh() } else { 0.0 };
+        let hn = (1.0 - z[j]) * n[j] + z[j] * h_prev[j];
+        h_next[j] = if hn.is_finite() { hn } else { 0.0 };
     }
     state.h = h_next;
 

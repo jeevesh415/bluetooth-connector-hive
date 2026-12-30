@@ -14,27 +14,31 @@ import com.jeevesh415.blutoothconnector.coordinator.CoordinatorTypes.TelemetrySn
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongSupplier;
 
 /**
  * Persistent per-peer telemetry aggregator owned by {@code ConnectionService}.
  *
  * Emits immutable {@link TelemetrySnapshot} frames matching {@code coordinator-abi-v1}
- * without blocking socket TX/RX threads.
+ * without blocking socket TX/RX threads. Uses a monotonic clock so NTP jumps cannot
+ * trigger false blackouts or mask stale links.
  */
 public final class HiveTelemetryHub {
     private static final class LinkState {
-        volatile boolean up;
-        volatile Float rttMs;
-        volatile Float jitterMs;
-        volatile Float lossRate;
-        volatile Float throughputBps;
-        volatile Float rssiDbm;
-        volatile Float queueUtil;
-        volatile float failureEwma;
-        volatile long lastAckMs;
+        boolean up;
+        Float rttMs;
+        Float jitterMs;
+        Float lossRate;
+        Float throughputBps;
+        Float rssiDbm;
+        Float queueUtil;
+        float failureEwma;
+        long lastAckMonoMs;
+        boolean hasAck;
     }
 
     private final Context context;
+    private final LongSupplier monoClockMs;
     private final Map<String, LinkState[]> peers = new ConcurrentHashMap<>();
     private volatile boolean videoActive;
     private volatile float bulkBacklogNorm;
@@ -42,7 +46,12 @@ public final class HiveTelemetryHub {
     private volatile float clockSkewMs;
 
     public HiveTelemetryHub(Context context) {
+        this(context, () -> System.nanoTime() / 1_000_000L);
+    }
+
+    HiveTelemetryHub(Context context, LongSupplier monoClockMs) {
         this.context = context == null ? null : context.getApplicationContext();
+        this.monoClockMs = monoClockMs;
     }
 
     private LinkState[] peerLinks(String peerAddress) {
@@ -57,52 +66,84 @@ public final class HiveTelemetryHub {
     public void markLinkUp(String peerAddress, LinkSlot slot, boolean up) {
         if (slot == null) return;
         LinkState s = peerLinks(peerAddress)[slot.index];
-        s.up = up;
-        if (up && s.lastAckMs == 0L) {
-            s.lastAckMs = System.currentTimeMillis();
+        synchronized (s) {
+            s.up = up;
+            if (up) {
+                if (!s.hasAck) {
+                    s.lastAckMonoMs = monoClockMs.getAsLong();
+                    s.hasAck = true;
+                }
+            } else {
+                s.rttMs = null;
+                s.jitterMs = null;
+                s.lossRate = null;
+                s.throughputBps = null;
+                s.rssiDbm = null;
+                s.queueUtil = null;
+                s.failureEwma = 0f;
+                s.lastAckMonoMs = 0L;
+                s.hasAck = false;
+            }
         }
     }
 
     public void observeRtt(String peerAddress, LinkSlot slot, double rttMs, double jitterMs) {
         if (slot == null || !Double.isFinite(rttMs) || rttMs < 0.0) return;
         LinkState s = peerLinks(peerAddress)[slot.index];
-        s.up = true;
-        s.rttMs = (float) rttMs;
-        if (Double.isFinite(jitterMs) && jitterMs >= 0.0) {
-            s.jitterMs = (float) jitterMs;
+        synchronized (s) {
+            s.up = true;
+            s.rttMs = clampFloat(rttMs);
+            if (Double.isFinite(jitterMs) && jitterMs >= 0.0) {
+                s.jitterMs = clampFloat(jitterMs);
+            }
+            s.failureEwma *= 0.70f;
+            s.lastAckMonoMs = monoClockMs.getAsLong();
+            s.hasAck = true;
         }
-        s.failureEwma *= 0.70f;
-        s.lastAckMs = System.currentTimeMillis();
     }
 
     public void observeThroughput(String peerAddress, LinkSlot slot, double bytesPerSec) {
         if (slot == null || !Double.isFinite(bytesPerSec) || bytesPerSec <= 0.0) return;
         LinkState s = peerLinks(peerAddress)[slot.index];
-        s.up = true;
-        s.throughputBps = (float) (bytesPerSec * 8.0);
-        s.failureEwma *= 0.75f;
-        s.lastAckMs = System.currentTimeMillis();
+        synchronized (s) {
+            s.up = true;
+            s.throughputBps = clampFloat(bytesPerSec * 8.0);
+            s.failureEwma *= 0.75f;
+            s.lastAckMonoMs = monoClockMs.getAsLong();
+            s.hasAck = true;
+        }
     }
 
     public void observeRssi(String peerAddress, LinkSlot slot, float rssiDbm) {
         if (slot == null || !Float.isFinite(rssiDbm)) return;
-        peerLinks(peerAddress)[slot.index].rssiDbm = rssiDbm;
+        LinkState s = peerLinks(peerAddress)[slot.index];
+        synchronized (s) {
+            s.rssiDbm = rssiDbm;
+        }
     }
 
     public void observeLoss(String peerAddress, LinkSlot slot, float lossRate) {
         if (slot == null || !Float.isFinite(lossRate)) return;
-        peerLinks(peerAddress)[slot.index].lossRate = Math.max(0f, Math.min(1f, lossRate));
+        LinkState s = peerLinks(peerAddress)[slot.index];
+        synchronized (s) {
+            s.lossRate = Math.max(0f, Math.min(1f, lossRate));
+        }
     }
 
     public void observeQueueUtil(String peerAddress, LinkSlot slot, float queueUtil) {
         if (slot == null || !Float.isFinite(queueUtil)) return;
-        peerLinks(peerAddress)[slot.index].queueUtil = Math.max(0f, Math.min(1f, queueUtil));
+        LinkState s = peerLinks(peerAddress)[slot.index];
+        synchronized (s) {
+            s.queueUtil = Math.max(0f, Math.min(1f, queueUtil));
+        }
     }
 
     public void observeFailure(String peerAddress, LinkSlot slot) {
         if (slot == null) return;
         LinkState s = peerLinks(peerAddress)[slot.index];
-        s.failureEwma = Math.min(1.0f, 0.35f + 0.65f * s.failureEwma);
+        synchronized (s) {
+            s.failureEwma = Math.min(1.0f, 0.35f + 0.65f * s.failureEwma);
+        }
     }
 
     public void setVideoActive(boolean active) {
@@ -126,7 +167,8 @@ public final class HiveTelemetryHub {
     }
 
     public TelemetrySnapshot snapshot(String peerAddress) {
-        long now = System.currentTimeMillis();
+        long nowWall = System.currentTimeMillis();
+        long nowMono = monoClockMs.getAsLong();
         LinkState[] state = peerLinks(peerAddress);
         LinkObservation[] obs = new LinkObservation[CoordinatorTypes.NUM_LINKS];
         int missingSlots = 0;
@@ -134,23 +176,25 @@ public final class HiveTelemetryHub {
 
         for (int i = 0; i < CoordinatorTypes.NUM_LINKS; i++) {
             LinkState s = state[i];
-            if (s.rttMs == null) missingSlots++;
-            if (s.jitterMs == null) missingSlots++;
-            if (s.lossRate == null) missingSlots++;
-            if (s.throughputBps == null) missingSlots++;
-            if (s.rssiDbm == null) missingSlots++;
-            if (s.queueUtil == null) missingSlots++;
-            float ageMs = s.lastAckMs == 0L ? 0f : Math.max(0f, now - s.lastAckMs);
-            obs[i] = new LinkObservation(
-                    s.up,
-                    s.rttMs,
-                    s.jitterMs,
-                    s.lossRate,
-                    s.throughputBps,
-                    s.rssiDbm,
-                    s.queueUtil,
-                    s.failureEwma,
-                    ageMs);
+            synchronized (s) {
+                if (s.rttMs == null) missingSlots++;
+                if (s.jitterMs == null) missingSlots++;
+                if (s.lossRate == null) missingSlots++;
+                if (s.throughputBps == null) missingSlots++;
+                if (s.rssiDbm == null) missingSlots++;
+                if (s.queueUtil == null) missingSlots++;
+                float ageMs = !s.hasAck ? 0f : Math.max(0f, nowMono - s.lastAckMonoMs);
+                obs[i] = new LinkObservation(
+                        s.up,
+                        s.rttMs,
+                        s.jitterMs,
+                        s.lossRate,
+                        s.throughputBps,
+                        s.rssiDbm,
+                        s.queueUtil,
+                        s.failureEwma,
+                        ageMs);
+            }
         }
 
         GlobalObservation global = new GlobalObservation(
@@ -162,7 +206,13 @@ public final class HiveTelemetryHub {
                 controlUrgency,
                 missingSlots / (float) totalSlots,
                 clockSkewMs);
-        return new TelemetrySnapshot(now, obs, global);
+        return new TelemetrySnapshot(nowWall, obs, global);
+    }
+
+    private static float clampFloat(double value) {
+        if (value >= Float.MAX_VALUE) return Float.MAX_VALUE;
+        if (value <= 0.0) return 0f;
+        return (float) value;
     }
 
     private boolean readScreenOn() {

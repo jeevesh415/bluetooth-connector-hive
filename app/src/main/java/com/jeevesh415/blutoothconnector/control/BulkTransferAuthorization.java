@@ -31,9 +31,11 @@ public final class BulkTransferAuthorization {
         if (context == null || !validAddress(peerAddress)) {
             throw new IllegalArgumentException("Invalid peer address");
         }
-        prefs(context).edit()
+        if (!prefs(context).edit()
                 .putBoolean(KEY_PREFIX + fingerprint(peerAddress), value)
-                .commit();
+                .commit()) {
+            throw new IllegalStateException("Could not persist bulk transfer authorization");
+        }
     }
 
     private static SharedPreferences prefs(Context context) {
@@ -44,7 +46,8 @@ public final class BulkTransferAuthorization {
     private static String fingerprint(String peerAddress) {
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256")
-                    .digest(peerAddress.trim().toUpperCase(Locale.US)
+                    .digest(com.jeevesh415.blutoothconnector.security.SessionAuthenticator
+                            .canonicalAddressKey(peerAddress)
                             .getBytes(StandardCharsets.UTF_8));
             StringBuilder out = new StringBuilder(digest.length * 2);
             for (byte b : digest) {

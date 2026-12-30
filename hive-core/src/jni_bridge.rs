@@ -5,7 +5,7 @@
 
 use core::ffi::c_void;
 
-use crate::math::{optimal_inflight_window, recommended_fec_parity};
+use crate::math::{optimal_inflight_window_f64, recommended_fec_parity};
 use crate::photon::{fspl_db, photon_energy_ev, shannon_capacity_bps};
 
 #[no_mangle]
@@ -23,8 +23,7 @@ pub extern "system" fn Java_com_jeevesh415_blutoothconnector_hive_HiveCoreBridge
     }
     let min_w = min_window.max(1) as usize;
     let max_w = max_window.max(min_window.max(1)) as usize;
-    let chunk = usize::try_from(chunk_bytes).unwrap_or(usize::MAX);
-    optimal_inflight_window(throughput_bytes_per_sec, rtt_ms, chunk, min_w, max_w) as i32
+    optimal_inflight_window_f64(throughput_bytes_per_sec, rtt_ms, chunk_bytes as f64, min_w, max_w) as i32
 }
 
 #[no_mangle]

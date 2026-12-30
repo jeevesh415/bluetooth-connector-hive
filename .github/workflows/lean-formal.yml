@@ -40,9 +40,6 @@ jobs:
       - name: Type-check formal proof
         run: lean formal/BlutoothConnectorFormalProof.lean
 
-      - name: Build formal proof module
-        run: cd formal && lean -o BlutoothConnectorFormalProof.olean BlutoothConnectorFormalProof.lean
-
       - name: Type-check concrete refinement
         run: |
           tail -n +2 formal/BlutoothConnectorRefinement.lean > "$RUNNER_TEMP/refinement_body.lean"

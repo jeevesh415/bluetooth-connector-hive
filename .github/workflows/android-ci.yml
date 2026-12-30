@@ -36,24 +36,44 @@ jobs:
         run: yes | sdkmanager --licenses >/dev/null || true
 
       - name: Install Android SDK packages
-        run: sdkmanager --channel=1 "platforms;android-36" "build-tools;36.0.0"
+        run: sdkmanager --channel=0 "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
 
-      - name: Install Gradle
-        uses: gradle/actions/setup-gradle@v6
+      - name: Install Rust toolchain with Android targets
+        uses: dtolnay/rust-toolchain@stable
         with:
-          gradle-version: '9.7.1'
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Build native Rust libhive_core.so for Android ABIs
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK="$ANDROID_HOME/ndk/28.2.13676358"
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android29-clang"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$TOOLCHAIN/armv7a-linux-androideabi29-clang"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$TOOLCHAIN/x86_64-linux-android29-clang"
+          cargo build --release -p hive-core --target aarch64-linux-android
+          cargo build --release -p hive-core --target armv7-linux-androideabi
+          cargo build --release -p hive-core --target x86_64-linux-android
+          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a app/src/main/jniLibs/x86_64
+          cp target/aarch64-linux-android/release/libhive_core.so app/src/main/jniLibs/arm64-v8a/libhive_core.so
+          cp target/armv7-linux-androideabi/release/libhive_core.so app/src/main/jniLibs/armeabi-v7a/libhive_core.so
+          cp target/x86_64-linux-android/release/libhive_core.so app/src/main/jniLibs/x86_64/libhive_core.so
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Unit tests
-        run: gradle --no-daemon testDebugUnitTest
+        run: ./gradlew --no-daemon testDebugUnitTest
 
       - name: Android lint
-        run: gradle --no-daemon lintDebug
+        run: ./gradlew --no-daemon lintDebug
 
       - name: Debug build
-        run: gradle --no-daemon assembleDebug
+        run: ./gradlew --no-daemon assembleDebug
 
       # Validate the release variant's source/manifest/resource pipeline without
       # requiring or exposing the private signing key. Publication uses the
       # separately configured, persistent signing key in apk-artifact.yml.
       - name: Release variant build validation
-        run: gradle --no-daemon assembleRelease
+        run: ./gradlew --no-daemon assembleRelease

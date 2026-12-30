@@ -25,6 +25,7 @@ public final class PermissionsPrefs {
     public static final String PERM_BLUETOOTH_ADVERTISE = "android.permission.BLUETOOTH_ADVERTISE";
     public static final String PERM_NEARBY_WIFI = "android.permission.NEARBY_WIFI_DEVICES";
     public static final String PERM_FINE_LOCATION = "android.permission.ACCESS_FINE_LOCATION";
+    public static final String PERM_COARSE_LOCATION = "android.permission.ACCESS_COARSE_LOCATION";
     public static final String PERM_POST_NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS";
     public static final String PERM_CAMERA = "android.permission.CAMERA";
     public static final String PERM_RECORD_AUDIO = "android.permission.RECORD_AUDIO";
@@ -38,7 +39,9 @@ public final class PermissionsPrefs {
 
     public static void setSetupCompleted(Context context, boolean completed) {
         if (context == null) return;
-        prefs(context).edit().putBoolean(KEY_SETUP_COMPLETED, completed).commit();
+        if (!prefs(context).edit().putBoolean(KEY_SETUP_COMPLETED, completed).commit()) {
+            throw new IllegalStateException("Could not persist setup_completed");
+        }
     }
 
     public static boolean isStandbyEnabled(Context context) {
@@ -48,7 +51,9 @@ public final class PermissionsPrefs {
 
     public static void setStandbyEnabled(Context context, boolean enabled) {
         if (context == null) return;
-        prefs(context).edit().putBoolean(KEY_STANDBY_ENABLED, enabled).commit();
+        if (!prefs(context).edit().putBoolean(KEY_STANDBY_ENABLED, enabled).commit()) {
+            throw new IllegalStateException("Could not persist standby_enabled");
+        }
     }
 
     private static SharedPreferences prefs(Context context) {
@@ -71,11 +76,14 @@ public final class PermissionsPrefs {
         }
 
         public static List<String> nearbyWifiPermissions(int sdkInt) {
-            List<String> list = new ArrayList<>(1);
+            List<String> list = new ArrayList<>(2);
             if (sdkInt >= 33) {
                 list.add(PERM_NEARBY_WIFI);
             } else {
                 list.add(PERM_FINE_LOCATION);
+                if (sdkInt >= 31) {
+                    list.add(PERM_COARSE_LOCATION);
+                }
             }
             return list;
         }

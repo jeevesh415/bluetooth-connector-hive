@@ -10,20 +10,27 @@
 //! - Rotating single-use refresh tokens and constant-time digest verification.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hive_core::crypto::{ct_eq, random_bytes_32, sha256};
 
+use crate::json::quote_str;
+
 const AUTH_CODE_TTL: Duration = Duration::from_secs(120);
+const CONSENT_TTL: Duration = Duration::from_secs(120);
 const ACCESS_TOKEN_TTL: Duration = Duration::from_secs(3600);
 const REFRESH_TOKEN_TTL: Duration = Duration::from_secs(86400);
+const HTTP_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024;
 const MAX_PENDING_CODES: usize = 64;
+const MAX_PENDING_CONSENTS: usize = 64;
 const MAX_ACTIVE_TOKENS: usize = 128;
+const MAX_CLIENTS: usize = 32;
 
 const B64URL: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -63,22 +70,132 @@ pub fn is_valid_code_verifier(v: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
 }
 
+/// Validate RFC 7636 S256 challenge syntax (exact 43 unpadded base64url chars).
+pub fn is_valid_s256_challenge(c: &str) -> bool {
+    c.len() == 43
+        && c.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 /// Compute `BASE64URL(SHA256(ASCII(code_verifier)))` (RFC 7636 S256).
 pub fn pkce_s256_challenge(verifier: &str) -> String {
     let digest = sha256(verifier.as_bytes());
     base64url_encode(&digest)
 }
 
-/// Validate redirect URI is a loopback HTTP URI (RFC 8252 §7.3).
+fn is_valid_client_id(client_id: &str) -> bool {
+    !client_id.is_empty()
+        && client_id.len() <= 64
+        && client_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn normalize_scope(scope: &str) -> Result<String, &'static str> {
+    let trimmed = scope.trim();
+    if trimmed.is_empty() {
+        return Ok("hive:read".to_string());
+    }
+    let mut has_read = false;
+    let mut has_control = false;
+    for tok in trimmed.split_whitespace() {
+        match tok {
+            "hive:read" => has_read = true,
+            "hive:control" => has_control = true,
+            _ => return Err("invalid_scope"),
+        }
+    }
+    let mut out = Vec::with_capacity(2);
+    if has_read {
+        out.push("hive:read");
+    }
+    if has_control {
+        out.push("hive:control");
+    }
+    Ok(out.join(" "))
+}
+
+/// Validate redirect URI is a strict loopback HTTP URI (RFC 8252 §7.3).
+/// Rejects control characters, fragments, userinfo (`@`), backslashes, whitespace, and non-numeric ports.
 pub fn is_allowed_redirect_uri(uri: &str) -> bool {
-    uri.starts_with("http://127.0.0.1:")
-        || uri.starts_with("http://[::1]:")
-        || uri.starts_with("http://localhost:")
+    if uri.is_empty() || uri.len() > 512 {
+        return false;
+    }
+    if uri
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'#' | b'\\' | b'@'))
+    {
+        return false;
+    }
+    let rest = if let Some(r) = uri.strip_prefix("http://127.0.0.1:") {
+        r
+    } else if let Some(r) = uri.strip_prefix("http://[::1]:") {
+        r
+    } else if let Some(r) = uri.strip_prefix("http://localhost:") {
+        r
+    } else {
+        return false;
+    };
+    let port_end = rest
+        .bytes()
+        .position(|b| matches!(b, b'/' | b'?'))
+        .unwrap_or(rest.len());
+    let port_str = &rest[..port_end];
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    port_str.parse::<u16>().map(|p| p > 0).unwrap_or(false)
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(hex_upper(b >> 4));
+            out.push(hex_upper(b & 0x0F));
+        }
+    }
+    out
+}
+
+fn hex_upper(v: u8) -> char {
+    match v {
+        0..=9 => (b'0' + v) as char,
+        _ => (b'A' + (v - 10)) as char,
+    }
+}
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn new_opaque_token() -> Result<String, &'static str> {
     let bytes = random_bytes_32().map_err(|_| "csprng_unavailable")?;
     Ok(base64url_encode(&bytes))
+}
+
+#[derive(Clone)]
+struct PendingConsent {
+    client_id: String,
+    redirect_uri: String,
+    scope: String,
+    code_challenge: String,
+    state: String,
+    expires_at: Instant,
 }
 
 #[derive(Clone)]
@@ -112,6 +229,7 @@ pub struct TokenPair {
 }
 
 pub struct PkceStore {
+    consents: HashMap<String, PendingConsent>,
     codes: HashMap<String, AuthCodeEntry>,
     access_tokens: HashMap<String, AccessTokenEntry>,
     refresh_tokens: HashMap<String, RefreshTokenEntry>,
@@ -126,6 +244,7 @@ impl Default for PkceStore {
 impl PkceStore {
     pub fn new() -> Self {
         Self {
+            consents: HashMap::new(),
             codes: HashMap::new(),
             access_tokens: HashMap::new(),
             refresh_tokens: HashMap::new(),
@@ -134,9 +253,60 @@ impl PkceStore {
 
     pub fn prune_expired(&mut self) {
         let now = Instant::now();
+        self.consents.retain(|_, v| v.expires_at > now);
         self.codes.retain(|_, v| v.expires_at > now);
         self.access_tokens.retain(|_, v| v.expires_at > now);
         self.refresh_tokens.retain(|_, v| v.expires_at > now);
+    }
+
+    fn create_consent(
+        &mut self,
+        client_id: &str,
+        redirect_uri: &str,
+        scope: &str,
+        code_challenge: &str,
+        code_challenge_method: &str,
+        state: &str,
+    ) -> Result<(String, String), &'static str> {
+        self.prune_expired();
+        if !is_valid_client_id(client_id) {
+            return Err("invalid_client");
+        }
+        if !is_allowed_redirect_uri(redirect_uri) {
+            return Err("invalid_redirect_uri");
+        }
+        if code_challenge_method != "S256" || !is_valid_s256_challenge(code_challenge) {
+            return Err("invalid_code_challenge");
+        }
+        if state.len() > 256 || state.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err("invalid_request");
+        }
+        let normalized_scope = normalize_scope(scope)?;
+        if self.consents.len() >= MAX_PENDING_CONSENTS {
+            return Err("temporarily_unavailable");
+        }
+        let consent_token = new_opaque_token()?;
+        self.consents.insert(
+            consent_token.clone(),
+            PendingConsent {
+                client_id: client_id.to_string(),
+                redirect_uri: redirect_uri.to_string(),
+                scope: normalized_scope.clone(),
+                code_challenge: code_challenge.to_string(),
+                state: state.to_string(),
+                expires_at: Instant::now() + CONSENT_TTL,
+            },
+        );
+        Ok((consent_token, normalized_scope))
+    }
+
+    fn consume_consent(&mut self, consent_token: &str) -> Option<PendingConsent> {
+        self.prune_expired();
+        let entry = self.consents.remove(consent_token)?;
+        if entry.expires_at <= Instant::now() {
+            return None;
+        }
+        Some(entry)
     }
 
     /// Issue a single-use authorization code bound to a PKCE `S256` challenge.
@@ -149,24 +319,20 @@ impl PkceStore {
         code_challenge_method: &str,
     ) -> Result<String, &'static str> {
         self.prune_expired();
-        if client_id.is_empty() || client_id.len() > 128 {
+        if !is_valid_client_id(client_id) {
             return Err("invalid_client");
         }
         if !is_allowed_redirect_uri(redirect_uri) {
             return Err("invalid_redirect_uri");
         }
-        if code_challenge_method != "S256" || !is_valid_code_verifier(code_challenge) {
+        if code_challenge_method != "S256" || !is_valid_s256_challenge(code_challenge) {
             return Err("invalid_code_challenge");
         }
+        let normalized_scope = normalize_scope(scope)?;
         if self.codes.len() >= MAX_PENDING_CODES {
             return Err("temporarily_unavailable");
         }
         let code = new_opaque_token()?;
-        let normalized_scope = if scope.trim().is_empty() {
-            "hive:read".to_string()
-        } else {
-            scope.trim().to_string()
-        };
         self.codes.insert(
             code.clone(),
             AuthCodeEntry {
@@ -191,7 +357,6 @@ impl PkceStore {
     ) -> Result<TokenPair, &'static str> {
         self.prune_expired();
         if !is_valid_code_verifier(code_verifier) {
-            // Still consume any matching pending code so brute force cannot retry.
             self.codes.remove(code);
             return Err("invalid_grant");
         }
@@ -231,11 +396,11 @@ impl PkceStore {
     }
 
     fn mint_tokens(&mut self, client_id: &str, scope: &str) -> Result<TokenPair, &'static str> {
-        if self.access_tokens.len() >= MAX_ACTIVE_TOKENS {
-            self.access_tokens.clear();
-        }
-        if self.refresh_tokens.len() >= MAX_ACTIVE_TOKENS {
-            self.refresh_tokens.clear();
+        self.prune_expired();
+        if self.access_tokens.len() >= MAX_ACTIVE_TOKENS
+            || self.refresh_tokens.len() >= MAX_ACTIVE_TOKENS
+        {
+            return Err("temporarily_unavailable");
         }
         let access_token = new_opaque_token()?;
         let refresh_token = new_opaque_token()?;
@@ -306,6 +471,7 @@ impl PkceStore {
     }
 
     pub fn revoke_all(&mut self) {
+        self.consents.clear();
         self.codes.clear();
         self.access_tokens.clear();
         self.refresh_tokens.clear();
@@ -373,37 +539,150 @@ fn parse_form(input: &str) -> HashMap<String, String> {
 
 fn is_loopback_host_header(host: &str) -> bool {
     let h = host.trim().to_ascii_lowercase();
-    h == "localhost"
-        || h.starts_with("localhost:")
-        || h == "127.0.0.1"
-        || h.starts_with("127.0.0.1:")
-        || h == "[::1]"
-        || h.starts_with("[::1]:")
+    if matches!(h.as_str(), "localhost" | "127.0.0.1" | "[::1]") {
+        return true;
+    }
+    let port_part = if let Some(p) = h.strip_prefix("localhost:") {
+        p
+    } else if let Some(p) = h.strip_prefix("127.0.0.1:") {
+        p
+    } else if let Some(p) = h.strip_prefix("[::1]:") {
+        p
+    } else {
+        return false;
+    };
+    !port_part.is_empty()
+        && port_part.bytes().all(|b| b.is_ascii_digit())
+        && port_part.parse::<u16>().map(|p| p > 0).unwrap_or(false)
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    if origin.trim().eq_ignore_ascii_case("null") {
+        return false;
+    }
+    origin
+        .trim()
+        .strip_prefix("http://")
+        .map(is_loopback_host_header)
+        .unwrap_or(false)
+}
+
+fn read_bounded_http_line(
+    stream: &mut TcpStream,
+    max_len: usize,
+    deadline: Instant,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "http deadline exceeded",
+            ));
+        }
+        let _ = stream.set_read_timeout(Some(deadline.duration_since(now)));
+        match stream.read(&mut byte) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            Ok(_) => {
+                if buf.len() >= max_len {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "header line too large",
+                    ));
+                }
+                buf.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid utf8 header"))
+}
+
+fn read_exact_deadline(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> std::io::Result<()> {
+    let mut off = 0usize;
+    while off < buf.len() {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "http body deadline exceeded",
+            ));
+        }
+        let _ = stream.set_read_timeout(Some(deadline.duration_since(now)));
+        match stream.read(&mut buf[off..]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated body",
+                ));
+            }
+            Ok(n) => off += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn write_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
     let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nPragma: no-cache\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nPragma: no-cache\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
 }
 
-fn handle_oauth_conn(mut stream: TcpStream, store: &Arc<Mutex<PkceStore>>, issuer: &str) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let mut reader = BufReader::new(match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    });
-
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).unwrap_or(0) == 0
-        || request_line.len() > MAX_HTTP_HEADER_BYTES
-    {
+fn write_redirect(stream: &mut TcpStream, redirect_uri: &str, params: &[(&str, &str)]) {
+    let sep = if redirect_uri.contains('?') { '&' } else { '?' };
+    let mut location = String::from(redirect_uri);
+    for (idx, (k, v)) in params.iter().enumerate() {
+        location.push(if idx == 0 { sep } else { '&' });
+        location.push_str(k);
+        location.push('=');
+        location.push_str(&percent_encode(v));
+    }
+    if location.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        write_http(
+            stream,
+            "400 Bad Request",
+            "application/json",
+            r#"{"error":"invalid_redirect_uri"}"#,
+        );
         return;
     }
+    let resp = format!(
+        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nCache-Control: no-store\r\nPragma: no-cache\r\nConnection: close\r\n\r\n"
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn handle_oauth_conn(mut stream: TcpStream, store: &Arc<Mutex<PkceStore>>, issuer: &str) {
+    let deadline = Instant::now() + HTTP_DEADLINE;
+    let _ = stream.set_write_timeout(Some(HTTP_DEADLINE));
+
+    let request_line = match read_bounded_http_line(&mut stream, MAX_HTTP_HEADER_BYTES, deadline) {
+        Ok(Some(l)) => l,
+        _ => return,
+    };
     let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
     if parts.len() != 3 {
         write_http(&mut stream, "400 Bad Request", "application/json", r#"{"error":"invalid_request"}"#);
@@ -414,26 +693,53 @@ fn handle_oauth_conn(mut stream: TcpStream, store: &Arc<Mutex<PkceStore>>, issue
 
     let mut total_hdr = request_line.len();
     let mut host_ok = false;
+    let mut seen_host = false;
+    let mut origin_ok = true;
     let mut content_len = 0usize;
+    let mut seen_content_len = false;
     loop {
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => return,
-            Ok(n) => {
-                total_hdr += n;
-                if total_hdr > MAX_HTTP_HEADER_BYTES {
-                    write_http(&mut stream, "431 Request Header Fields Too Large", "application/json", r#"{"error":"invalid_request"}"#);
+        let rem = MAX_HTTP_HEADER_BYTES.saturating_sub(total_hdr);
+        if rem == 0 {
+            write_http(&mut stream, "431 Request Header Fields Too Large", "application/json", r#"{"error":"invalid_request"}"#);
+            return;
+        }
+        let line = match read_bounded_http_line(&mut stream, rem, deadline) {
+            Ok(Some(l)) => l,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                write_http(&mut stream, "431 Request Header Fields Too Large", "application/json", r#"{"error":"invalid_request"}"#);
+                return;
+            }
+            _ => return,
+        };
+        total_hdr += line.len();
+        let t = line.trim();
+        if t.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            if k.eq_ignore_ascii_case("host") {
+                if seen_host {
+                    write_http(&mut stream, "400 Bad Request", "application/json", r#"{"error":"duplicate_host"}"#);
                     return;
                 }
-                let t = line.trim();
-                if t.is_empty() {
-                    break;
+                seen_host = true;
+                host_ok = is_loopback_host_header(v);
+            } else if k.eq_ignore_ascii_case("origin") {
+                origin_ok = is_loopback_origin(v);
+            } else if k.eq_ignore_ascii_case("transfer-encoding") {
+                write_http(&mut stream, "400 Bad Request", "application/json", r#"{"error":"transfer_encoding_unsupported"}"#);
+                return;
+            } else if k.eq_ignore_ascii_case("content-length") {
+                if seen_content_len {
+                    write_http(&mut stream, "400 Bad Request", "application/json", r#"{"error":"duplicate_content_length"}"#);
+                    return;
                 }
-                if let Some((k, v)) = t.split_once(':') {
-                    if k.eq_ignore_ascii_case("host") {
-                        host_ok = is_loopback_host_header(v);
-                    } else if k.eq_ignore_ascii_case("content-length") {
-                        content_len = v.trim().parse::<usize>().unwrap_or(MAX_HTTP_BODY_BYTES + 1);
+                seen_content_len = true;
+                match v.trim().parse::<usize>() {
+                    Ok(n) => content_len = n,
+                    Err(_) => {
+                        write_http(&mut stream, "400 Bad Request", "application/json", r#"{"error":"invalid_content_length"}"#);
+                        return;
                     }
                 }
             }
@@ -449,7 +755,7 @@ fn handle_oauth_conn(mut stream: TcpStream, store: &Arc<Mutex<PkceStore>>, issue
         return;
     }
     let mut body_buf = vec![0u8; content_len];
-    if content_len > 0 && reader.read_exact(&mut body_buf).is_err() {
+    if content_len > 0 && read_exact_deadline(&mut stream, &mut body_buf, deadline).is_err() {
         return;
     }
     let body = String::from_utf8_lossy(&body_buf);
@@ -457,8 +763,12 @@ fn handle_oauth_conn(mut stream: TcpStream, store: &Arc<Mutex<PkceStore>>, issue
 
     match (method, path) {
         ("GET", "/.well-known/oauth-authorization-server") => {
+            let iss = quote_str(issuer);
+            let auth_ep = quote_str(&format!("{issuer}/authorize"));
+            let tok_ep = quote_str(&format!("{issuer}/token"));
+            let rev_ep = quote_str(&format!("{issuer}/revoke"));
             let doc = format!(
-                "{{\"issuer\":\"{issuer}\",\"authorization_endpoint\":\"{issuer}/authorize\",\"token_endpoint\":\"{issuer}/token\",\"revocation_endpoint\":\"{issuer}/revoke\",\"response_types_supported\":[\"code\"],\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"],\"code_challenge_methods_supported\":[\"S256\"],\"scopes_supported\":[\"hive:read\",\"hive:control\"],\"token_endpoint_auth_methods_supported\":[\"none\"]}}"
+                "{{\"issuer\":{iss},\"authorization_endpoint\":{auth_ep},\"token_endpoint\":{tok_ep},\"revocation_endpoint\":{rev_ep},\"response_types_supported\":[\"code\"],\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"],\"code_challenge_methods_supported\":[\"S256\"],\"scopes_supported\":[\"hive:read\",\"hive:control\"],\"token_endpoint_auth_methods_supported\":[\"none\"]}}"
             );
             write_http(&mut stream, "200 OK", "application/json", &doc);
         }
@@ -474,28 +784,81 @@ fn handle_oauth_conn(mut stream: TcpStream, store: &Arc<Mutex<PkceStore>>, issue
             let challenge = q.get("code_challenge").map(String::as_str).unwrap_or("");
             let challenge_method = q.get("code_challenge_method").map(String::as_str).unwrap_or("");
             let state = q.get("state").map(String::as_str).unwrap_or("");
-            let code_res = store.lock().map_err(|_| "server_error").and_then(|mut s| {
-                s.issue_code(client_id, redirect_uri, scope, challenge, challenge_method)
+            let consent_res = store.lock().map_err(|_| "server_error").and_then(|mut s| {
+                s.create_consent(client_id, redirect_uri, scope, challenge, challenge_method, state)
             });
-            match code_res {
-                Ok(code) => {
-                    let sep = if redirect_uri.contains('?') { '&' } else { '?' };
-                    let location = if state.is_empty() {
-                        format!("{redirect_uri}{sep}code={code}")
-                    } else {
-                        format!("{redirect_uri}{sep}code={code}&state={state}")
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            match consent_res {
+                Ok((consent_token, normalized_scope)) => {
+                    let html = format!(
+                        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Authorize Hive MCP</title></head><body><h2>Authorize AI Client</h2><p>Client: <strong>{}</strong></p><p>Scope: <strong>{}</strong></p><p>Redirect: <code>{}</code></p><form method=\"POST\" action=\"/authorize\"><input type=\"hidden\" name=\"consent_token\" value=\"{}\"><button type=\"submit\" name=\"decision\" value=\"approve\">Approve</button> <button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button></form></body></html>",
+                        html_escape(client_id),
+                        html_escape(&normalized_scope),
+                        html_escape(redirect_uri),
+                        html_escape(&consent_token)
                     );
-                    let _ = stream.write_all(resp.as_bytes());
+                    write_http(&mut stream, "200 OK", "text/html; charset=utf-8", &html);
                 }
                 Err(err) => {
                     write_http(
                         &mut stream,
                         "400 Bad Request",
                         "application/json",
-                        &format!("{{\"error\":\"{err}\"}}"),
+                        &format!("{{\"error\":{}}}", quote_str(err)),
+                    );
+                }
+            }
+        }
+        ("POST", "/authorize") => {
+            if !origin_ok {
+                write_http(&mut stream, "403 Forbidden", "application/json", r#"{"error":"cross_origin_rejected"}"#);
+                return;
+            }
+            let form = parse_form(&body);
+            let consent_token = form.get("consent_token").map(String::as_str).unwrap_or("");
+            let decision = form.get("decision").map(String::as_str).unwrap_or("deny");
+            let outcome = store.lock().map_err(|_| "server_error").and_then(|mut s| {
+                let pending = s.consume_consent(consent_token).ok_or("invalid_grant")?;
+                if decision != "approve" {
+                    return Ok((pending.redirect_uri, pending.state, None));
+                }
+                let code = s.issue_code(
+                    &pending.client_id,
+                    &pending.redirect_uri,
+                    &pending.scope,
+                    &pending.code_challenge,
+                    "S256",
+                )?;
+                Ok((pending.redirect_uri, pending.state, Some(code)))
+            });
+            match outcome {
+                Ok((redirect_uri, state, Some(code))) => {
+                    if state.is_empty() {
+                        write_redirect(&mut stream, &redirect_uri, &[("code", &code)]);
+                    } else {
+                        write_redirect(
+                            &mut stream,
+                            &redirect_uri,
+                            &[("code", &code), ("state", &state)],
+                        );
+                    }
+                }
+                Ok((redirect_uri, state, None)) => {
+                    if state.is_empty() {
+                        write_redirect(&mut stream, &redirect_uri, &[("error", "access_denied")]);
+                    } else {
+                        write_redirect(
+                            &mut stream,
+                            &redirect_uri,
+                            &[("error", "access_denied"), ("state", &state)],
+                        );
+                    }
+                }
+                Err(err) => {
+                    write_http(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        &format!("{{\"error\":{}}}", quote_str(err)),
                     );
                 }
             }
@@ -520,8 +883,11 @@ fn handle_oauth_conn(mut stream: TcpStream, store: &Arc<Mutex<PkceStore>>, issue
             match result {
                 Ok(pair) => {
                     let doc = format!(
-                        "{{\"access_token\":\"{}\",\"token_type\":\"Bearer\",\"expires_in\":{},\"refresh_token\":\"{}\",\"scope\":\"{}\"}}",
-                        pair.access_token, pair.expires_in_sec, pair.refresh_token, pair.scope
+                        "{{\"access_token\":{},\"token_type\":\"Bearer\",\"expires_in\":{},\"refresh_token\":{},\"scope\":{}}}",
+                        quote_str(&pair.access_token),
+                        pair.expires_in_sec,
+                        quote_str(&pair.refresh_token),
+                        quote_str(&pair.scope)
                     );
                     write_http(&mut stream, "200 OK", "application/json", &doc);
                 }
@@ -530,7 +896,7 @@ fn handle_oauth_conn(mut stream: TcpStream, store: &Arc<Mutex<PkceStore>>, issue
                         &mut stream,
                         "400 Bad Request",
                         "application/json",
-                        &format!("{{\"error\":\"{err}\"}}"),
+                        &format!("{{\"error\":{}}}", quote_str(err)),
                     );
                 }
             }
@@ -545,6 +911,38 @@ fn handle_oauth_conn(mut stream: TcpStream, store: &Arc<Mutex<PkceStore>>, issue
         }
         _ => {
             write_http(&mut stream, "404 Not Found", "application/json", r#"{"error":"not_found"}"#);
+        }
+    }
+}
+
+struct ClientSlot {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_client(active: &Arc<AtomicUsize>) -> Option<ClientSlot> {
+    let mut current = active.load(Ordering::Acquire);
+    loop {
+        if current >= MAX_CLIENTS {
+            return None;
+        }
+        match active.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                return Some(ClientSlot {
+                    active: Arc::clone(active),
+                })
+            }
+            Err(observed) => current = observed,
         }
     }
 }
@@ -567,11 +965,18 @@ pub fn spawn_loopback_gateway(
     let listener = TcpListener::bind(parsed)?;
     let local = listener.local_addr()?;
     let issuer = format!("http://{local}");
+    let active_clients = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
+            let Some(slot) = try_acquire_client(&active_clients) else {
+                continue;
+            };
             let st = Arc::clone(&store);
             let iss = issuer.clone();
-            std::thread::spawn(move || handle_oauth_conn(conn, &st, &iss));
+            std::thread::spawn(move || {
+                let _slot = slot;
+                handle_oauth_conn(conn, &st, &iss);
+            });
         }
     });
     Ok(local)
@@ -583,11 +988,26 @@ mod tests {
 
     #[test]
     fn pkce_s256_matches_rfc7636_appendix_b_vector() {
-        // RFC 7636 Appendix B test vector.
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
         assert!(is_valid_code_verifier(verifier));
+        assert!(is_valid_s256_challenge(expected));
         assert_eq!(pkce_s256_challenge(verifier), expected);
+    }
+
+    #[test]
+    fn redirect_uri_and_host_validation_block_smuggling() {
+        assert!(is_allowed_redirect_uri("http://127.0.0.1:8080/cb"));
+        assert!(is_allowed_redirect_uri("http://[::1]:9000/oauth?x=1"));
+        assert!(is_allowed_redirect_uri("http://localhost:3000"));
+        assert!(!is_allowed_redirect_uri("http://127.0.0.1:8080@evil.com/cb"));
+        assert!(!is_allowed_redirect_uri("http://127.0.0.1:evil/cb"));
+        assert!(!is_allowed_redirect_uri("http://127.0.0.1:8080/cb#frag"));
+        assert!(!is_allowed_redirect_uri("http://127.0.0.1:8080/cb\r\nX-Inject: 1"));
+        assert!(!is_allowed_redirect_uri("http://localhost:0/cb"));
+        assert!(!is_loopback_host_header("localhost:evil"));
+        assert!(!is_loopback_host_header("127.0.0.1:80@evil.com"));
+        assert!(is_loopback_host_header("127.0.0.1:8080"));
     }
 
     #[test]
@@ -602,21 +1022,62 @@ mod tests {
             .exchange_code(&code, "ai-agent", "http://127.0.0.1:9999/cb", verifier)
             .unwrap();
         assert!(store.verify_access_token(&pair1.access_token, "hive:control"));
-        // Replay of authorization code must fail.
         assert_eq!(
             store.exchange_code(&code, "ai-agent", "http://127.0.0.1:9999/cb", verifier),
             Err("invalid_grant")
         );
-        // Refresh token rotates and invalidates old refresh token.
         let pair2 = store.exchange_refresh_token(&pair1.refresh_token, "ai-agent").unwrap();
         assert_ne!(pair1.refresh_token, pair2.refresh_token);
         assert_eq!(
             store.exchange_refresh_token(&pair1.refresh_token, "ai-agent"),
             Err("invalid_grant")
         );
-        // Revoke removes token immediately.
         assert!(store.revoke(&pair2.access_token));
         assert!(!store.verify_access_token(&pair2.access_token, "hive:control"));
+        // Reject unknown scopes and malformed challenge.
+        assert_eq!(
+            store.issue_code("ai-agent", "http://127.0.0.1:9999/cb", "admin", &challenge, "S256"),
+            Err("invalid_scope")
+        );
+        assert_eq!(
+            store.issue_code("ai-agent", "http://127.0.0.1:9999/cb", "hive:read", "short", "S256"),
+            Err("invalid_code_challenge")
+        );
+    }
+
+    #[test]
+    fn authorize_requires_post_consent_and_escapes_state_crlf() {
+        let store = Arc::new(Mutex::new(PkceStore::new()));
+        let addr = spawn_loopback_gateway("127.0.0.1:0", Arc::clone(&store)).unwrap();
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let challenge = pkce_s256_challenge(verifier);
+
+        // GET /authorize must render consent HTML, NOT auto-issue 302.
+        let mut s = TcpStream::connect(addr).unwrap();
+        let req = format!(
+            "GET /authorize?response_type=code&client_id=cli&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&scope=hive%3Aread&code_challenge={challenge}&code_challenge_method=S256&state=ok%20state HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "unexpected response: {resp}");
+        let marker = "name=\"consent_token\" value=\"";
+        let start = resp.find(marker).unwrap() + marker.len();
+        let end = resp[start..].find('"').unwrap() + start;
+        let consent_token = &resp[start..end];
+
+        // POST /authorize with approval returns 302 with percent-encoded state.
+        let body = format!("consent_token={consent_token}&decision=approve");
+        let mut s2 = TcpStream::connect(addr).unwrap();
+        let post = format!(
+            "POST /authorize HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s2.write_all(post.as_bytes()).unwrap();
+        let mut resp2 = String::new();
+        s2.read_to_string(&mut resp2).unwrap();
+        assert!(resp2.starts_with("HTTP/1.1 302 Found"), "unexpected POST response: {resp2}");
+        assert!(resp2.contains("state=ok%20state"), "state not percent-encoded: {resp2}");
     }
 
     #[test]

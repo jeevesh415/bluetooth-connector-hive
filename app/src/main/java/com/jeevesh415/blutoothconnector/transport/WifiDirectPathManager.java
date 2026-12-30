@@ -70,8 +70,17 @@ public final class WifiDirectPathManager implements AutoCloseable {
         channel = manager.initialize(
                 this.context,
                 Looper.getMainLooper(),
-                () -> notifyError(new IllegalStateException(
-                        "Wi-Fi Direct framework channel lost")));
+                () -> {
+                    synchronized (WifiDirectPathManager.this) {
+                        started = false;
+                    }
+                    clearCurrentPath();
+                    notifyError(new IllegalStateException(
+                            "Wi-Fi Direct framework channel lost"));
+                });
+        if (channel == null) {
+            throw new IllegalStateException("Wi-Fi Direct channel initialization failed");
+        }
     }
 
     private final android.os.Handler retryHandler = new android.os.Handler(Looper.getMainLooper());
@@ -94,11 +103,6 @@ public final class WifiDirectPathManager implements AutoCloseable {
             manager.addLocalService(
                     channel, localService, actionListener("addLocalService"));
 
-            serviceRequest = WifiP2pDnsSdServiceRequest.newInstance(
-                    null, SERVICE_TYPE);
-            manager.addServiceRequest(
-                    channel, serviceRequest, actionListener("addServiceRequest"));
-
             manager.setDnsSdResponseListeners(
                     channel,
                     (instanceName, registrationType, device) -> {
@@ -110,16 +114,44 @@ public final class WifiDirectPathManager implements AutoCloseable {
                         rememberPeer(device);
                     });
 
-            manager.discoverServices(
-                    channel, actionListener("discoverServices"));
+            serviceRequest = WifiP2pDnsSdServiceRequest.newInstance(
+                    null, SERVICE_TYPE);
+            manager.addServiceRequest(
+                    channel, serviceRequest, new WifiP2pManager.ActionListener() {
+                        @Override public void onSuccess() {
+                            if (closed) return;
+                            try {
+                                manager.discoverServices(channel, actionListener("discoverServices"));
+                            } catch (SecurityException | RuntimeException error) {
+                                notifyError(error);
+                            }
+                        }
+
+                        @Override public void onFailure(int reason) {
+                            if (!closed) {
+                                notifyError(new IllegalStateException(
+                                        "addServiceRequest failed: " + describeFailureReason(reason)));
+                            }
+                        }
+                    });
+
             manager.discoverPeers(
                     channel, actionListener("discoverPeers"));
 
             started = true;
         } catch (SecurityException denied) {
+            uninstallReceiver();
             notifyError(new SecurityException("Wi-Fi Direct permission not granted", denied));
         } catch (RuntimeException error) {
+            uninstallReceiver();
             notifyError(error);
+        }
+    }
+
+    private void uninstallReceiver() {
+        if (receiver != null) {
+            try { context.unregisterReceiver(receiver); } catch (Exception ignored) {}
+            receiver = null;
         }
     }
 
@@ -242,7 +274,9 @@ public final class WifiDirectPathManager implements AutoCloseable {
                 }
 
                 InetAddress owner = info.groupOwnerAddress;
-                String ipv4 = owner instanceof Inet4Address ? owner.getHostAddress() : null;
+                String ipv4 = (!info.isGroupOwner && owner instanceof Inet4Address)
+                        ? owner.getHostAddress()
+                        : null;
                 Network selected = null;
 
                 if (ipv4 != null) {
@@ -250,6 +284,16 @@ public final class WifiDirectPathManager implements AutoCloseable {
                         NetworkPathCatalog catalog = new NetworkPathCatalog(context);
                         for (NetworkPathCatalog.Path path : catalog.snapshot()) {
                             if ("wifi-direct".equals(path.kind) && path.canRouteTo(ipv4)) {
+                                selected = path.network;
+                                break;
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                } else if (info.isGroupOwner) {
+                    try {
+                        NetworkPathCatalog catalog = new NetworkPathCatalog(context);
+                        for (NetworkPathCatalog.Path path : catalog.snapshot()) {
+                            if ("wifi-direct".equals(path.kind)) {
                                 selected = path.network;
                                 break;
                             }
@@ -264,10 +308,12 @@ public final class WifiDirectPathManager implements AutoCloseable {
                 }
 
                 if (selected == null && ipv4 != null && attempt < MAX_NETWORK_RETRIES) {
-                    retryHandler.postDelayed(() -> requestConnectionInfo(attempt + 1), NETWORK_RETRY_DELAY_MS);
+                    retryHandler.postDelayed(() -> {
+                        if (!closed) requestConnectionInfo(attempt + 1);
+                    }, NETWORK_RETRY_DELAY_MS);
                 }
 
-                if (listener != null) {
+                if (listener != null && !closed) {
                     listener.onConnected(info, selected, ipv4);
                 }
             });

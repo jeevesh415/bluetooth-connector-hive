@@ -42,6 +42,9 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -76,99 +79,122 @@ public final class MainActivity extends Activity {
     private boolean discoveryRegistered;
     private HiveBeaconListener beaconListener;
     private boolean autoConnectAttempted;
-    private ConnectionService service;
-    private MultiDeviceManager peers;
-    private boolean bound;
+    private volatile ConnectionService service;
+    private volatile MultiDeviceManager peers;
+    private volatile boolean destroyed;
+    private boolean serviceBound;
     private boolean pendingWifiDirectStart;
     private boolean pendingWifiAwareStart;
+    private volatile long lastDeviceRefreshMs;
 
     private final MultiDeviceManager.Listener uiListener = new MultiDeviceManager.Listener() {
         @Override public void onConnected(DeviceSession session) {
+            if (destroyed) return;
             ReliableCommandClient old =
                     commandClients.remove(session.address());
             if (old != null) old.close();
-            attachCommandClient(session);
+            if (!destroyed) attachCommandClient(session);
             runOnUiThread(() -> {
+                if (destroyed || isFinishing() || isDestroyed()) return;
                 updateStatus(
                         "Connected peers: " + peerCount()
                                 + "\n" + safeName(session)
                                 + "\nRTT EWMA: " + format(session.metrics.ewmaMs()) + " ms"
                                 + "\np95: " + session.metrics.p95Ms() + " ms");
+                lastDeviceRefreshMs = System.currentTimeMillis();
                 refreshHiveDevices();
             });
         }
 
         @Override public void onFrame(DeviceSession session, Frame frame) {
+            if (destroyed) return;
             ReliableCommandClient client = commandClients.get(session.address());
             if (client != null) client.accept(frame);
+            long nowMs = System.currentTimeMillis();
+            boolean shouldRefreshList = Protocol.CAPABILITIES.equals(frame.type)
+                    || nowMs - lastDeviceRefreshMs >= 500L;
+            if (shouldRefreshList) {
+                lastDeviceRefreshMs = nowMs;
+            }
             runOnUiThread(() -> {
+                if (destroyed || isFinishing() || isDestroyed()) return;
                 updateStatus(
                         "Peers: " + peerCount()
                                 + "\nLast: " + safeName(session)
                                 + " -> " + frame.type
                                 + "\nRTT EWMA: " + format(session.metrics.ewmaMs()) + " ms"
                                 + "\np95: " + session.metrics.p95Ms() + " ms");
-                refreshHiveDevices();
+                if (shouldRefreshList) {
+                    refreshHiveDevices();
+                }
             });
         }
 
         @Override public void onDisconnected(DeviceSession session, Exception error) {
             ReliableCommandClient old = commandClients.remove(session.address());
             if (old != null) old.close();
+            if (destroyed) return;
             runOnUiThread(() -> {
+                if (destroyed || isFinishing() || isDestroyed()) return;
                 updateStatus(
                         "Reconnecting: " + safeName(session)
                                 + "\nConnected peers: " + peerCount());
+                lastDeviceRefreshMs = System.currentTimeMillis();
                 refreshHiveDevices();
             });
         }
 
         @Override public void onConnectError(BluetoothDevice device, Exception error) {
-            runOnUiThread(() -> updateStatus(
-                    "Connect error: " + (device == null ? "IP/TCP" : safeName(device))
-                            + "\n" + safeError(error)));
+            if (destroyed) return;
+            runOnUiThread(() -> {
+                if (destroyed || isFinishing() || isDestroyed()) return;
+                updateStatus(
+                        "Connect error: " + (device == null ? "IP/TCP" : safeName(device))
+                                + "\n" + safeError(error));
+            });
         }
     };
 
     private final ServiceConnection serviceConnection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder binder) {
+            if (destroyed) return;
             ConnectionService.LocalBinder local =
                     (ConnectionService.LocalBinder) binder;
-            service = local.service();
-            peers = service.peers();
-            bound = peers != null;
-            if (peers != null) {
-                peers.addListener(uiListener);
-                for (DeviceSession session : peers.sessions()) {
+            ConnectionService localService = local.service();
+            service = localService;
+            MultiDeviceManager localPeers = localService == null ? null : localService.peers();
+            peers = localPeers;
+            if (localPeers != null) {
+                localPeers.addListener(uiListener);
+                for (DeviceSession session : localPeers.sessions()) {
                     attachCommandClient(session);
                 }
             }
-            if (pendingWifiDirectStart && service != null) {
+            if (pendingWifiDirectStart && localService != null) {
                 pendingWifiDirectStart = false;
-                service.startWifiDirect();
-                updateStatus("Wi-Fi Direct discovery started.");
+                reportWifiDirectStart(localService);
             }
-            if (pendingWifiAwareStart && service != null) {
+            if (pendingWifiAwareStart && localService != null) {
                 pendingWifiAwareStart = false;
                 try {
-                    service.startWifiAware();
+                    localService.startWifiAware();
                     updateStatus("Wi-Fi Aware transport starting.");
                 } catch (Exception error) {
                     updateStatus("Wi-Fi Aware could not start: " + safeError(error));
                 }
             }
-            if (service != null) {
-                service.ensureReceiverListening();
-                String rxErr = service.lastReceiverError();
+            if (localService != null) {
+                localService.ensureReceiverListening();
+                String rxErr = localService.lastReceiverError();
                 if (rxErr != null) {
                     updateStatus("BT receiver error: " + rxErr);
-                } else if (service.isReceiverListening()) {
+                } else if (localService.isReceiverListening()) {
                     updateStatus("● Ready & listening for phones");
                 } else {
-                    updateStatus(bound ? "● Ready" : "Starting service…");
+                    updateStatus(localPeers != null ? "● Ready" : "Starting service…");
                 }
             } else {
-                updateStatus(bound ? "● Ready" : "Starting service…");
+                updateStatus("Starting service…");
             }
             refreshHiveDevices();
             refreshReadiness();
@@ -176,11 +202,14 @@ public final class MainActivity extends Activity {
         }
 
         @Override public void onServiceDisconnected(ComponentName name) {
-            bound = false;
+            MultiDeviceManager oldPeers = peers;
+            if (oldPeers != null) oldPeers.removeListener(uiListener);
             service = null;
             peers = null;
             closeCommandClients();
-            updateStatus("Connection service disconnected.");
+            if (!destroyed && !isFinishing() && !isDestroyed()) {
+                updateStatus("Connection service disconnected.");
+            }
         }
     };
 
@@ -314,10 +343,10 @@ public final class MainActivity extends Activity {
                 ensureConnectionService();
                 if (service != null) {
                     pendingWifiDirectStart = false;
-                    service.startWifiDirect();
+                    reportWifiDirectStart(service);
+                } else {
+                    status.setText("Connection service starting; Wi-Fi Direct will start when ready.");
                 }
-                status.setText(
-                        "Wi-Fi Direct discovery starting.");
             } else {
                 pendingWifiDirectStart = false;
                 status.setText(
@@ -335,6 +364,17 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void reportWifiDirectStart(ConnectionService localService) {
+        if (localService == null) return;
+        localService.startWifiDirect();
+        if (localService.wifiDirect() == null) {
+            String err = localService.lastServiceError();
+            updateStatus("Wi-Fi Direct failed: " + (err == null ? "unavailable" : err));
+        } else {
+            updateStatus("Wi-Fi Direct discovery started. Keep Wi-Fi enabled on both devices.");
+        }
+    }
+
     private void ensureConnectionService() {
         if (service != null) {
             service.ensureReceiverListening();
@@ -343,9 +383,11 @@ public final class MainActivity extends Activity {
                 updateStatus("BT receiver error: " + rxErr);
             }
         }
+        if (serviceBound) return;
         try {
-            bound = ConnectionService.attach(this, serviceConnection);
+            serviceBound = ConnectionService.attach(this, serviceConnection);
         } catch (Exception error) {
+            serviceBound = false;
             status.setText("Could not start connection service: " + safeError(error));
         }
     }
@@ -724,12 +766,14 @@ public final class MainActivity extends Activity {
 
     @android.annotation.SuppressLint("MissingPermission")
     private void openSensorControlPanel() {
-        if (peers == null || peers.sessions().isEmpty()) {
+        MultiDeviceManager localPeers = peers;
+        List<DeviceSession> snapshot = localPeers == null ? Collections.emptyList() : localPeers.sessions();
+        if (snapshot.isEmpty()) {
             updateStatus("Connect a peer first.");
             return;
         }
 
-        DeviceSession session = peers.sessions().iterator().next();
+        DeviceSession session = snapshot.get(0);
         ReliableCommandClient client = commandClients.get(session.address());
         if (client == null) {
             attachCommandClient(session);
@@ -1081,6 +1125,11 @@ public final class MainActivity extends Activity {
 
     @android.annotation.SuppressLint("MissingPermission")
     private void inspectBluetooth() {
+        inspectBluetooth(true);
+    }
+
+    @android.annotation.SuppressLint("MissingPermission")
+    private void inspectBluetooth(boolean scanNearby) {
         if (!hasBluetoothPermission()) {
             requestAllSetupPermissions();
             return;
@@ -1110,21 +1159,28 @@ public final class MainActivity extends Activity {
             return;
         }
 
-        if (!bound) ensureConnectionService();
+        if (!serviceBound) ensureConnectionService();
 
-        if (!devices.isEmpty() && peers != null && ControllerAccessGate.isControllerUnlocked(this)) {
-            peers.connectAll(devices);
-            updateStatus("Connecting " + devices.size() + " paired device(s)…");
-            refreshHiveDevices();
-            return;
+        boolean connectedPaired = false;
+        MultiDeviceManager localPeers = peers;
+        if (!devices.isEmpty() && localPeers != null && ControllerAccessGate.isControllerUnlocked(this)) {
+            localPeers.connectAll(devices);
+            connectedPaired = true;
         }
 
-        if (devices.isEmpty()) {
+        if (scanNearby) {
             startNearbyDiscovery(adapter);
-        } else {
+            if (connectedPaired) {
+                updateStatus("Connecting " + devices.size() + " paired & scanning nearby…");
+            }
+        } else if (connectedPaired) {
+            updateStatus("Connecting " + devices.size() + " paired device(s)…");
+        } else if (!devices.isEmpty()) {
             updateStatus("Found " + devices.size() + " paired device(s)");
-            refreshHiveDevices();
+        } else {
+            updateStatus("No paired devices yet. Tap Scan to search nearby.");
         }
+        refreshHiveDevices();
     }
 
     @android.annotation.SuppressLint("MissingPermission")
@@ -1165,7 +1221,7 @@ public final class MainActivity extends Activity {
         if (discoveryRegistered) return;
         discoveryReceiver = new android.content.BroadcastReceiver() {
             @Override public void onReceive(android.content.Context ctx, Intent intent) {
-                if (intent == null) return;
+                if (destroyed || isFinishing() || isDestroyed() || intent == null) return;
                 String action = intent.getAction();
                 BluetoothDevice found = extractBluetoothDevice(intent);
                 if (found == null || found.getAddress() == null) return;
@@ -1174,12 +1230,22 @@ public final class MainActivity extends Activity {
                             BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE);
                     if (bondState == BluetoothDevice.BOND_BONDED) {
                         nearbyDevices.removeIf(d -> found.getAddress().equals(d.getAddress()));
-                        if (peers != null && ControllerAccessGate.isControllerUnlocked(MainActivity.this)) {
+                        boolean alreadyListed = false;
+                        for (BluetoothDevice existing : devices) {
+                            if (found.getAddress().equals(existing.getAddress())) {
+                                alreadyListed = true;
+                                break;
+                            }
+                        }
+                        if (!alreadyListed) devices.add(found);
+                        MultiDeviceManager localPeers = peers;
+                        if (localPeers != null && ControllerAccessGate.isControllerUnlocked(MainActivity.this)) {
                             try {
-                                peers.connect(found);
+                                localPeers.connect(found);
                             } catch (Exception ignored) {}
                         }
                         runOnUiThread(() -> {
+                            if (destroyed || isFinishing() || isDestroyed()) return;
                             updateStatus("Paired with " + safeName(found) + " • Connecting…");
                             refreshHiveDevices();
                         });
@@ -1187,7 +1253,8 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 if (!BluetoothDevice.ACTION_FOUND.equals(action)) return;
-                if (peers != null && peers.session(found.getAddress()) != null) return;
+                MultiDeviceManager localPeers = peers;
+                if (localPeers != null && localPeers.session(found.getAddress()) != null) return;
                 for (BluetoothDevice bonded : devices) {
                     if (found.getAddress().equals(bonded.getAddress())) return;
                 }
@@ -1196,6 +1263,7 @@ public final class MainActivity extends Activity {
                 }
                 nearbyDevices.add(found);
                 runOnUiThread(() -> {
+                    if (destroyed || isFinishing() || isDestroyed()) return;
                     updateStatus("Found nearby: " + safeName(found));
                     refreshHiveDevices();
                 });
@@ -1218,7 +1286,7 @@ public final class MainActivity extends Activity {
     }
 
     @android.annotation.SuppressLint("MissingPermission")
-    private void stopDiscoveryReceiver() {
+    private void cancelActiveDiscovery() {
         try {
             BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
             boolean canScan = Build.VERSION.SDK_INT < 31
@@ -1228,6 +1296,10 @@ public final class MainActivity extends Activity {
                 adapter.cancelDiscovery();
             }
         } catch (Exception ignored) {}
+    }
+
+    private void stopDiscoveryReceiver() {
+        cancelActiveDiscovery();
         if (discoveryRegistered && discoveryReceiver != null) {
             try { unregisterReceiver(discoveryReceiver); } catch (Exception ignored) {}
             discoveryRegistered = false;
@@ -1240,16 +1312,17 @@ public final class MainActivity extends Activity {
             return;
         }
         if (devices.isEmpty()) {
-            inspectBluetooth();
+            inspectBluetooth(true);
             return;
         }
-        if (peers == null) {
+        MultiDeviceManager localPeers = peers;
+        if (localPeers == null) {
             status.setText("Connection service is still starting.");
             return;
         }
 
         try {
-            peers.connectAll(devices);
+            localPeers.connectAll(devices);
             updateStatus("Connection attempts started for up to "
                     + MultiDeviceManager.MAX_CLASSIC_PEERS + " peers.");
         } catch (Exception e) {
@@ -1258,43 +1331,69 @@ public final class MainActivity extends Activity {
     }
 
     private void pingAll() {
-        if (peers == null || peers.sessions().isEmpty()) {
+        MultiDeviceManager localPeers = peers;
+        List<DeviceSession> snapshot = localPeers == null ? Collections.emptyList() : localPeers.sessions();
+        if (snapshot.isEmpty()) {
             status.setText("No connected peers.");
             return;
         }
 
-        long now = System.nanoTime();
-        int sent = 0;
-        for (DeviceSession session : peers.sessions()) {
-            if (!session.authenticated) continue;
-            try {
-                session.lastPingSentNs = now;
-                session.sendSequenced(
-                        Protocol.VERSION,
-                        Protocol.PING,
-                        System.currentTimeMillis(),
-                        new JSONObject().put("t0", now));
-                sent++;
-            } catch (Exception e) {
-                updateStatus("Ping failed: " + safeError(e));
+        updateStatus("Sending PING to " + snapshot.size() + " peer(s)…");
+        Thread t = new Thread(() -> {
+            int sent = 0;
+            String lastErr = null;
+            for (DeviceSession session : snapshot) {
+                if (!session.authenticated) continue;
+                try {
+                    long t0 = System.nanoTime();
+                    session.lastPingSentNs = t0;
+                    session.sendSequenced(
+                            Protocol.VERSION,
+                            Protocol.PING,
+                            System.currentTimeMillis(),
+                            new JSONObject().put("t0", t0));
+                    sent++;
+                } catch (Exception e) {
+                    lastErr = safeError(e);
+                }
             }
-        }
-        updateStatus("PING sent to " + sent + " authenticated peer(s).");
+            final int finalSent = sent;
+            final String finalErr = lastErr;
+            runOnUiThread(() -> {
+                if (destroyed || isFinishing() || isDestroyed()) return;
+                if (finalSent == 0 && finalErr != null) {
+                    updateStatus("Ping failed: " + finalErr);
+                } else if (finalErr != null) {
+                    updateStatus("PING sent to " + finalSent + " peer(s) (error: " + finalErr + ").");
+                } else {
+                    updateStatus("PING sent to " + finalSent + " authenticated peer(s).");
+                }
+            });
+        }, "hive-ping-all");
+        t.setDaemon(true);
+        t.start();
     }
 
     private void queryAllDeviceState() {
-        if (peers == null || peers.sessions().isEmpty()) {
+        MultiDeviceManager localPeers = peers;
+        List<DeviceSession> snapshot = localPeers == null ? Collections.emptyList() : localPeers.sessions();
+        if (snapshot.isEmpty()) {
             status.setText("No connected peers.");
             return;
         }
 
-        for (DeviceSession session : peers.sessions()) {
+        final Map<String, String> replies = Collections.synchronizedMap(new LinkedHashMap<>());
+        final int expected = snapshot.size();
+        for (DeviceSession session : snapshot) {
             ReliableCommandClient client = commandClients.get(session.address());
             if (client == null) {
                 attachCommandClient(session);
                 client = commandClients.get(session.address());
             }
-            if (client == null) continue;
+            if (client == null) {
+                replies.put(session.address(), safeName(session) + ": unavailable");
+                continue;
+            }
 
             client.execute(
                     session.nextSequence(),
@@ -1302,29 +1401,40 @@ public final class MainActivity extends Activity {
                     "get",
                     null
             ).whenComplete((frame, error) -> runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
+                if (destroyed || isFinishing() || isDestroyed()) return;
+                String line;
                 if (error != null) {
-                    updateStatus("Device state failed for "
-                            + safeName(session) + ": "
-                            + safeError(error));
+                    line = safeName(session) + ": failed (" + safeError(error) + ")";
                 } else if (Protocol.ERROR.equals(frame.type)) {
-                    updateStatus("State error from "
-                            + safeName(session) + ": "
-                            + frame.payload.optString("message", "ERROR"));
+                    line = safeName(session) + ": " + frame.payload.optString("message", "ERROR");
                 } else {
                     JSONObject res = frame.payload.optJSONObject("result");
                     if (res == null) res = frame.payload;
-                    updateStatus(safeName(session)
+                    line = safeName(session)
                             + " • " + res.optInt("batteryPercent", -1) + "%"
                             + (res.optBoolean("charging", false) ? " ⚡" : "")
-                            + " • API " + res.optInt("androidApi", 0));
+                            + " • API " + res.optInt("androidApi", 0);
                 }
+                replies.put(session.address(), line);
+                StringBuilder sb = new StringBuilder();
+                synchronized (replies) {
+                    for (String r : replies.values()) {
+                        if (sb.length() > 0) sb.append('\n');
+                        sb.append(r);
+                    }
+                }
+                if (expected > 1 && replies.size() < expected) {
+                    sb.append("\n(").append(replies.size()).append('/').append(expected).append(")");
+                }
+                updateStatus(sb.toString());
             }));
         }
     }
 
     private void launchAppOnFirstPeer() {
-        if (peers == null || peers.sessions().isEmpty()) {
+        MultiDeviceManager localPeers = peers;
+        List<DeviceSession> initial = localPeers == null ? Collections.emptyList() : localPeers.sessions();
+        if (initial.isEmpty()) {
             status.setText("Connect a peer first.");
             return;
         }
@@ -1339,7 +1449,14 @@ public final class MainActivity extends Activity {
                 .setView(input)
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Launch", (dialog, which) -> {
-                    DeviceSession session = peers.sessions().iterator().next();
+                    MultiDeviceManager currentPeers = peers;
+                    List<DeviceSession> snapshot = currentPeers == null
+                            ? Collections.emptyList() : currentPeers.sessions();
+                    if (snapshot.isEmpty()) {
+                        updateStatus("No connected peers.");
+                        return;
+                    }
+                    DeviceSession session = snapshot.get(0);
                     ReliableCommandClient client = commandClients.get(session.address());
                     if (client == null) {
                         attachCommandClient(session);
@@ -1356,6 +1473,7 @@ public final class MainActivity extends Activity {
                                 "launch",
                                 payload
                         ).whenComplete((frame, error) -> runOnUiThread(() -> {
+                            if (destroyed || isFinishing() || isDestroyed()) return;
                             if (error != null) {
                                 updateStatus("Launch failed: " + safeError(error));
                             } else {
@@ -1397,22 +1515,13 @@ public final class MainActivity extends Activity {
     }
 
     private void startWifiDirect() {
+        List<String> required = PermissionsPrefs.PermissionPlan.nearbyWifiPermissions(Build.VERSION.SDK_INT);
         ArrayList<String> missing = new ArrayList<>();
-
-        if (Build.VERSION.SDK_INT >= 33) {
-            if (checkSelfPermission(
-                    Manifest.permission.NEARBY_WIFI_DEVICES)
-                    != PackageManager.PERMISSION_GRANTED) {
-                missing.add(Manifest.permission.NEARBY_WIFI_DEVICES);
-            }
-        } else if (Build.VERSION.SDK_INT >= 26) {
-            if (checkSelfPermission(
-                    Manifest.permission.ACCESS_FINE_LOCATION)
-                    != PackageManager.PERMISSION_GRANTED) {
-                missing.add(Manifest.permission.ACCESS_FINE_LOCATION);
+        for (String perm : required) {
+            if (checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED) {
+                missing.add(perm);
             }
         }
-
 
         if (!missing.isEmpty()) {
             pendingWifiDirectStart = true;
@@ -1422,7 +1531,8 @@ public final class MainActivity extends Activity {
             return;
         }
 
-        if (service == null) {
+        ConnectionService localService = service;
+        if (localService == null) {
             pendingWifiDirectStart = true;
             ensureConnectionService();
             status.setText(
@@ -1430,14 +1540,35 @@ public final class MainActivity extends Activity {
             return;
         }
 
-        service.startWifiDirect();
-        updateStatus(
-                "Wi-Fi Direct discovery started. Keep Wi-Fi enabled on both devices.");
+        if (localService.wifiDirect() != null) {
+            List<android.net.wifi.p2p.WifiP2pDevice> found = localService.wifiDirect().peers();
+            if (!found.isEmpty() && !isFinishing() && !isDestroyed()) {
+                String[] labels = new String[found.size()];
+                for (int i = 0; i < found.size(); i++) {
+                    labels[i] = safeWifiName(found.get(i)) + "  (" + found.get(i).deviceAddress + ")";
+                }
+                new android.app.AlertDialog.Builder(this)
+                        .setTitle("Wi-Fi Direct Peers")
+                        .setItems(labels, (d, which) -> {
+                            android.net.wifi.p2p.WifiP2pDevice target = found.get(which);
+                            try {
+                                localService.wifiDirect().connect(target.deviceAddress);
+                                updateStatus("Connecting Wi-Fi Direct: " + safeWifiName(target));
+                            } catch (Exception err) {
+                                updateStatus("Wi-Fi Direct connect failed: " + safeError(err));
+                            }
+                        })
+                        .setNeutralButton("Rescan", (d, w) -> reportWifiDirectStart(localService))
+                        .setNegativeButton("Close", null)
+                        .show();
+                return;
+            }
+        }
+
+        reportWifiDirectStart(localService);
     }
 
     private void startWifiAware() {
-        ArrayList<String> missing = new ArrayList<>();
-
         if (Build.VERSION.SDK_INT < 31) {
             status.setText("Secure Wi-Fi Aware transport requires Android 12 or newer.");
             return;
@@ -1448,18 +1579,13 @@ public final class MainActivity extends Activity {
             return;
         }
 
-        if (Build.VERSION.SDK_INT >= 33) {
-            if (checkSelfPermission(
-                    Manifest.permission.NEARBY_WIFI_DEVICES)
-                    != PackageManager.PERMISSION_GRANTED) {
-                missing.add(Manifest.permission.NEARBY_WIFI_DEVICES);
+        List<String> required = PermissionsPrefs.PermissionPlan.nearbyWifiPermissions(Build.VERSION.SDK_INT);
+        ArrayList<String> missing = new ArrayList<>();
+        for (String perm : required) {
+            if (checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED) {
+                missing.add(perm);
             }
-        } else if (checkSelfPermission(
-                Manifest.permission.ACCESS_FINE_LOCATION)
-                != PackageManager.PERMISSION_GRANTED) {
-            missing.add(Manifest.permission.ACCESS_FINE_LOCATION);
         }
-
 
         if (!missing.isEmpty()) {
             pendingWifiAwareStart = true;
@@ -1469,7 +1595,8 @@ public final class MainActivity extends Activity {
             return;
         }
 
-        if (service == null) {
+        ConnectionService localService = service;
+        if (localService == null) {
             pendingWifiAwareStart = true;
             ensureConnectionService();
             status.setText(
@@ -1478,7 +1605,7 @@ public final class MainActivity extends Activity {
         }
 
         try {
-            service.startWifiAware();
+            localService.startWifiAware();
             updateStatus(
                     "Wi-Fi Aware transport starting. Both devices must run the app.");
         } catch (Exception error) {
@@ -1488,14 +1615,15 @@ public final class MainActivity extends Activity {
     }
 
     private void connectFirstWifiDirectPeer() {
-        if (service == null || service.wifiDirect() == null) {
+        ConnectionService localService = service;
+        if (localService == null || localService.wifiDirect() == null) {
             status.setText(
                     "Start Wi-Fi Direct discovery first.");
             return;
         }
 
         java.util.List<android.net.wifi.p2p.WifiP2pDevice> candidates =
-                service.wifiDirect().peers();
+                localService.wifiDirect().peers();
         if (candidates.isEmpty()) {
             status.setText(
                     "No Wi-Fi Direct app peers discovered yet.");
@@ -1503,7 +1631,7 @@ public final class MainActivity extends Activity {
         }
 
         android.net.wifi.p2p.WifiP2pDevice device = candidates.get(0);
-        service.wifiDirect().connect(device.deviceAddress);
+        localService.wifiDirect().connect(device.deviceAddress);
         updateStatus(
                 "Connecting Wi-Fi Direct: " + safeWifiName(device));
     }
@@ -1517,11 +1645,13 @@ public final class MainActivity extends Activity {
     }
 
     private void startScreenStream() {
-        if (service == null || peers == null || peers.sessions().isEmpty()) {
+        MultiDeviceManager localPeers = peers;
+        List<DeviceSession> snapshot = localPeers == null ? Collections.emptyList() : localPeers.sessions();
+        if (service == null || snapshot.isEmpty()) {
             status.setText("Connect at least one peer first.");
             return;
         }
-        DeviceSession first = peers.sessions().iterator().next();
+        DeviceSession first = snapshot.get(0);
         pendingStreamPeer = first.address();
 
         ArrayList<String> missing = new ArrayList<>();
@@ -1544,20 +1674,30 @@ public final class MainActivity extends Activity {
                 (android.media.projection.MediaProjectionManager)
                         getSystemService(MEDIA_PROJECTION_SERVICE);
         if (manager == null) {
+            pendingStreamPeer = null;
             status.setText("MediaProjection is unavailable.");
             return;
         }
-        startActivityForResult(
-                manager.createScreenCaptureIntent(),
-                REQUEST_SCREEN_CAPTURE);
-        status.setText("Approve Android's screen-capture prompt.");
+        try {
+            startActivityForResult(
+                    manager.createScreenCaptureIntent(),
+                    REQUEST_SCREEN_CAPTURE);
+            status.setText("Approve Android's screen-capture prompt.");
+        } catch (Exception error) {
+            pendingStreamPeer = null;
+            status.setText("Screen capture prompt unavailable: " + safeError(error));
+        }
     }
 
     private void openFilePicker() {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
-        startActivityForResult(intent, REQUEST_FILE);
+        try {
+            startActivityForResult(intent, REQUEST_FILE);
+        } catch (Exception error) {
+            status.setText("File picker unavailable: " + safeError(error));
+        }
     }
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
@@ -1565,12 +1705,13 @@ public final class MainActivity extends Activity {
         if (requestCode == REQUEST_SCREEN_CAPTURE) {
             final String targetPeer = pendingStreamPeer;
             pendingStreamPeer = null;
-            if (resultCode != RESULT_OK || data == null || targetPeer == null || service == null) {
+            ConnectionService localService = service;
+            if (resultCode != RESULT_OK || data == null || targetPeer == null || localService == null) {
                 status.setText("Screen capture was not granted.");
                 return;
             }
             try {
-                service.startScreenShare(targetPeer, resultCode, data);
+                localService.startScreenShare(targetPeer, resultCode, data);
                 status.setText("Screen + microphone streaming started.");
             } catch (Exception error) {
                 status.setText("Could not start stream: " + safeError(error));
@@ -1583,13 +1724,28 @@ public final class MainActivity extends Activity {
             return;
         }
 
-        Uri uri = data.getData();
-        try {
-            File staged = stageUri(uri);
-            sendStagedFile(staged);
-        } catch (Exception error) {
-            status.setText("Could not stage file: " + safeError(error));
-        }
+        final Uri uri = data.getData();
+        updateStatus("Staging file…");
+        Thread t = new Thread(() -> {
+            File staged = null;
+            try {
+                staged = stageUri(uri);
+                if (destroyed || isFinishing() || isDestroyed()) {
+                    staged.delete();
+                    return;
+                }
+                sendStagedFile(staged);
+            } catch (Exception error) {
+                if (staged != null) staged.delete();
+                runOnUiThread(() -> {
+                    if (!destroyed && !isFinishing() && !isDestroyed()) {
+                        updateStatus("Could not stage file: " + safeError(error));
+                    }
+                });
+            }
+        }, "hive-stage-file");
+        t.setDaemon(true);
+        t.start();
     }
 
     private File stageUri(Uri uri) throws Exception {
@@ -1629,49 +1785,72 @@ public final class MainActivity extends Activity {
     }
 
     private void sendStagedFile(File file) {
-        if (peers == null || peers.sessions().isEmpty()) {
+        MultiDeviceManager localPeers = peers;
+        List<DeviceSession> snapshot = localPeers == null ? Collections.emptyList() : localPeers.sessions();
+        if (snapshot.isEmpty()) {
             file.delete();
-            updateStatus("No connected peers.");
-            return;
-        }
-        int total = peers.sessions().size();
-        AtomicInteger complete = new AtomicInteger(0);
-
-        updateStatus("Sending " + file.getName() + " to " + total + " devices...");
-
-        for (DeviceSession session : peers.sessions()) {
-            peers.transferFile(session.address(), file, new MultiDeviceManager.TransferListener() {
-                @Override public void onComplete(DeviceSession peer, long bytes) {
-                    int done = complete.incrementAndGet();
-                    if (done == total) file.delete();
-                    runOnUiThread(() -> {
-                        if (!isFinishing() && !isDestroyed()) {
-                            updateStatus("Transfer complete: " + safeName(peer)
-                                    + " (" + bytes + " bytes), " + done + "/" + total);
-                        }
-                    });
-                }
-
-                @Override public void onError(DeviceSession peer, Exception error) {
-                    int done = complete.incrementAndGet();
-                    if (done == total) file.delete();
-                    runOnUiThread(() -> {
-                        if (!isFinishing() && !isDestroyed()) {
-                            updateStatus("Transfer failed: " + safeName(peer)
-                                    + " - " + safeError(error) + " (" + done + "/" + total + ")");
-                        }
-                    });
+            runOnUiThread(() -> {
+                if (!destroyed && !isFinishing() && !isDestroyed()) {
+                    updateStatus("No connected peers.");
                 }
             });
+            return;
+        }
+        final int total = snapshot.size();
+        final AtomicInteger complete = new AtomicInteger(0);
+
+        runOnUiThread(() -> {
+            if (!destroyed && !isFinishing() && !isDestroyed()) {
+                updateStatus("Sending " + file.getName() + " to " + total + " devices...");
+            }
+        });
+
+        for (DeviceSession session : snapshot) {
+            try {
+                localPeers.transferFile(session.address(), file, new MultiDeviceManager.TransferListener() {
+                    @Override public void onComplete(DeviceSession peer, long bytes) {
+                        int done = complete.incrementAndGet();
+                        if (done == total) file.delete();
+                        runOnUiThread(() -> {
+                            if (!destroyed && !isFinishing() && !isDestroyed()) {
+                                updateStatus("Transfer complete: " + safeName(peer)
+                                        + " (" + bytes + " bytes), " + done + "/" + total);
+                            }
+                        });
+                    }
+
+                    @Override public void onError(DeviceSession peer, Exception error) {
+                        int done = complete.incrementAndGet();
+                        if (done == total) file.delete();
+                        runOnUiThread(() -> {
+                            if (!destroyed && !isFinishing() && !isDestroyed()) {
+                                updateStatus("Transfer failed: " + safeName(peer)
+                                        + " - " + safeError(error) + " (" + done + "/" + total + ")");
+                            }
+                        });
+                    }
+                });
+            } catch (Exception error) {
+                int done = complete.incrementAndGet();
+                if (done == total) file.delete();
+                runOnUiThread(() -> {
+                    if (!destroyed && !isFinishing() && !isDestroyed()) {
+                        updateStatus("Transfer start failed: " + safeName(session)
+                                + " - " + safeError(error));
+                    }
+                });
+            }
         }
     }
 
     private void authorizeFirstPeer() {
-        if (peers == null || peers.sessions().isEmpty()) {
+        MultiDeviceManager localPeers = peers;
+        List<DeviceSession> snapshot = localPeers == null ? Collections.emptyList() : localPeers.sessions();
+        if (snapshot.isEmpty()) {
             status.setText("Connect a peer first.");
             return;
         }
-        DeviceSession first = peers.sessions().iterator().next();
+        DeviceSession first = snapshot.get(0);
         try {
             RemoteControlAuthorization.authorize(this, first.address());
             if (service != null) service.refreshCapabilities();
@@ -1682,11 +1861,13 @@ public final class MainActivity extends Activity {
     }
 
     private void revokeFirstPeer() {
-        if (peers == null || peers.sessions().isEmpty()) {
+        MultiDeviceManager localPeers = peers;
+        List<DeviceSession> snapshot = localPeers == null ? Collections.emptyList() : localPeers.sessions();
+        if (snapshot.isEmpty()) {
             status.setText("Connect a peer first.");
             return;
         }
-        DeviceSession first = peers.sessions().iterator().next();
+        DeviceSession first = snapshot.get(0);
         try {
             RemoteControlAuthorization.revoke(this, first.address());
             if (service != null) service.refreshCapabilities();
@@ -1915,47 +2096,87 @@ public final class MainActivity extends Activity {
         if (hiveDevicesContainer == null) return;
         hiveDevicesContainer.removeAllViews();
 
-        boolean hasBt = peers != null && !peers.sessions().isEmpty();
-        boolean hasDesktop;
+        MultiDeviceManager localPeers = peers;
+        List<DeviceSession> activeSessions = localPeers == null ? Collections.emptyList() : localPeers.sessions();
+        boolean hasActive = !activeSessions.isEmpty();
+
+        ArrayList<BluetoothDevice> unpairedOrIdleBonded = new ArrayList<>();
+        for (BluetoothDevice bonded : devices) {
+            if (bonded == null || bonded.getAddress() == null) continue;
+            if (localPeers == null || localPeers.session(bonded.getAddress()) == null) {
+                unpairedOrIdleBonded.add(bonded);
+            }
+        }
+
         ArrayList<HiveBeaconListener.DiscoveredNode> desktopSnapshot;
         synchronized (discoveredDesktops) {
             desktopSnapshot = new ArrayList<>(discoveredDesktops);
-            hasDesktop = !desktopSnapshot.isEmpty();
         }
 
-        if (!hasBt && !hasDesktop && nearbyDevices.isEmpty()) {
+        if (!hasActive && unpairedOrIdleBonded.isEmpty()
+                && nearbyDevices.isEmpty() && desktopSnapshot.isEmpty()) {
             hiveDevicesContainer.addView(HiveUi.emptyDevicesCard(
                     this,
                     "No devices connected",
                     "Tap to scan nearby phones",
-                    v -> inspectBluetooth()));
+                    v -> inspectBluetooth(true)));
             return;
         }
 
-        if (hasBt) {
-            for (DeviceSession session : peers.sessions()) {
-                boolean isIp = session.isIpSession();
-                String meta = (isIp ? "● IP  •  " : "● Live  •  ")
-                        + format(session.metrics.ewmaMs()) + " ms";
-                LinearLayout row = HiveUi.deviceCard(
-                        this,
-                        isIp ? R.drawable.ic_globe : R.drawable.ic_phone,
-                        isIp ? HiveUi.CYAN : HiveUi.GREEN,
-                        safeName(session),
-                        meta,
-                        android.graphics.Color.parseColor("#34D399"),
-                        v -> {
-                            if (!requireControllerAccess()) return;
-                            startActivity(new Intent(this, DeviceSessionActivity.class));
-                        });
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-                lp.bottomMargin = dp(8);
-                hiveDevicesContainer.addView(row, lp);
-            }
+        for (DeviceSession session : activeSessions) {
+            boolean isIp = session.isIpSession();
+            String meta = (isIp ? "● IP  •  " : "● Live  •  ")
+                    + format(session.metrics.ewmaMs()) + " ms";
+            LinearLayout row = HiveUi.deviceCard(
+                    this,
+                    isIp ? R.drawable.ic_globe : R.drawable.ic_phone,
+                    isIp ? HiveUi.CYAN : HiveUi.GREEN,
+                    safeName(session),
+                    meta,
+                    android.graphics.Color.parseColor("#34D399"),
+                    v -> {
+                        if (!requireControllerAccess()) return;
+                        startActivity(new Intent(this, DeviceSessionActivity.class)
+                                .putExtra("peer_address", session.address()));
+                    });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+            lp.bottomMargin = dp(8);
+            hiveDevicesContainer.addView(row, lp);
+        }
+
+        for (BluetoothDevice bonded : unpairedOrIdleBonded) {
+            LinearLayout row = HiveUi.deviceCard(
+                    this,
+                    R.drawable.ic_phone,
+                    HiveUi.TEAL,
+                    safeName(bonded),
+                    "Paired  •  Tap to connect",
+                    HiveUi.MUTED,
+                    v -> {
+                        if (!requireControllerAccess()) return;
+                        if (!hasBluetoothPermission()) {
+                            requestAllSetupPermissions();
+                            return;
+                        }
+                        if (peers == null) {
+                            ensureConnectionService();
+                            updateStatus("Connection service starting; try again.");
+                            return;
+                        }
+                        try {
+                            peers.connect(bonded);
+                            updateStatus("Connecting to " + safeName(bonded) + "…");
+                        } catch (Exception err) {
+                            updateStatus("Connect failed: " + safeError(err));
+                        }
+                    });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+            lp.bottomMargin = dp(8);
+            hiveDevicesContainer.addView(row, lp);
         }
 
         for (BluetoothDevice found : nearbyDevices) {
-            if (peers != null && peers.session(found.getAddress()) != null) continue;
+            if (localPeers != null && localPeers.session(found.getAddress()) != null) continue;
             LinearLayout row = HiveUi.deviceCard(
                     this,
                     R.drawable.ic_phone,
@@ -1969,7 +2190,7 @@ public final class MainActivity extends Activity {
                             return;
                         }
                         try {
-                            stopDiscoveryReceiver();
+                            cancelActiveDiscovery();
                             ensureDiscoveryReceiver();
                             if (Build.VERSION.SDK_INT >= 31
                                     && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
@@ -1991,8 +2212,7 @@ public final class MainActivity extends Activity {
         }
 
         for (HiveBeaconListener.DiscoveredNode node : desktopSnapshot) {
-            String meta = node.host + ":" + node.tcpPort
-                    + "  •  " + DeviceIdentity.formatDeviceId(node.name + "@" + node.host);
+            String meta = node.host + ":" + node.tcpPort + "  •  Unverified LAN beacon";
             LinearLayout row = HiveUi.deviceCard(
                     this,
                     R.drawable.ic_screen,
@@ -2000,7 +2220,7 @@ public final class MainActivity extends Activity {
                     node.name + "  (" + node.kindLabel() + ")",
                     meta,
                     HiveUi.MUTED,
-                    v -> showRemoteIpDialog());
+                    v -> showRemoteIpDialog(node.host, node.tcpPort));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
             lp.bottomMargin = dp(8);
             hiveDevicesContainer.addView(row, lp);
@@ -2011,7 +2231,7 @@ public final class MainActivity extends Activity {
         super.onStart();
         if (beaconListener == null) {
             beaconListener = new HiveBeaconListener(nodes -> runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
+                if (destroyed || isFinishing() || isDestroyed()) return;
                 synchronized (discoveredDesktops) {
                     discoveredDesktops.clear();
                     discoveredDesktops.addAll(nodes);
@@ -2023,10 +2243,13 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onStop() {
-        stopDiscoveryReceiver();
+        cancelActiveDiscovery();
         if (beaconListener != null) {
             beaconListener.close();
             beaconListener = null;
+        }
+        synchronized (discoveredDesktops) {
+            discoveredDesktops.clear();
         }
         super.onStop();
     }
@@ -2037,13 +2260,17 @@ public final class MainActivity extends Activity {
         if (!ControllerAccessGate.isControllerUnlocked(this)) return;
         autoConnectAttempted = true;
         try {
-            inspectBluetooth();
+            inspectBluetooth(false);
         } catch (Exception error) {
             updateStatus("Auto-connect skipped: " + safeError(error));
         }
     }
 
     private void showRemoteIpDialog() {
+        showRemoteIpDialog("", TcpControlTransport.DEFAULT_PORT);
+    }
+
+    private void showRemoteIpDialog(String prefillHost, int prefillPort) {
         if (isFinishing() || isDestroyed()) return;
         ConnectionService localService = service;
         boolean listening = localService != null && localService.isTcpListening();
@@ -2065,12 +2292,17 @@ public final class MainActivity extends Activity {
         hostInput.setHint("Peer IP or hostname (e.g. 100.x.y.z)");
         hostInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT
                 | android.text.InputType.TYPE_TEXT_VARIATION_URI);
+        if (prefillHost != null && !prefillHost.isEmpty()) {
+            hostInput.setText(prefillHost);
+        }
         wrap.addView(hostInput);
 
         final android.widget.EditText portInput = new android.widget.EditText(this);
         portInput.setHint("Port (default " + TcpControlTransport.DEFAULT_PORT + ")");
         portInput.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
-        portInput.setText(String.valueOf(TcpControlTransport.DEFAULT_PORT));
+        int initialPort = prefillPort >= 1 && prefillPort <= 65535
+                ? prefillPort : TcpControlTransport.DEFAULT_PORT;
+        portInput.setText(String.valueOf(initialPort));
         wrap.addView(portInput);
 
         new android.app.AlertDialog.Builder(this)
@@ -2114,13 +2346,18 @@ public final class MainActivity extends Activity {
                             svc.startTcpReceiver(port);
                             int boundPort = svc.tcpPort();
                             runOnUiThread(() -> {
-                                if (!isFinishing() && !isDestroyed()) {
-                                    updateStatus("● Listening on TCP port " + boundPort);
+                                if (!destroyed && !isFinishing() && !isDestroyed()) {
+                                    if (boundPort != port) {
+                                        updateStatus("● Already listening on TCP port " + boundPort
+                                                + " (requested " + port + ")");
+                                    } else {
+                                        updateStatus("● Listening on TCP port " + boundPort);
+                                    }
                                 }
                             });
                         } catch (Exception error) {
                             runOnUiThread(() -> {
-                                if (!isFinishing() && !isDestroyed()) {
+                                if (!destroyed && !isFinishing() && !isDestroyed()) {
                                     updateStatus("TCP listener failed: " + safeError(error));
                                 }
                             });
@@ -2135,6 +2372,8 @@ public final class MainActivity extends Activity {
 
     private void showTurnRelayDialog() {
         if (isFinishing() || isDestroyed()) return;
+        final boolean hadSavedPassword = RtcIceConfig.hasConfiguredPassword(this);
+
         LinearLayout wrap = new LinearLayout(this);
         wrap.setOrientation(LinearLayout.VERTICAL);
         wrap.setPadding(dp(20), dp(12), dp(20), dp(4));
@@ -2158,7 +2397,7 @@ public final class MainActivity extends Activity {
         wrap.addView(userInput);
 
         final android.widget.EditText passInput = new android.widget.EditText(this);
-        passInput.setHint("Password (optional)");
+        passInput.setHint(hadSavedPassword ? "Leave blank to keep saved password" : "Password (optional)");
         passInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT
                 | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
         wrap.addView(passInput);
@@ -2171,6 +2410,9 @@ public final class MainActivity extends Activity {
                         String url = urlInput.getText() == null ? "" : urlInput.getText().toString();
                         String user = userInput.getText() == null ? "" : userInput.getText().toString();
                         String pass = passInput.getText() == null ? "" : passInput.getText().toString();
+                        if (!url.trim().isEmpty() && pass.isEmpty() && hadSavedPassword) {
+                            pass = RtcIceConfig.configuredPassword(this);
+                        }
                         RtcIceConfig.save(this, url, user, pass);
                         updateStatus(url.trim().isEmpty()
                                 ? "TURN relay cleared; using default STUN."
@@ -2254,13 +2496,20 @@ public final class MainActivity extends Activity {
 
         if (saved.size() > 1) {
             builder.setNeutralButton("Saved (" + saved.size() + ")", (d, w) -> {
+                String callbackHost = callbackInput.getText() == null ? "" : callbackInput.getText().toString().trim();
+                int idx = Math.max(0, Math.min(mediaOptions.length - 1, mediaSpinner.getSelectedItemPosition()));
+                String media = mediaOptions[idx];
                 String[] names = new String[saved.size()];
                 for (int i = 0; i < saved.size(); i++) names[i] = saved.get(i).deviceId;
                 new android.app.AlertDialog.Builder(this)
                         .setTitle("Select Saved Peer")
                         .setItems(names, (d2, which) -> {
+                            if (!callbackHost.isEmpty() && !TcpControlTransport.isValidHost(callbackHost)) {
+                                updateStatus("Invalid callback host.");
+                                return;
+                            }
                             WakeProtocol.WakeInvite picked = saved.get(which);
-                            sendWakeKnockAsync(picked, "", "none");
+                            sendWakeKnockAsync(picked, callbackHost, media);
                         })
                         .setNegativeButton("Cancel", null)
                         .show();
@@ -2273,18 +2522,21 @@ public final class MainActivity extends Activity {
             WakeProtocol.WakeInvite invite, String callbackHost, String media) {
         final String myId = DeviceIdentity.getHiveId(this);
         final ConnectionService localService = service;
-        final int callbackPort = (!callbackHost.isEmpty() && localService != null && localService.isTcpListening())
-                ? localService.tcpPort()
-                : TcpControlTransport.DEFAULT_PORT;
-        updateStatus("Sending wake knock to " + invite.deviceId + "…");
+        final boolean tcpListening = localService != null && localService.isTcpListening();
+        final String effectiveCallbackHost = (!callbackHost.isEmpty() && tcpListening) ? callbackHost : "";
+        final int callbackPort = (!effectiveCallbackHost.isEmpty()) ? localService.tcpPort() : 0;
+        final boolean droppedCallback = !callbackHost.isEmpty() && !tcpListening;
+        updateStatus(droppedCallback
+                ? "TCP listener stopped; sending wake to " + invite.deviceId + " without dial-back…"
+                : "Sending wake knock to " + invite.deviceId + "…");
         Thread t = new Thread(() -> {
             WakeProtocol.SendResult res;
             try {
                 byte[] knock = WakeProtocol.createKnock(
                         invite.secretBase64Url,
                         myId,
-                        callbackHost,
-                        callbackHost.isEmpty() ? 0 : callbackPort,
+                        effectiveCallbackHost,
+                        callbackPort,
                         media,
                         System.currentTimeMillis());
                 res = WakeProtocol.sendKnock(invite, knock);
@@ -2293,10 +2545,11 @@ public final class MainActivity extends Activity {
             }
             final WakeProtocol.SendResult finalRes = res;
             runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
+                if (destroyed || isFinishing() || isDestroyed()) return;
                 if (finalRes.isOk()) {
                     updateStatus("● Wake sent to " + invite.deviceId
-                            + " (HTTP " + finalRes.httpStatus + ") — waiting for peer…");
+                            + " (HTTP " + finalRes.httpStatus + ")"
+                            + (droppedCallback ? " (no dial-back; listener stopped)" : " — waiting for peer…"));
                 } else {
                     updateStatus("Wake failed for " + invite.deviceId + ": " + finalRes.message);
                 }
@@ -2349,11 +2602,14 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
-        if (bound && peers != null) peers.removeListener(uiListener);
+        destroyed = true;
+        stopDiscoveryReceiver();
+        MultiDeviceManager oldPeers = peers;
+        if (oldPeers != null) oldPeers.removeListener(uiListener);
         closeCommandClients();
-        if (bound) {
+        if (serviceBound) {
             try { unbindService(serviceConnection); } catch (Exception ignored) {}
-            bound = false;
+            serviceBound = false;
         }
         service = null;
         peers = null;

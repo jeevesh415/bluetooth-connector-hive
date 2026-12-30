@@ -142,18 +142,23 @@ pub fn wavelength_m(freq_hz: f64) -> f64 {
 }
 
 /// Friis free-space path loss in decibels: `FSPL = 20 * log10(4π d f / c)`.
-/// Returns `0.0` for invalid inputs (`<= 0`, non-finite). Clamps lower bound at `0.0 dB`
-/// in the reactive near field (`4πdf/c < 1`).
+/// Returns `0.0` for invalid inputs (`<= 0`, non-finite) and `f64::INFINITY` on overflow.
+/// Clamps lower bound at `0.0 dB` in the reactive near field (`4πdf/c < 1`).
 pub fn fspl_db(distance_m: f64, freq_hz: f64) -> f64 {
     if !distance_m.is_finite() || !freq_hz.is_finite() || distance_m <= 0.0 || freq_hz <= 0.0 {
         return 0.0;
     }
-    let ratio = (4.0 * core::f64::consts::PI * distance_m * freq_hz) / SPEED_OF_LIGHT;
-    if !ratio.is_finite() || ratio <= 1.0 {
+    let log_ratio = (4.0 * core::f64::consts::PI / SPEED_OF_LIGHT).log10()
+        + distance_m.log10()
+        + freq_hz.log10();
+    if !log_ratio.is_finite() {
+        return if log_ratio > 0.0 { f64::INFINITY } else { 0.0 };
+    }
+    if log_ratio <= 0.0 {
         return 0.0;
     }
-    let loss = 20.0 * ratio.log10();
-    if loss.is_finite() { loss.max(0.0) } else { 0.0 }
+    let loss = 20.0 * log_ratio;
+    if loss.is_finite() { loss.max(0.0) } else { f64::INFINITY }
 }
 
 /// Received isotropic power in dBm: `Pr = Pt + Gt + Gr - FSPL(d, f) - L_excess`.
@@ -291,13 +296,22 @@ pub fn compute_link_budget(band: Band, distance_m: f64, excess_loss_db: Option<f
     }
 }
 
-/// Rank all available bands at `distance_m` from highest practical goodput to lowest.
-pub fn select_best_band(distance_m: f64, candidates: &[Band]) -> Option<LinkBudget> {
+/// Rank all available bands at `distance_m` with optional custom `excess_loss_db`.
+pub fn select_best_band_with_loss(
+    distance_m: f64,
+    candidates: &[Band],
+    excess_loss_db: Option<f64>,
+) -> Option<LinkBudget> {
     candidates
         .iter()
-        .map(|&b| compute_link_budget(b, distance_m, None))
+        .map(|&b| compute_link_budget(b, distance_m, excess_loss_db))
         .filter(|lb| lb.viable)
         .max_by(|a, b| a.practical_goodput_bps.total_cmp(&b.practical_goodput_bps))
+}
+
+/// Rank all available bands at `distance_m` from highest practical goodput to lowest.
+pub fn select_best_band(distance_m: f64, candidates: &[Band]) -> Option<LinkBudget> {
+    select_best_band_with_loss(distance_m, candidates, None)
 }
 
 #[cfg(test)]

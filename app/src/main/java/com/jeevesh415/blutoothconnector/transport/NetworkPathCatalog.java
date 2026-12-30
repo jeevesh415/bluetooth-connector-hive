@@ -26,12 +26,14 @@ public final class NetworkPathCatalog {
         public final Network network;
         public final String id;
         public final String kind;
+        public final String interfaceName;
         private final LinkProperties linkProperties;
 
-        Path(Network network, String id, String kind, LinkProperties linkProperties) {
+        Path(Network network, String id, String kind, String interfaceName, LinkProperties linkProperties) {
             this.network = network;
             this.id = id;
             this.kind = kind;
+            this.interfaceName = interfaceName == null ? "" : interfaceName;
             this.linkProperties = linkProperties;
         }
 
@@ -42,8 +44,15 @@ public final class NetworkPathCatalog {
         public boolean canRouteTo(String host) {
             if (host == null || host.isEmpty()) return false;
             if (linkProperties == null) return false;
+            String addrPart = host;
+            int scope = addrPart.indexOf('%');
+            if (scope >= 0) addrPart = addrPart.substring(0, scope);
+            if (!addrPart.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}")
+                    && !addrPart.matches("(?i)[0-9a-f:.]+")) {
+                return false;
+            }
             try {
-                InetAddress address = InetAddress.getByName(host);
+                InetAddress address = InetAddress.getByName(addrPart);
                 for (RouteInfo route : linkProperties.getRoutes()) {
                     if (route.matches(address)) return true;
                 }
@@ -64,6 +73,7 @@ public final class NetworkPathCatalog {
         }
     }
 
+    @SuppressWarnings("deprecation")
     public List<Path> snapshot() {
         if (Build.VERSION.SDK_INT < 23) return Collections.emptyList();
 
@@ -87,6 +97,7 @@ public final class NetworkPathCatalog {
                     network,
                     kind + ":" + handle,
                     kind,
+                    interfaceName,
                     linkProperties));
         }
         return result;

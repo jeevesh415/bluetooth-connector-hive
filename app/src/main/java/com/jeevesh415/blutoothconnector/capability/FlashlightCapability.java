@@ -1,6 +1,7 @@
 package com.jeevesh415.blutoothconnector.capability;
 
 import android.content.Context;
+import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
 import android.os.Handler;
@@ -11,20 +12,25 @@ import com.jeevesh415.blutoothconnector.protocol.Protocol;
 
 import org.json.JSONObject;
 
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
 /**
  * Real device flashlight/torch control capability ({@code device.torch}) using
  * Android's {@link CameraManager#setTorchMode(String, boolean)} with live OS callback tracking.
  */
 public final class FlashlightCapability implements Capability {
     public static final String ID = "device.torch";
+    private static final long INITIAL_CALLBACK_WAIT_MS = 300L;
 
     private final Context context;
+    private final Object stateLock = new Object();
     private CameraManager manager;
     private String flashCameraId;
     private HandlerThread callbackThread;
     private CameraManager.TorchCallback torchCallback;
-    private volatile boolean torchOn;
-    private volatile boolean unavailable;
+    private boolean torchOn;
+    private boolean unavailable;
 
     public FlashlightCapability(Context context) {
         this.context = context.getApplicationContext();
@@ -48,29 +54,55 @@ public final class FlashlightCapability implements Capability {
     }
 
     private void ensureCallbackLocked(CameraManager cm, String cameraId) {
-        if (torchCallback != null && cameraId.equals(flashCameraId)) {
-            return;
+        synchronized (stateLock) {
+            if (torchCallback != null && cameraId.equals(flashCameraId)) {
+                return;
+            }
         }
         closeLocked();
-        manager = cm;
-        flashCameraId = cameraId;
-        callbackThread = new HandlerThread("hive-torch-cb");
-        callbackThread.start();
-        torchCallback = new CameraManager.TorchCallback() {
+        final String boundCameraId = cameraId;
+        final CountDownLatch initialLatch = new CountDownLatch(1);
+        HandlerThread thread = new HandlerThread("hive-torch-cb");
+        thread.start();
+        CameraManager.TorchCallback cb = new CameraManager.TorchCallback() {
             @Override public void onTorchModeChanged(String id, boolean enabled) {
-                if (id.equals(flashCameraId)) {
+                if (id == null || !boundCameraId.equals(id)) return;
+                synchronized (stateLock) {
+                    if (torchCallback != this) return;
                     torchOn = enabled;
                     unavailable = false;
                 }
+                initialLatch.countDown();
             }
 
             @Override public void onTorchModeUnavailable(String id) {
-                if (id.equals(flashCameraId)) {
+                if (id == null || !boundCameraId.equals(id)) return;
+                synchronized (stateLock) {
+                    if (torchCallback != this) return;
                     unavailable = true;
                 }
+                initialLatch.countDown();
             }
         };
-        cm.registerTorchCallback(torchCallback, new Handler(callbackThread.getLooper()));
+        synchronized (stateLock) {
+            manager = cm;
+            flashCameraId = boundCameraId;
+            callbackThread = thread;
+            torchCallback = cb;
+            torchOn = false;
+            unavailable = false;
+        }
+        try {
+            cm.registerTorchCallback(cb, new Handler(thread.getLooper()));
+        } catch (RuntimeException error) {
+            closeLocked();
+            throw error;
+        }
+        try {
+            initialLatch.await(INITIAL_CALLBACK_WAIT_MS, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     @Override public synchronized Frame handle(Frame command) throws Exception {
@@ -88,18 +120,28 @@ public final class FlashlightCapability implements Capability {
         }
         ensureCallbackLocked(cm, cameraId);
 
+        boolean currentOn;
+        boolean currentUnavailable;
+        synchronized (stateLock) {
+            currentOn = torchOn;
+            currentUnavailable = unavailable;
+        }
+
         if (!"status".equals(op)) {
-            if (unavailable) {
+            if (currentUnavailable) {
                 throw new IllegalStateException("Flashlight is currently in use or unavailable");
             }
-            boolean next = "on".equals(op) || ("toggle".equals(op) && !torchOn);
+            boolean next = "on".equals(op) || ("toggle".equals(op) && !currentOn);
             cm.setTorchMode(cameraId, next);
-            torchOn = next;
+            synchronized (stateLock) {
+                torchOn = next;
+                currentOn = next;
+            }
         }
 
         JSONObject result = new JSONObject()
-                .put("available", !unavailable)
-                .put("on", torchOn);
+                .put("available", !currentUnavailable)
+                .put("on", currentOn);
         return new Frame(
                 Protocol.VERSION,
                 Protocol.RESULT,
@@ -113,36 +155,51 @@ public final class FlashlightCapability implements Capability {
     }
 
     private void closeLocked() {
-        if (manager != null && torchCallback != null) {
+        CameraManager localManager;
+        CameraManager.TorchCallback localCallback;
+        HandlerThread localThread;
+        synchronized (stateLock) {
+            localManager = manager;
+            localCallback = torchCallback;
+            localThread = callbackThread;
+            torchCallback = null;
+            callbackThread = null;
+            flashCameraId = null;
+            manager = null;
+            torchOn = false;
+            unavailable = false;
+        }
+        if (localManager != null && localCallback != null) {
             try {
-                manager.unregisterTorchCallback(torchCallback);
+                localManager.unregisterTorchCallback(localCallback);
             } catch (Exception ignored) {}
         }
-        torchCallback = null;
-        if (callbackThread != null) {
-            callbackThread.quitSafely();
-            callbackThread = null;
+        if (localThread != null) {
+            localThread.quitSafely();
         }
-        flashCameraId = null;
-        manager = null;
     }
 
     private static String findFlashCameraId(CameraManager manager) throws Exception {
-        for (String id : manager.getCameraIdList()) {
-            CameraCharacteristics chars = manager.getCameraCharacteristics(id);
-            Boolean hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
-            Integer facing = chars.get(CameraCharacteristics.LENS_FACING);
-            if (Boolean.TRUE.equals(hasFlash)
-                    && facing != null
-                    && facing == CameraCharacteristics.LENS_FACING_BACK) {
-                return id;
-            }
+        String[] ids = manager.getCameraIdList();
+        for (String id : ids) {
+            try {
+                CameraCharacteristics chars = manager.getCameraCharacteristics(id);
+                Boolean hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                Integer facing = chars.get(CameraCharacteristics.LENS_FACING);
+                if (Boolean.TRUE.equals(hasFlash)
+                        && facing != null
+                        && facing == CameraCharacteristics.LENS_FACING_BACK) {
+                    return id;
+                }
+            } catch (CameraAccessException | IllegalArgumentException ignored) {}
         }
-        for (String id : manager.getCameraIdList()) {
-            CameraCharacteristics chars = manager.getCameraCharacteristics(id);
-            if (Boolean.TRUE.equals(chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE))) {
-                return id;
-            }
+        for (String id : ids) {
+            try {
+                CameraCharacteristics chars = manager.getCameraCharacteristics(id);
+                if (Boolean.TRUE.equals(chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE))) {
+                    return id;
+                }
+            } catch (CameraAccessException | IllegalArgumentException ignored) {}
         }
         return null;
     }

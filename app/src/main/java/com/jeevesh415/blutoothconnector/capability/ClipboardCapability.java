@@ -1,6 +1,7 @@
 package com.jeevesh415.blutoothconnector.capability;
 
 import android.content.ClipData;
+import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.os.Handler;
@@ -13,6 +14,7 @@ import org.json.JSONObject;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -54,7 +56,7 @@ public final class ClipboardCapability implements Capability {
         }
 
         if ("set".equals(op)) {
-            String text = args.optString("text", "");
+            String text = strictString(args, "text");
             if (text.length() > MAX_CLIP_CHARS) {
                 throw new IllegalArgumentException("Clipboard text exceeds 8192 characters");
             }
@@ -69,17 +71,31 @@ public final class ClipboardCapability implements Capability {
 
         if ("get".equals(op)) {
             AtomicReference<String> value = new AtomicReference<>("");
+            AtomicReference<String> note = new AtomicReference<>("");
             runOnMain(() -> {
                 ClipData clip = cm.getPrimaryClip();
-                if (clip != null && clip.getItemCount() > 0) {
-                    CharSequence cs = clip.getItemAt(0).coerceToText(context);
-                    if (cs != null) {
-                        String s = cs.toString();
-                        value.set(s.length() > MAX_CLIP_CHARS ? s.substring(0, MAX_CLIP_CHARS) : s);
-                    }
+                if (clip == null || clip.getItemCount() <= 0) {
+                    note.set("Empty or blocked by Android background clipboard policy");
+                    return;
+                }
+                ClipDescription desc = clip.getDescription();
+                ClipData.Item item = clip.getItemAt(0);
+                // Never call coerceToText(context) on the main thread: it can block/OOM on content:// URIs.
+                CharSequence cs = item.getText();
+                if (cs == null && desc != null && desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML)) {
+                    cs = item.getHtmlText();
+                }
+                if (cs != null) {
+                    String s = cs.toString();
+                    value.set(s.length() > MAX_CLIP_CHARS ? s.substring(0, MAX_CLIP_CHARS) : s);
+                } else {
+                    note.set("Clipboard does not contain direct text");
                 }
             });
             String text = value.get();
+            String finalNote = text.isEmpty() && note.get().isEmpty()
+                    ? "Empty or blocked by Android background clipboard policy"
+                    : note.get();
             return new Frame(
                     Protocol.VERSION,
                     Protocol.RESULT,
@@ -87,12 +103,19 @@ public final class ClipboardCapability implements Capability {
                     System.currentTimeMillis(),
                     new JSONObject()
                             .put("text", text)
-                            .put("note", text.isEmpty()
-                                    ? "Empty or blocked by Android background clipboard policy"
-                                    : ""));
+                            .put("note", finalNote));
         }
 
         throw new IllegalArgumentException("Unsupported clipboard operation: " + op);
+    }
+
+    private static String strictString(JSONObject obj, String key) {
+        if (obj == null || !obj.has(key) || obj.isNull(key)) return "";
+        Object val = obj.opt(key);
+        if (!(val instanceof String)) {
+            throw new IllegalArgumentException(key + " must be a string");
+        }
+        return (String) val;
     }
 
     private static void runOnMain(Runnable action) throws Exception {
@@ -100,9 +123,15 @@ public final class ClipboardCapability implements Capability {
             action.run();
             return;
         }
+        Handler handler = new Handler(Looper.getMainLooper());
         CountDownLatch latch = new CountDownLatch(1);
+        AtomicBoolean cancelled = new AtomicBoolean();
         AtomicReference<Throwable> err = new AtomicReference<>();
-        new Handler(Looper.getMainLooper()).post(() -> {
+        Runnable task = () -> {
+            if (cancelled.get()) {
+                latch.countDown();
+                return;
+            }
             try {
                 action.run();
             } catch (Throwable t) {
@@ -110,8 +139,11 @@ public final class ClipboardCapability implements Capability {
             } finally {
                 latch.countDown();
             }
-        });
+        };
+        handler.post(task);
         if (!latch.await(3, TimeUnit.SECONDS)) {
+            cancelled.set(true);
+            handler.removeCallbacks(task);
             throw new IllegalStateException("Clipboard access timed out");
         }
         if (err.get() != null) {

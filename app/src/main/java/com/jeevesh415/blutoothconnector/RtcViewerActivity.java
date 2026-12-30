@@ -2,7 +2,6 @@ package com.jeevesh415.blutoothconnector;
 
 import android.app.Activity;
 import android.content.ComponentName;
-import android.content.Intent;
 import android.content.ServiceConnection;
 import android.graphics.Color;
 import android.graphics.PointF;
@@ -13,7 +12,6 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
-import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -43,6 +41,11 @@ public final class RtcViewerActivity extends Activity {
     private static final int LIVE = 0xFF5BE38A;
     private static final int DANGER = 0xFFFF6B6B;
 
+    private static final String STATE_PEER = "rtc_peer";
+    private static final String STATE_MUTED = "rtc_muted";
+    private static final String STATE_PAUSED = "rtc_paused";
+    private static final String STATE_QUALITY = "rtc_quality";
+
     private final Object renderLock = new Object();
     private volatile boolean released;
     private volatile SurfaceViewRenderer renderer;
@@ -50,6 +53,9 @@ public final class RtcViewerActivity extends Activity {
     private TextView connectionBadge;
     private TextView liveDot;
     private CheckBox controlToggle;
+    private LinearLayout audioBtn;
+    private LinearLayout pauseBtn;
+    private LinearLayout qualBtn;
     private ServiceConnection connection;
     private boolean serviceBound;
     private volatile ConnectionService service;
@@ -59,6 +65,8 @@ public final class RtcViewerActivity extends Activity {
     private float downX;
     private float downY;
     private long downAt;
+    private boolean trackingGesture;
+    private int activePointerId = MotionEvent.INVALID_POINTER_ID;
     private int touchSlop;
 
     private EglBase eglBase;
@@ -72,6 +80,12 @@ public final class RtcViewerActivity extends Activity {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         touchSlop = ViewConfiguration.get(this).getScaledTouchSlop();
+        if (state != null) {
+            peerAddress = state.getString(STATE_PEER, peerAddress);
+            audioMuted = state.getBoolean(STATE_MUTED, false);
+            streamPaused = state.getBoolean(STATE_PAUSED, false);
+            qualityIdx = Math.max(0, Math.min(2, state.getInt(STATE_QUALITY, 1)));
+        }
         String requestedPeer = getIntent().getStringExtra("peer_address");
         if (requestedPeer != null && !requestedPeer.isEmpty()) {
             peerAddress = requestedPeer;
@@ -87,44 +101,51 @@ public final class RtcViewerActivity extends Activity {
         HiveUi.applyEdgeToEdgeInsets(overlay, 0, 0, 0, 0);
         root.addView(overlay, new FrameLayout.LayoutParams(-1, -1));
 
+        // Non-overlapping horizontal top header holding peer badge and live pill.
+        LinearLayout topHeader = new LinearLayout(this);
+        topHeader.setOrientation(LinearLayout.HORIZONTAL);
+        topHeader.setGravity(Gravity.CENTER_VERTICAL);
+        topHeader.setPadding(dp(14), dp(14), dp(14), 0);
+
         LinearLayout peerCard = new LinearLayout(this);
         peerCard.setOrientation(LinearLayout.VERTICAL);
-        peerCard.setPadding(dp(16), dp(12), dp(16), dp(12));
-        peerCard.setBackground(roundBackground(0xCC101820, dp(18), 0x443B5664));
+        peerCard.setPadding(dp(14), dp(10), dp(14), dp(10));
+        peerCard.setBackground(roundBackground(0xCC101820, dp(16), 0x443B5664));
 
         TextView eyebrow = label("REMOTE DEVICE", 10, 0xFF8EA7B4);
         eyebrow.setLetterSpacing(0.14f);
         peerCard.addView(eyebrow);
 
-        connectionBadge = label("Connecting…", 13, Color.WHITE);
+        connectionBadge = label("Connecting…", 12, Color.WHITE);
+        connectionBadge.setMaxLines(1);
+        connectionBadge.setEllipsize(android.text.TextUtils.TruncateAt.END);
         peerCard.addView(connectionBadge);
 
         LinearLayout.LayoutParams peerParams = new LinearLayout.LayoutParams(-2, -2);
-        peerParams.topMargin = dp(4);
-        peerCard.addView(label("SCREEN + CONTROL", 10, ACCENT), peerParams);
+        peerParams.topMargin = dp(2);
+        peerCard.addView(label("SCREEN + CONTROL", 9, ACCENT), peerParams);
 
-        FrameLayout.LayoutParams peerCardParams =
-                new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
-        peerCardParams.setMargins(dp(16), dp(14), dp(16), 0);
-        overlay.addView(peerCard, peerCardParams);
+        LinearLayout.LayoutParams peerCardLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        peerCardLp.rightMargin = dp(10);
+        topHeader.addView(peerCard, peerCardLp);
 
         LinearLayout livePill = new LinearLayout(this);
         livePill.setGravity(Gravity.CENTER_VERTICAL);
-        livePill.setPadding(dp(12), dp(7), dp(12), dp(7));
+        livePill.setPadding(dp(10), dp(7), dp(10), dp(7));
         livePill.setBackground(roundBackground(0xCC101820, dp(20), 0x443B5664));
 
         liveDot = label("●", 10, ACCENT);
         livePill.addView(liveDot);
 
-        status = label("Starting secure stream…", 11, Color.WHITE);
+        status = label("Starting…", 11, Color.WHITE);
+        status.setMaxLines(1);
+        status.setEllipsize(android.text.TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams statusTextParams = new LinearLayout.LayoutParams(-2, -2);
         statusTextParams.leftMargin = dp(6);
         livePill.addView(status, statusTextParams);
 
-        FrameLayout.LayoutParams liveParams =
-                new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        liveParams.topMargin = dp(18);
-        overlay.addView(livePill, liveParams);
+        topHeader.addView(livePill, new LinearLayout.LayoutParams(-2, -2));
+        overlay.addView(topHeader, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
 
         LinearLayout palette = new LinearLayout(this);
         palette.setOrientation(LinearLayout.VERTICAL);
@@ -161,7 +182,10 @@ public final class RtcViewerActivity extends Activity {
         flipCam.setOnClickListener(v -> switchRemoteCameraAsync());
         palette.addView(flipCam, tileParams());
 
-        LinearLayout audioBtn = vectorTile(R.drawable.ic_mic, "Audio", HiveUi.VIOLET);
+        audioBtn = vectorTile(
+                audioMuted ? R.drawable.ic_mic_off : R.drawable.ic_mic,
+                audioMuted ? "Muted" : "Audio",
+                audioMuted ? DANGER : HiveUi.VIOLET);
         audioBtn.setOnClickListener(v -> toggleAudioMute(audioBtn));
         palette.addView(audioBtn, tileParams());
 
@@ -169,11 +193,15 @@ public final class RtcViewerActivity extends Activity {
         shotBtn.setOnClickListener(v -> captureScreenshot());
         palette.addView(shotBtn, tileParams());
 
-        LinearLayout pauseBtn = vectorTile(R.drawable.ic_pause, "Pause", HiveUi.AMBER);
+        pauseBtn = vectorTile(
+                streamPaused ? R.drawable.ic_play : R.drawable.ic_pause,
+                streamPaused ? "Resume" : "Pause",
+                streamPaused ? LIVE : HiveUi.AMBER);
         pauseBtn.setOnClickListener(v -> togglePrivacyPause(pauseBtn));
         palette.addView(pauseBtn, tileParams());
 
-        LinearLayout qualBtn = vectorTile(R.drawable.ic_hd, "720p", ACCENT);
+        String qualLabel = qualityIdx == 0 ? "480p" : (qualityIdx == 1 ? "720p" : "1080p");
+        qualBtn = vectorTile(R.drawable.ic_hd, qualLabel, ACCENT);
         qualBtn.setOnClickListener(v -> cycleQuality(qualBtn));
         palette.addView(qualBtn, tileParams());
 
@@ -212,14 +240,27 @@ public final class RtcViewerActivity extends Activity {
         setContentView(root);
         HiveUi.styleSystemBars(this, Color.BLACK);
 
-        eglBase = EglBase.create();
-        renderer.init(eglBase.getEglBaseContext(), null);
-        renderer.setEnableHardwareScaler(true);
-        renderer.setMirror(false);
-        renderer.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT);
-        renderer.setOnTouchListener(this::handleTouch);
+        try {
+            eglBase = EglBase.create();
+            renderer.init(eglBase.getEglBaseContext(), null);
+            renderer.setEnableHardwareScaler(true);
+            renderer.setMirror(false);
+            renderer.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT);
+            renderer.setOnTouchListener(this::handleTouch);
+        } catch (RuntimeException error) {
+            HiveUi.showStartupError(this, "RtcViewerActivity", error);
+            return;
+        }
 
         bindConnectionService();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        if (peerAddress != null) outState.putString(STATE_PEER, peerAddress);
+        outState.putBoolean(STATE_MUTED, audioMuted);
+        outState.putBoolean(STATE_PAUSED, streamPaused);
+        outState.putInt(STATE_QUALITY, qualityIdx);
     }
 
     private void bindConnectionService() {
@@ -228,8 +269,11 @@ public final class RtcViewerActivity extends Activity {
                 ConnectionService.LocalBinder local = (ConnectionService.LocalBinder) binder;
                 service = local.service();
                 peers = service == null ? null : service.peers();
-                if (peerAddress == null && peers != null && !peers.sessions().isEmpty()) {
-                    peerAddress = peers.sessions().iterator().next().address();
+                if (peerAddress == null && peers != null) {
+                    java.util.List<DeviceSession> list = peers.sessions();
+                    if (!list.isEmpty()) {
+                        peerAddress = list.get(0).address();
+                    }
                 }
 
                 rtcListener = new RtcPeerManager.Listener() {
@@ -264,13 +308,15 @@ public final class RtcViewerActivity extends Activity {
                     }
                 };
                 if (service != null) {
-                    service.rtc().setListener(rtcListener);
+                    service.rtc().addListener(rtcListener);
                 }
 
-                status.setText(
-                        peerAddress == null
-                                ? "Waiting for a connected publisher…"
-                                : "Waiting for screen stream…");
+                if (status != null) {
+                    status.setText(
+                            peerAddress == null
+                                    ? "Waiting for a connected publisher…"
+                                    : "Waiting for screen stream…");
+                }
             }
 
             @Override public void onServiceDisconnected(ComponentName name) {
@@ -284,7 +330,7 @@ public final class RtcViewerActivity extends Activity {
         try {
             serviceBound = ConnectionService.attach(this, connection);
         } catch (Exception error) {
-            status.setText("Connection service error");
+            if (status != null) status.setText("Connection service error");
         }
     }
 
@@ -305,23 +351,37 @@ public final class RtcViewerActivity extends Activity {
     }
 
     private void attachTrack(VideoTrack track, String peer) {
+        VideoTrack oldTrack;
+        VideoSink oldSink;
         synchronized (renderLock) {
             if (released || renderer == null || track == null) return;
-            if (activeTrack != null && activeSink != null) {
-                try { activeTrack.removeSink(activeSink); } catch (Exception ignored) {}
-            }
-            activeTrack = track;
-            activeSink = frame -> {
+            oldTrack = activeTrack;
+            oldSink = activeSink;
+            final SurfaceViewRenderer targetRenderer = renderer;
+            VideoSink nextSink = frame -> {
                 if (frame == null) return;
                 synchronized (renderLock) {
-                    if (released || renderer == null) return;
+                    if (released || renderer != targetRenderer) return;
                     long rw = Math.max(1, frame.getRotatedWidth());
                     long rh = Math.max(1, frame.getRotatedHeight());
                     remoteDims.set((rw << 32) | (rh & 0xFFFFFFFFL));
-                    renderer.onFrame(frame);
+                    targetRenderer.onFrame(frame);
                 }
             };
-            track.addSink(activeSink);
+            activeTrack = track;
+            activeSink = nextSink;
+        }
+        // Perform WebRTC removeSink/addSink outside renderLock to avoid AB-BA deadlock.
+        if (oldTrack != null && oldSink != null) {
+            try { oldTrack.removeSink(oldSink); } catch (Exception ignored) {}
+        }
+        VideoSink currentSink;
+        synchronized (renderLock) {
+            if (released || activeTrack != track) return;
+            currentSink = activeSink;
+        }
+        if (currentSink != null) {
+            try { track.addSink(currentSink); } catch (Exception ignored) {}
         }
 
         if (connectionBadge != null) connectionBadge.setText(peer + "  •  LIVE");
@@ -347,7 +407,7 @@ public final class RtcViewerActivity extends Activity {
         float left = (viewWidth - contentWidth) / 2f;
         float top = (viewHeight - contentHeight) / 2f;
         if (x < left || x > left + contentWidth || y < top || y > top + contentHeight) {
-            return null; // Ignore touches inside letterbox bars.
+            return null;
         }
         float nx = clamp((x - left) / Math.max(1f, contentWidth), 0f, 1f);
         float ny = clamp((y - top) / Math.max(1f, contentHeight), 0f, 1f);
@@ -360,17 +420,28 @@ public final class RtcViewerActivity extends Activity {
         if (localService == null || peer == null) return true;
         if (controlToggle != null && !controlToggle.isChecked()) return true;
 
-        float x = clamp(event.getX(), 0, view.getWidth());
-        float y = clamp(event.getY(), 0, view.getHeight());
-
+        int action = event.getActionMasked();
         try {
-            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                downX = x;
-                downY = y;
+            if (action == MotionEvent.ACTION_DOWN) {
+                activePointerId = event.getPointerId(0);
+                downX = clamp(event.getX(0), 0, view.getWidth());
+                downY = clamp(event.getY(0), 0, view.getHeight());
                 downAt = System.currentTimeMillis();
+                trackingGesture = true;
                 return true;
             }
-            if (event.getActionMasked() == MotionEvent.ACTION_UP) {
+            if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_CANCEL) {
+                trackingGesture = false;
+                activePointerId = MotionEvent.INVALID_POINTER_ID;
+                return true;
+            }
+            if (action == MotionEvent.ACTION_UP && trackingGesture) {
+                int idx = event.findPointerIndex(activePointerId);
+                trackingGesture = false;
+                activePointerId = MotionEvent.INVALID_POINTER_ID;
+                if (idx < 0) return true;
+                float x = clamp(event.getX(idx), 0, view.getWidth());
+                float y = clamp(event.getY(idx), 0, view.getHeight());
                 PointF start = mapToRemote(view, downX, downY);
                 PointF end = mapToRemote(view, x, y);
                 if (start == null || end == null) return true;
@@ -426,14 +497,19 @@ public final class RtcViewerActivity extends Activity {
             if (status != null) status.setText("No active stream");
             return;
         }
-        audioMuted = !audioMuted;
-        localService.rtc().setRemoteAudioEnabled(peer, !audioMuted);
-        updateVectorTile(
-                btn,
-                audioMuted ? R.drawable.ic_mic_off : R.drawable.ic_mic,
-                audioMuted ? "Muted" : "Audio",
-                audioMuted ? DANGER : HiveUi.VIOLET);
-        if (status != null) status.setText(audioMuted ? "Remote audio muted" : "Remote audio unmuted");
+        boolean nextMuted = !audioMuted;
+        try {
+            localService.rtc().setRemoteAudioEnabled(peer, !nextMuted);
+            audioMuted = nextMuted;
+            updateVectorTile(
+                    btn,
+                    audioMuted ? R.drawable.ic_mic_off : R.drawable.ic_mic,
+                    audioMuted ? "Muted" : "Audio",
+                    audioMuted ? DANGER : HiveUi.VIOLET);
+            if (status != null) status.setText(audioMuted ? "Remote audio muted" : "Remote audio unmuted");
+        } catch (Exception error) {
+            if (status != null) status.setText("Audio toggle failed");
+        }
     }
 
     private void togglePrivacyPause(LinearLayout btn) {
@@ -450,17 +526,18 @@ public final class RtcViewerActivity extends Activity {
             return;
         }
         final boolean next = !streamPaused;
-        streamPaused = next;
-        updateVectorTile(
-                btn,
-                next ? R.drawable.ic_play : R.drawable.ic_pause,
-                next ? "Resume" : "Pause",
-                next ? LIVE : HiveUi.AMBER);
         Thread t = new Thread(() -> {
             try {
                 localService.rtc().requestPause(session, next);
                 runOnUiThread(() -> {
-                    if (!isFinishing() && !isDestroyed() && status != null) {
+                    if (isFinishing() || isDestroyed()) return;
+                    streamPaused = next;
+                    updateVectorTile(
+                            btn,
+                            next ? R.drawable.ic_play : R.drawable.ic_pause,
+                            next ? "Resume" : "Pause",
+                            next ? LIVE : HiveUi.AMBER);
+                    if (status != null) {
                         status.setText(next ? "Stream paused (privacy)" : "Stream resumed");
                     }
                 });
@@ -489,17 +566,19 @@ public final class RtcViewerActivity extends Activity {
             if (status != null) status.setText("Peer disconnected");
             return;
         }
-        qualityIdx = (qualityIdx + 1) % 3;
-        final int w = qualityIdx == 0 ? 854 : (qualityIdx == 1 ? 1280 : 1920);
-        final int h = qualityIdx == 0 ? 480 : (qualityIdx == 1 ? 720 : 1080);
-        final int fps = qualityIdx == 0 ? 24 : 30;
-        final String label = qualityIdx == 0 ? "480p" : (qualityIdx == 1 ? "720p" : "1080p");
-        updateVectorTile(btn, R.drawable.ic_hd, label, ACCENT);
+        final int nextIdx = (qualityIdx + 1) % 3;
+        final int w = nextIdx == 0 ? 854 : (nextIdx == 1 ? 1280 : 1920);
+        final int h = nextIdx == 0 ? 480 : (nextIdx == 1 ? 720 : 1080);
+        final int fps = nextIdx == 0 ? 24 : 30;
+        final String label = nextIdx == 0 ? "480p" : (nextIdx == 1 ? "720p" : "1080p");
         Thread t = new Thread(() -> {
             try {
                 localService.rtc().requestQuality(session, w, h, fps);
                 runOnUiThread(() -> {
-                    if (!isFinishing() && !isDestroyed() && status != null) {
+                    if (isFinishing() || isDestroyed()) return;
+                    qualityIdx = nextIdx;
+                    updateVectorTile(btn, R.drawable.ic_hd, label, ACCENT);
+                    if (status != null) {
                         status.setText("Requested " + label + " @ " + fps + "fps");
                     }
                 });
@@ -517,53 +596,63 @@ public final class RtcViewerActivity extends Activity {
 
     private void captureScreenshot() {
         final SurfaceViewRenderer view = renderer;
-        if (view == null || view.getWidth() <= 0 || view.getHeight() <= 0) {
+        if (view == null || view.getWidth() <= 0 || view.getHeight() <= 0
+                || view.getHolder() == null
+                || view.getHolder().getSurface() == null
+                || !view.getHolder().getSurface().isValid()) {
             if (status != null) status.setText("No video frame to capture");
             return;
         }
         final android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(
                 view.getWidth(), view.getHeight(), android.graphics.Bitmap.Config.ARGB_8888);
-        android.view.PixelCopy.request(
-                view,
-                bmp,
-                result -> {
-                    if (result != android.view.PixelCopy.SUCCESS) {
-                        bmp.recycle();
-                        runOnUiThread(() -> {
-                            if (!isFinishing() && !isDestroyed() && status != null) {
-                                status.setText("Screenshot failed (" + result + ")");
-                            }
-                        });
-                        return;
-                    }
-                    Thread saver = new Thread(() -> {
-                        try {
-                            java.io.File dir = getExternalFilesDir(android.os.Environment.DIRECTORY_PICTURES);
-                            if (dir == null) dir = new java.io.File(getFilesDir(), "screenshots");
-                            if (!dir.exists()) dir.mkdirs();
-                            java.io.File out = new java.io.File(dir, "hive-shot-" + System.currentTimeMillis() + ".png");
-                            try (java.io.FileOutputStream fos = new java.io.FileOutputStream(out)) {
-                                bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 95, fos);
-                            }
-                            runOnUiThread(() -> {
-                                if (!isFinishing() && !isDestroyed() && status != null) {
-                                    status.setText("Saved " + out.getName());
-                                }
-                            });
-                        } catch (Exception e) {
-                            runOnUiThread(() -> {
-                                if (!isFinishing() && !isDestroyed() && status != null) {
-                                    status.setText("Save failed: " + e.getMessage());
-                                }
-                            });
-                        } finally {
+        try {
+            android.view.PixelCopy.request(
+                    view,
+                    bmp,
+                    result -> {
+                        if (result != android.view.PixelCopy.SUCCESS) {
                             bmp.recycle();
+                            runOnUiThread(() -> {
+                                if (!isFinishing() && !isDestroyed() && status != null) {
+                                    status.setText("Screenshot failed (" + result + ")");
+                                }
+                            });
+                            return;
                         }
-                    }, "rtc-shot-save");
-                    saver.setDaemon(true);
-                    saver.start();
-                },
-                new android.os.Handler(android.os.Looper.getMainLooper()));
+                        Thread saver = new Thread(() -> {
+                            try {
+                                java.io.File dir = getExternalFilesDir(android.os.Environment.DIRECTORY_PICTURES);
+                                if (dir == null) dir = new java.io.File(getFilesDir(), "screenshots");
+                                if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory()) {
+                                    throw new java.io.IOException("Cannot create screenshots directory");
+                                }
+                                java.io.File out = new java.io.File(dir, "hive-shot-" + System.currentTimeMillis() + ".png");
+                                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(out)) {
+                                    bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 95, fos);
+                                }
+                                runOnUiThread(() -> {
+                                    if (!isFinishing() && !isDestroyed() && status != null) {
+                                        status.setText("Saved " + out.getName());
+                                    }
+                                });
+                            } catch (Exception e) {
+                                runOnUiThread(() -> {
+                                    if (!isFinishing() && !isDestroyed() && status != null) {
+                                        status.setText("Save failed: " + e.getMessage());
+                                    }
+                                });
+                            } finally {
+                                bmp.recycle();
+                            }
+                        }, "rtc-shot-save");
+                        saver.setDaemon(true);
+                        saver.start();
+                    },
+                    new android.os.Handler(android.os.Looper.getMainLooper()));
+        } catch (IllegalArgumentException surfaceLost) {
+            bmp.recycle();
+            if (status != null) status.setText("Video surface unavailable");
+        }
     }
 
     private void switchRemoteCameraAsync() {
@@ -713,26 +802,35 @@ public final class RtcViewerActivity extends Activity {
 
     @Override protected void onDestroy() {
         if (service != null && rtcListener != null) {
-            try { service.rtc().clearListener(rtcListener); } catch (Exception ignored) {}
+            try { service.rtc().removeListener(rtcListener); } catch (Exception ignored) {}
         }
         if (isFinishing()) {
             stopRemoteStreamAsync();
         }
+        VideoTrack oldTrack;
+        VideoSink oldSink;
+        SurfaceViewRenderer oldRenderer;
+        EglBase oldEgl;
         synchronized (renderLock) {
             released = true;
-            if (activeTrack != null && activeSink != null) {
-                try { activeTrack.removeSink(activeSink); } catch (Exception ignored) {}
-            }
+            oldTrack = activeTrack;
+            oldSink = activeSink;
+            oldRenderer = renderer;
+            oldEgl = eglBase;
             activeTrack = null;
             activeSink = null;
-            if (renderer != null) {
-                try { renderer.release(); } catch (Exception ignored) {}
-                renderer = null;
-            }
-            if (eglBase != null) {
-                try { eglBase.release(); } catch (Exception ignored) {}
-                eglBase = null;
-            }
+            renderer = null;
+            eglBase = null;
+        }
+        // Release WebRTC sinks and EGL outside renderLock to avoid AB-BA deadlock.
+        if (oldTrack != null && oldSink != null) {
+            try { oldTrack.removeSink(oldSink); } catch (Exception ignored) {}
+        }
+        if (oldRenderer != null) {
+            try { oldRenderer.release(); } catch (Exception ignored) {}
+        }
+        if (oldEgl != null) {
+            try { oldEgl.release(); } catch (Exception ignored) {}
         }
         if (serviceBound && connection != null) {
             try { unbindService(connection); } catch (Exception ignored) {}

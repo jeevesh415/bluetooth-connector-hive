@@ -16,14 +16,14 @@ mod json;
 mod oauth;
 
 use std::io::{self, BufRead, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hive_core::crypto::{ct_eq, random_bytes_32};
-use hive_core::math::{optimal_inflight_window, recommended_fec_parity, KalmanMotion1D};
-use hive_core::photon::{compute_link_budget, select_best_band, Band};
+use hive_core::math::{optimal_inflight_window_f64, recommended_fec_parity, KalmanMotion1D};
+use hive_core::photon::{compute_link_budget, select_best_band_with_loss, Band};
 use hive_core::protocol::{
     compute_client_auth_proof, derive_session_key, validate_header, verify_server_auth_ok, Frame,
     FrameKind, AUTH_TAG_LEN, HEADER_LEN, MAX_UNAUTH_PAYLOAD_LEN, SESSION_NONCE_LEN,
@@ -79,27 +79,49 @@ fn tools_list_json() -> &'static str {
     ]}"#
 }
 
-fn is_allowed_agent_addr(addr: &str) -> Result<(), String> {
-    if let Ok(sock) = addr.parse::<SocketAddr>() {
-        if sock.ip().is_loopback() {
-            return Ok(());
-        }
-    } else if addr.starts_with("localhost:") {
-        return Ok(());
-    }
+fn is_allowlisted_host(addr: &str) -> bool {
     if let Ok(allowlist) = std::env::var("HIVE_MCP_ALLOWED_HOSTS") {
-        if allowlist
+        return allowlist
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .any(|entry| entry == addr)
-        {
-            return Ok(());
-        }
+            .any(|entry| entry == addr);
     }
-    Err(format!(
-        "target address '{addr}' is not loopback or in HIVE_MCP_ALLOWED_HOSTS"
-    ))
+    false
+}
+
+fn resolve_allowed_agent_addr(addr: &str) -> Result<SocketAddr, String> {
+    if let Ok(sock) = addr.parse::<SocketAddr>() {
+        if sock.ip().is_loopback() || is_allowlisted_host(addr) {
+            return Ok(sock);
+        }
+        return Err(format!(
+            "target address '{addr}' is not loopback or in HIVE_MCP_ALLOWED_HOSTS"
+        ));
+    }
+    let allowlisted = is_allowlisted_host(addr);
+    let is_localhost_port = addr
+        .strip_prefix("localhost:")
+        .and_then(|p| p.parse::<u16>().ok())
+        .is_some();
+    if !allowlisted && !is_localhost_port {
+        return Err(format!(
+            "target address '{addr}' is not loopback or in HIVE_MCP_ALLOWED_HOSTS"
+        ));
+    }
+    let mut addrs = addr
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve failed ({addr}): {e}"))?;
+    let first = addrs
+        .next()
+        .ok_or_else(|| format!("resolve failed ({addr}): no addresses"))?;
+    if !allowlisted && !first.ip().is_loopback() {
+        return Err(format!(
+            "target address '{addr}' resolved to non-loopback IP {}",
+            first.ip()
+        ));
+    }
+    Ok(first)
 }
 
 fn check_auth(
@@ -179,13 +201,13 @@ fn exchange_agent_frame(
     session_key: Option<&[u8]>,
     expected_kind: FrameKind,
 ) -> Result<(Frame, f64), String> {
-    is_allowed_agent_addr(addr)?;
+    let sock_addr = resolve_allowed_agent_addr(addr)?;
     let start = Instant::now();
-    let mut stream = TcpStream::connect(addr)
+    let timeout = Duration::from_secs(3);
+    let mut stream = TcpStream::connect_timeout(&sock_addr, timeout)
         .map_err(|e| format!("connect failed ({addr}): {e}"))?;
-    let timeout = Some(Duration::from_secs(3));
-    let _ = stream.set_read_timeout(timeout);
-    let _ = stream.set_write_timeout(timeout);
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
 
     // Perform mutual fresh-nonce handshake when master key is configured.
     let ephemeral_key: Option<[u8; 32]> = match session_key {
@@ -265,6 +287,11 @@ fn call_tool(
                 (false, true) => "oauth-pkce-required",
                 (false, false) => "local-open",
             };
+            let oauth_state = if oauth_store.is_some() {
+                "rfc7636-s256-loopback"
+            } else {
+                "disabled"
+            };
             let wire_auth = if session_key.is_some() {
                 "hmac-sha256-mutual-nonce-kdf-v2"
             } else {
@@ -272,7 +299,7 @@ fn call_tool(
             };
             tool_text(
                 &format!(
-                    "{{\"engine\":\"hive-core\",\"version\":\"0.1.0\",\"mcp_protocol\":\"{MCP_PROTOCOL_VERSION}\",\"mcp_auth\":\"{auth_mode}\",\"wire_auth\":\"{wire_auth}\",\"photon_physics\":\"enabled\",\"oauth_pkce\":\"rfc7636-s256-loopback\"}}"
+                    "{{\"engine\":\"hive-core\",\"version\":\"0.1.0\",\"mcp_protocol\":\"{MCP_PROTOCOL_VERSION}\",\"mcp_auth\":\"{auth_mode}\",\"wire_auth\":\"{wire_auth}\",\"photon_physics\":\"enabled\",\"oauth_pkce\":\"{oauth_state}\"}}"
                 ),
                 false,
             )
@@ -302,7 +329,7 @@ fn call_tool(
                         );
                     }
                 },
-                _ => match select_best_band(distance, &Band::ALL) {
+                _ => match select_best_band_with_loss(distance, &Band::ALL, excess) {
                     Some(best) => best,
                     None => compute_link_budget(Band::BtClassic2400, distance, excess),
                 },
@@ -371,7 +398,7 @@ fn call_tool(
                 .get("chunk_bytes")
                 .and_then(Json::as_u64)
                 .unwrap_or(1_048_576)
-                .clamp(1, MAX_CHUNK_BYTES) as usize;
+                .clamp(1, MAX_CHUNK_BYTES);
             let shards = args
                 .get("data_shards")
                 .and_then(Json::as_u64)
@@ -381,8 +408,9 @@ fn call_tool(
             if !bps.is_finite() || !rtt.is_finite() || !loss.is_finite() {
                 return tool_text("Numeric parameters must be finite.", true);
             }
-            let clamped_loss = loss.clamp(0.0, 0.99);
-            let window = optimal_inflight_window(bps, rtt, chunk, 1, 64);
+            let clamped_loss = loss.clamp(0.0, 0.49);
+            let bytes_per_sec = bps / 8.0;
+            let window = optimal_inflight_window_f64(bytes_per_sec, rtt, chunk as f64, 1, 64);
             let parity = recommended_fec_parity(shards, clamped_loss);
             tool_text(
                 &format!(
@@ -397,15 +425,22 @@ fn call_tool(
                 return tool_text("lookahead_sec must be finite.", true);
             }
             let mut kf = KalmanMotion1D::default();
+            let mut count = 0usize;
             if let Some(Json::Arr(samples)) = args.get("samples") {
                 for s in samples {
                     if let (Some(pos), Some(t)) = (
                         s.get("pos").and_then(Json::as_f64),
                         s.get("t_sec").and_then(Json::as_f64),
                     ) {
-                        kf.update(pos, t);
+                        if pos.is_finite() && t.is_finite() {
+                            kf.update(pos, t);
+                            count += 1;
+                        }
                     }
                 }
+            }
+            if count == 0 {
+                return tool_text("samples must contain at least one finite {pos, t_sec} entry.", true);
             }
             let pos = kf.position();
             let vel = kf.velocity();
@@ -590,7 +625,13 @@ fn main() -> io::Result<()> {
             ))
         }
         Ok(s) => Some(s.into_bytes()),
-        Err(_) => None,
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "HIVE_SESSION_KEY is set but contains invalid UTF-8",
+            ))
+        }
     };
     let mcp_bearer = match std::env::var("HIVE_MCP_BEARER_TOKEN") {
         Ok(s) if s.is_empty() => {
@@ -600,7 +641,13 @@ fn main() -> io::Result<()> {
             ))
         }
         Ok(s) => Some(s.into_bytes()),
-        Err(_) => None,
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "HIVE_MCP_BEARER_TOKEN is set but contains invalid UTF-8",
+            ))
+        }
     };
 
     let mut oauth_bind: Option<String> = None;
@@ -693,13 +740,30 @@ mod tests {
     #[test]
     fn mcp_transfer_plan_photon_budget_and_kalman_tools() {
         let plan = handle_rpc_line(
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hive_optimal_transfer_plan","arguments":{"throughput_bps":100000000,"rtt_ms":20,"chunk_bytes":1048576,"data_shards":16,"loss_rate":0.05}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hive_optimal_transfer_plan","arguments":{"throughput_bps":800000000,"rtt_ms":20,"chunk_bytes":1048576,"data_shards":16,"loss_rate":0.05}}}"#,
             None,
             None,
         )
         .unwrap();
-        assert!(plan.contains("\\\"optimal_inflight_chunks\\\":2"));
+        assert!(plan.contains("\\\"optimal_inflight_chunks\\\":2"), "unexpected plan: {plan}");
         assert!(plan.contains("\"isError\":false"));
+
+        let plan_100m = handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"hive_optimal_transfer_plan","arguments":{"throughput_bps":100000000,"rtt_ms":20,"chunk_bytes":1048576,"data_shards":16,"loss_rate":0.9}}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(plan_100m.contains("\\\"optimal_inflight_chunks\\\":1"), "unexpected 100Mbps plan: {plan_100m}");
+        assert!(plan_100m.contains("\\\"loss_rate\\\":0.4900"), "loss clamp mismatch: {plan_100m}");
+
+        let status = handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"hive_status","arguments":{}}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(status.contains("\\\"oauth_pkce\\\":\\\"disabled\\\""), "unexpected status: {status}");
 
         let photon = handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"hive_photon_link_budget","arguments":{"distance_m":3.0,"band":"wifi6"}}}"#,
@@ -710,6 +774,14 @@ mod tests {
         assert!(photon.contains("wifi-6ghz"));
         assert!(photon.contains("shannon_capacity_bps"));
         assert!(photon.contains("\"isError\":false"));
+
+        let empty_pred = handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"hive_predict_pointer","arguments":{"lookahead_sec":0.05,"samples":[]}}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(empty_pred.contains("\"isError\":true"));
 
         let pred = handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"hive_predict_pointer","arguments":{"lookahead_sec":0.05,"samples":[{"pos":0.1,"t_sec":0.0},{"pos":0.15,"t_sec":0.1},{"pos":0.20,"t_sec":0.2}]}}}"#,

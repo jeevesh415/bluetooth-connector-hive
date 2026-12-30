@@ -101,6 +101,9 @@ impl PathState {
 
     pub fn observe_failure(&mut self) {
         self.failure_ewma = (0.35 + 0.65 * self.failure_ewma).clamp(0.0, 1.0);
+        if self.ewma_rate_bps > 0.0 && self.ewma_rate_bps.is_finite() {
+            self.ewma_rate_bps *= 0.8;
+        }
         self.rtt.on_timeout();
         self.observations = self.observations.saturating_add(1);
     }
@@ -127,7 +130,7 @@ impl PathState {
         let rate_score = self.effective_rate_bps().max(0.0).ln_1p();
         let latency_penalty = (self.rtt.srtt_ms() + 0.5 * self.rtt.rttvar_ms()).max(0.0).ln_1p();
         let instability_penalty = 0.8 * self.instability();
-        let failure_penalty = 2.0 * self.failure_ewma;
+        let failure_penalty = 12.0 * self.failure_ewma;
 
         let exploration = if self.observations == 0 {
             0.5
@@ -218,7 +221,16 @@ impl HiveScheduler {
     }
 
     pub fn allocate(&self, chunk_bytes: usize, min_window: usize, max_window: usize) -> Vec<Allocation> {
-        let active: Vec<&PathState> = self.paths.values().filter(|p| p.active).collect();
+        let healthy: Vec<&PathState> = self
+            .paths
+            .values()
+            .filter(|p| p.active && p.failure_ewma < 0.85)
+            .collect();
+        let active: Vec<&PathState> = if !healthy.is_empty() {
+            healthy
+        } else {
+            self.paths.values().filter(|p| p.active).collect()
+        };
         if active.is_empty() {
             return Vec::new();
         }

@@ -89,9 +89,26 @@ public final class UnifiedPushClient {
             throw new IllegalArgumentException("Distributor package required");
         }
         String pkg = distributorPackage.trim();
+        boolean installed = false;
+        for (DistributorInfo info : listDistributors(context)) {
+            if (pkg.equals(info.packageName)) {
+                installed = true;
+                break;
+            }
+        }
+        if (!installed) {
+            throw new IllegalArgumentException("Selected UnifiedPush distributor is not installed");
+        }
         String existingPkg = UnifiedPushStore.distributorPackage(context);
-        String token = UnifiedPushStore.connectionToken(context);
+        String existingToken = UnifiedPushStore.connectionToken(context);
+        String token = existingToken;
         if (token.isEmpty() || !pkg.equals(existingPkg)) {
+            if (!existingPkg.isEmpty() && !existingToken.isEmpty() && !pkg.equals(existingPkg)) {
+                Intent oldUnreg = new Intent(ACTION_UNREGISTER);
+                oldUnreg.setPackage(existingPkg);
+                oldUnreg.putExtra(EXTRA_TOKEN, existingToken);
+                try { sendWithIdentity(context, oldUnreg); } catch (Exception ignored) {}
+            }
             token = UUID.randomUUID().toString();
             UnifiedPushStore.setEndpoint(context, "");
         }

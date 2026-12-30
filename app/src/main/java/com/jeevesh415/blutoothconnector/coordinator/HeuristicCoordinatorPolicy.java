@@ -59,9 +59,14 @@ public final class HeuristicCoordinatorPolicy implements CoordinatorPolicy {
 
             if (!fresh) {
                 anyHighRisk = true;
-                // Hard-demote stale/failing links so a lying cached Wi-Fi rate cannot beat a healthy link.
-                float demote = -10.5f - 2.0f * obs.failureEwma
-                        - 0.001f * Math.min(3500f, Math.max(0f, obs.timeSinceAckMs));
+                // Keep demotion ordered above SafetyShield's -12f clamp so worst links stay ranked below recovering ones.
+                float clampedFail = Float.isFinite(obs.failureEwma)
+                        ? Math.max(0f, Math.min(1f, obs.failureEwma))
+                        : 1f;
+                float clampedAge = Float.isFinite(obs.timeSinceAckMs)
+                        ? Math.min(3500f, Math.max(0f, obs.timeSinceAckMs))
+                        : 3500f;
+                float demote = -6.0f - 4.0f * clampedFail - 1.9f * (clampedAge / 3500f);
                 raw[i] = demote;
                 raw[4 + i] = demote;
                 continue;

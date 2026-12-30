@@ -462,10 +462,10 @@ impl WorldSim {
             let l = &self.links[i];
             alive[i] = l.physically_alive;
             bw_bps[i] = if l.physically_alive { l.true_bw_bps } else { 0.0 };
-            rtt_ms[i] = l.true_rtt_ms;
-            jitter_ms[i] = l.true_jitter_ms;
+            rtt_ms[i] = if l.physically_alive { l.true_rtt_ms } else { 1500.0 };
+            jitter_ms[i] = if l.physically_alive { l.true_jitter_ms } else { 200.0 };
             loss[i] = if l.physically_alive { l.true_loss } else { 1.0 };
-            queue_util[i] = l.queue_util;
+            queue_util[i] = if l.physically_alive { l.queue_util } else { 1.0 };
         }
         GroundTruthTick {
             alive,
@@ -729,6 +729,7 @@ impl SimPolicy for HeuristicV1 {
         for i in 0..NUM_LINKS {
             let obs = &frame.links[i];
             if !obs.reported_up || obs.failure_ewma >= 0.98 || obs.time_since_ack_ms >= 3500.0 {
+                any_high_risk = true;
                 raw[i] = -12.0;
                 raw[4 + i] = -12.0;
                 continue;
@@ -794,6 +795,7 @@ impl SimPolicy for HeuristicV2 {
                 || !obs.time_since_ack_ms.is_finite()
                 || obs.time_since_ack_ms >= 3500.0
             {
+                any_high_risk = true;
                 raw[i] = -12.0;
                 raw[4 + i] = -12.0;
                 continue;
@@ -1054,9 +1056,15 @@ pub fn export_shard_jsonl(
             let action = behavior.act(&obs, &gt);
             let out = sim.step_env(&action);
 
+            let escaped_suite = suite_name
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+                .replace('\t', "\\t");
             write!(
                 writer,
-                "{{\"suite\":\"{suite_name}\",\"ep\":{ep},\"t\":{t},\"alive\":[{},{},{},{}],\"x\":[",
+                "{{\"suite\":\"{escaped_suite}\",\"ep\":{ep},\"t\":{t},\"alive\":[{},{},{},{}],\"x\":[",
                 gt.alive[0], gt.alive[1], gt.alive[2], gt.alive[3]
             )?;
             for (i, v) in x.iter().enumerate() {

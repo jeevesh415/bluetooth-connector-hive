@@ -24,6 +24,7 @@ public final class HiveBeaconListener implements AutoCloseable {
     private static final byte[] MAGIC = "HIVE1".getBytes(StandardCharsets.US_ASCII);
     private static final int MAX_NAME_LEN = 64;
     private static final int MAX_NODES = 64;
+    private static final int MAX_NODES_PER_HOST = 4;
     private static final long STALE_NS = 10_000_000_000L;
 
     public static final class DiscoveredNode {
@@ -104,9 +105,16 @@ public final class HiveBeaconListener implements AutoCloseable {
                     if (node != null) {
                         String key = node.key();
                         DiscoveredNode prev = nodes.get(key);
-                        if (prev == null && nodes.size() >= MAX_NODES) {
-                            pruneExpired(System.nanoTime());
-                            if (nodes.size() >= MAX_NODES) continue;
+                        if (prev == null) {
+                            long nowNs = System.nanoTime();
+                            if (countForHost(host) >= MAX_NODES_PER_HOST) {
+                                pruneExpired(nowNs);
+                                if (countForHost(host) >= MAX_NODES_PER_HOST) continue;
+                            }
+                            if (nodes.size() >= MAX_NODES) {
+                                pruneExpired(nowNs);
+                                if (nodes.size() >= MAX_NODES) continue;
+                            }
                         }
                         nodes.put(key, node);
                         boolean metadataChanged = prev == null
@@ -142,13 +150,25 @@ public final class HiveBeaconListener implements AutoCloseable {
         }
     }
 
+    private int countForHost(String host) {
+        int count = 0;
+        for (DiscoveredNode n : nodes.values()) {
+            if (host.equals(n.host)) count++;
+        }
+        return count;
+    }
+
     private boolean pruneExpired(long nowNs) {
         return nodes.entrySet().removeIf(e -> nowNs - e.getValue().lastSeenNs > STALE_NS);
     }
 
     private void notifySnapshot() {
         if (listener != null) {
-            listener.onNodesChanged(new ArrayList<>(nodes.values()));
+            try {
+                listener.onNodesChanged(new ArrayList<>(nodes.values()));
+            } catch (RuntimeException ignored) {
+                // Keep beacon discovery loop alive if UI callback throws.
+            }
         }
     }
 
@@ -178,19 +198,28 @@ public final class HiveBeaconListener implements AutoCloseable {
         return new DiscoveredNode(host, port, kind, name, nowNs);
     }
 
-    @Override public synchronized void close() {
-        if (activeFlag != null) {
-            activeFlag.set(false);
-            activeFlag = null;
-        }
-        if (socket != null) {
-            try { socket.close(); } catch (Exception ignored) {}
-            socket = null;
-        }
-        if (thread != null) {
-            thread.interrupt();
+    @Override public void close() {
+        Thread toJoin;
+        synchronized (this) {
+            if (activeFlag != null) {
+                activeFlag.set(false);
+                activeFlag = null;
+            }
+            if (socket != null) {
+                try { socket.close(); } catch (Exception ignored) {}
+                socket = null;
+            }
+            toJoin = thread;
             thread = null;
+            nodes.clear();
         }
-        nodes.clear();
+        if (toJoin != null) {
+            toJoin.interrupt();
+            if (toJoin != Thread.currentThread()) {
+                try { toJoin.join(300); } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
     }
 }

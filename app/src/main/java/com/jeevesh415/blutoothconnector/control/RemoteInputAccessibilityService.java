@@ -20,6 +20,8 @@ import org.json.JSONObject;
 public final class RemoteInputAccessibilityService extends AccessibilityService {
     private static final int MAX_DEPTH = 32;
     private static final int MAX_VISITED = 1000;
+    private static final int MAX_NODE_TEXT_CHARS = 256;
+    private static final int MAX_TREE_TEXT_CHARS = 32_768;
     private static final long TAP_DURATION_MS = 50L;
 
     private static volatile RemoteInputAccessibilityService instance;
@@ -48,7 +50,7 @@ public final class RemoteInputAccessibilityService extends AccessibilityService 
 
     public boolean execute(JSONObject command) {
         if (command == null) return false;
-        String type = command.optString("type", "");
+        String type = strictString(command, "type");
         if ("tap".equals(type)) {
             return tap((float) command.optDouble("x", -1),
                     (float) command.optDouble("y", -1));
@@ -65,19 +67,20 @@ public final class RemoteInputAccessibilityService extends AccessibilityService 
         if ("home".equals(type)) return performGlobalAction(GLOBAL_ACTION_HOME);
         if ("recents".equals(type)) return performGlobalAction(GLOBAL_ACTION_RECENTS);
         if ("lock".equals(type)) return performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN);
-        if ("text".equals(type)) return setFocusedText(command.optString("text", ""));
+        if ("text".equals(type)) return setFocusedText(strictString(command, "text"));
         return false;
     }
 
     public boolean executeNode(JSONObject command) {
+        if (command == null) return false;
         AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null || command == null) return false;
+        if (root == null) return false;
         AccessibilityNodeInfo node = null;
         try {
             node = findNode(root, command);
             if (node == null) return false;
 
-            String action = command.optString("action", "");
+            String action = strictString(command, "action");
             if ("click".equals(action)) return node.performAction(
                     AccessibilityNodeInfo.ACTION_CLICK);
             if ("longClick".equals(action)) return node.performAction(
@@ -92,7 +95,8 @@ public final class RemoteInputAccessibilityService extends AccessibilityService 
                     AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD);
             if ("setText".equals(action)) {
                 if (!node.isEnabled() || isSensitiveInput(node)) return false;
-                String text = command.optString("text", "");
+                if (!hasString(command, "text")) return false;
+                String text = strictString(command, "text");
                 if (text.length() > 4096) return false;
                 Bundle args = new Bundle();
                 args.putCharSequence(
@@ -117,8 +121,8 @@ public final class RemoteInputAccessibilityService extends AccessibilityService 
             JSONArray nodes = new JSONArray();
             if (root != null) {
                 int limit = Math.max(1, Math.min(200, maxNodes));
-                int[] visited = {0};
-                collect(root, nodes, limit, 0, visited);
+                int[] state = {0, 0}; // [visited, accumulatedChars]
+                collect(root, nodes, limit, 0, state);
             }
             result.put("nodes", nodes);
             return result;
@@ -134,22 +138,28 @@ public final class RemoteInputAccessibilityService extends AccessibilityService 
             JSONArray nodes,
             int limit,
             int depth,
-            int[] visited) throws Exception {
-        if (node == null || nodes.length() >= limit || depth > MAX_DEPTH || visited[0] >= MAX_VISITED) {
+            int[] state) throws Exception {
+        if (node == null || nodes.length() >= limit || depth > MAX_DEPTH
+                || state[0] >= MAX_VISITED || state[1] >= MAX_TREE_TEXT_CHARS) {
             return;
         }
-        visited[0]++;
+        state[0]++;
 
         Rect bounds = new Rect();
         node.getBoundsInScreen(bounds);
 
         boolean sensitive = isSensitiveInput(node);
+        String className = truncate(node.getClassName(), MAX_NODE_TEXT_CHARS);
+        String viewId = truncate(node.getViewIdResourceName(), MAX_NODE_TEXT_CHARS);
+        String text = sensitive ? "" : truncate(node.getText(), MAX_NODE_TEXT_CHARS);
+        String desc = sensitive ? "" : truncate(node.getContentDescription(), MAX_NODE_TEXT_CHARS);
+        state[1] += className.length() + viewId.length() + text.length() + desc.length() + 96;
+
         JSONObject item = new JSONObject()
-                .put("className", node.getClassName() == null ? "" : node.getClassName())
-                .put("viewId", node.getViewIdResourceName() == null ? "" : node.getViewIdResourceName())
-                .put("text", sensitive ? "" : node.getText() == null ? "" : node.getText())
-                .put("contentDescription", sensitive ? "" :
-                        node.getContentDescription() == null ? "" : node.getContentDescription())
+                .put("className", className)
+                .put("viewId", viewId)
+                .put("text", text)
+                .put("contentDescription", desc)
                 .put("left", bounds.left)
                 .put("top", bounds.top)
                 .put("right", bounds.right)
@@ -160,10 +170,11 @@ public final class RemoteInputAccessibilityService extends AccessibilityService 
 
         nodes.put(item);
         int childCount = node.getChildCount();
-        for (int i = 0; i < childCount && nodes.length() < limit && visited[0] < MAX_VISITED; i++) {
+        for (int i = 0; i < childCount && nodes.length() < limit
+                && state[0] < MAX_VISITED && state[1] < MAX_TREE_TEXT_CHARS; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             try {
-                collect(child, nodes, limit, depth + 1, visited);
+                collect(child, nodes, limit, depth + 1, state);
             } finally {
                 recycleSafely(child);
             }
@@ -171,9 +182,9 @@ public final class RemoteInputAccessibilityService extends AccessibilityService 
     }
 
     private AccessibilityNodeInfo findNode(AccessibilityNodeInfo root, JSONObject command) {
-        String viewId = command.optString("viewId", "");
-        String text = command.optString("textMatch", "");
-        String description = command.optString("contentDescriptionMatch", "");
+        String viewId = strictString(command, "viewId");
+        String text = strictString(command, "textMatch");
+        String description = strictString(command, "contentDescriptionMatch");
         if (viewId.isEmpty() && text.isEmpty() && description.isEmpty()) {
             return null;
         }
@@ -193,18 +204,28 @@ public final class RemoteInputAccessibilityService extends AccessibilityService 
         }
         visited[0]++;
 
+        boolean sensitive = isSensitiveInput(node);
         boolean matches = true;
         if (!viewId.isEmpty()) {
             String actualId = node.getViewIdResourceName();
             matches = viewId.equals(actualId);
         }
+        // Block exact-match text/description oracle probes against password/PIN nodes.
         if (matches && !text.isEmpty()) {
-            CharSequence actualText = node.getText();
-            matches = actualText != null && text.contentEquals(actualText);
+            if (sensitive) {
+                matches = false;
+            } else {
+                CharSequence actualText = node.getText();
+                matches = actualText != null && text.contentEquals(actualText);
+            }
         }
         if (matches && !description.isEmpty()) {
-            CharSequence actualDesc = node.getContentDescription();
-            matches = actualDesc != null && description.contentEquals(actualDesc);
+            if (sensitive) {
+                matches = false;
+            } else {
+                CharSequence actualDesc = node.getContentDescription();
+                matches = actualDesc != null && description.contentEquals(actualDesc);
+            }
         }
         if (matches) {
             return node;
@@ -214,13 +235,17 @@ public final class RemoteInputAccessibilityService extends AccessibilityService 
         for (int i = 0; i < childCount && visited[0] < MAX_VISITED; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child == null) continue;
-            AccessibilityNodeInfo found = findMatching(
-                    child, viewId, text, description, depth + 1, visited);
-            if (found != null) {
-                if (found != child) recycleSafely(child);
-                return found;
+            AccessibilityNodeInfo found = null;
+            try {
+                found = findMatching(child, viewId, text, description, depth + 1, visited);
+                if (found != null) {
+                    return found;
+                }
+            } finally {
+                if (found != child) {
+                    recycleSafely(child);
+                }
             }
-            recycleSafely(child);
         }
         return null;
     }
@@ -276,12 +301,12 @@ public final class RemoteInputAccessibilityService extends AccessibilityService 
                 Point size = new Point();
                 display.getRealSize(size);
                 if (size.x > 0 && size.y > 0) {
-                    return x <= size.x && y <= size.y;
+                    return x < size.x && y < size.y;
                 }
             }
         }
         android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
-        return x <= metrics.widthPixels && y <= metrics.heightPixels;
+        return x < metrics.widthPixels && y < metrics.heightPixels;
     }
 
     private boolean setFocusedText(String text) {
@@ -303,6 +328,21 @@ public final class RemoteInputAccessibilityService extends AccessibilityService 
             recycleSafely(focused != root ? focused : null);
             recycleSafely(root);
         }
+    }
+
+    private static boolean hasString(JSONObject obj, String key) {
+        return obj != null && obj.has(key) && !obj.isNull(key) && obj.opt(key) instanceof String;
+    }
+
+    private static String strictString(JSONObject obj, String key) {
+        if (!hasString(obj, key)) return "";
+        return (String) obj.opt(key);
+    }
+
+    private static String truncate(CharSequence cs, int maxChars) {
+        if (cs == null) return "";
+        if (cs.length() <= maxChars) return cs.toString();
+        return cs.subSequence(0, maxChars).toString();
     }
 
     @SuppressWarnings("deprecation")

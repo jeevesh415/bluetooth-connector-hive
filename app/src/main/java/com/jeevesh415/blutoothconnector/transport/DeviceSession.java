@@ -24,7 +24,7 @@ public final class DeviceSession {
     private final String displayName;
     public final FramedConnection connection;
     public final ConnectionMetrics metrics = new ConnectionMetrics();
-    public final List<BulkEndpointInfo> bulkEndpoints = new CopyOnWriteArrayList<>();
+    public volatile List<BulkEndpointInfo> bulkEndpoints = java.util.Collections.emptyList();
 
     private final AtomicLong txSequence = new AtomicLong(0);
     public final Object txLock = new Object();
@@ -32,12 +32,22 @@ public final class DeviceSession {
 
     public final byte[] localAuthNonce =
             SessionAuthenticator.newNonce(new SecureRandom());
+    public volatile java.security.KeyPair localEphemeralKeyPair =
+            SessionAuthenticator.generateEphemeralKeyPair();
     public volatile byte[] remoteAuthNonce;
     public volatile byte[] remoteIdentityKey;
+    public volatile byte[] remoteEphemeralKey;
     public volatile boolean localAuthSent;
     public volatile boolean remoteAuthVerified;
     public volatile boolean authOkReceived;
     public volatile boolean authenticated;
+
+    public void clearEphemeralKeys() {
+        localEphemeralKeyPair = null;
+        byte[] re = remoteEphemeralKey;
+        remoteEphemeralKey = null;
+        if (re != null) java.util.Arrays.fill(re, (byte) 0);
+    }
 
     public volatile State state = State.CONNECTED;
     public volatile long connectedAtMs;

@@ -6,10 +6,13 @@ android {
     namespace = "com.jeevesh415.blutoothconnector"
     compileSdk = 36
 
-    val configuredVersionCode = System.getenv("ANDROID_VERSION_CODE")
-        ?.toIntOrNull()
-        ?.takeIf { it > 0 }
-        ?: 8
+    val rawVersionCode = System.getenv("ANDROID_VERSION_CODE")
+    val configuredVersionCode = if (rawVersionCode.isNullOrBlank()) {
+        8
+    } else {
+        rawVersionCode.toIntOrNull()?.takeIf { it > 0 }
+            ?: throw GradleException("ANDROID_VERSION_CODE must be a positive integer, got: $rawVersionCode")
+    }
     val configuredVersionName = System.getenv("ANDROID_VERSION_NAME")
         ?.takeIf { it.isNotBlank() }
         ?: "0.8.0"

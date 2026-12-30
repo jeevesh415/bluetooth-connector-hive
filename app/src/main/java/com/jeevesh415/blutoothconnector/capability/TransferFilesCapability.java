@@ -54,6 +54,8 @@ public final class TransferFilesCapability implements Capability {
                 for (File f : listed) {
                     if (files.length() >= MAX_ENTRIES) break;
                     if (!f.isFile()) continue;
+                    if (java.nio.file.Files.isSymbolicLink(f.toPath())) continue;
+                    if (!f.getCanonicalPath().startsWith(rootCanonical)) continue;
                     files.put(new JSONObject()
                             .put("name", f.getName())
                             .put("size", f.length())
@@ -69,7 +71,8 @@ public final class TransferFilesCapability implements Capability {
         }
 
         if ("delete".equals(op)) {
-            String name = args.optString("name", "");
+            Object rawName = args.has("name") && !args.isNull("name") ? args.opt("name") : null;
+            String name = rawName instanceof String ? (String) rawName : "";
             if (!isSafeSingleFilename(name)) {
                 throw new SecurityException("Invalid filename");
             }

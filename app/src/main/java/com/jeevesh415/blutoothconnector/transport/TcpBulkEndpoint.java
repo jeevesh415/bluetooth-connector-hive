@@ -80,7 +80,7 @@ public final class TcpBulkEndpoint implements AutoCloseable {
             File directory,
             Listener listener) throws Exception {
         if (server != null) return;
-        if (!directory.exists() && !directory.mkdirs()) {
+        if (!directory.exists() && !directory.mkdirs() && !directory.isDirectory()) {
             throw new java.io.IOException(
                     "Cannot create bulk directory");
         }
@@ -106,31 +106,40 @@ public final class TcpBulkEndpoint implements AutoCloseable {
         try {
             acceptExecutor.execute(() -> {
                 int consecutiveErrors = 0;
-                while (server == expected && !expected.isClosed()) {
-                    Socket socket = null;
-                    try {
-                        socket = expected.accept();
-                        consecutiveErrors = 0;
-                        socket.setTcpNoDelay(true);
-                        Socket accepted = socket;
-                        transferExecutor.execute(() -> handle(accepted));
-                        socket = null;
-                    } catch (RejectedExecutionException saturated) {
-                        closeQuietly(socket);
-                    } catch (Exception error) {
-                        closeQuietly(socket);
-                        if (server == expected && !expected.isClosed()) {
-                            consecutiveErrors++;
-                            if (listener != null) listener.onError(error);
-                            if (consecutiveErrors >= 5) break;
-                            try {
-                                Thread.sleep(Math.min(2000L, 250L * consecutiveErrors));
-                            } catch (InterruptedException ie) {
-                                Thread.currentThread().interrupt();
-                                break;
+                try {
+                    while (server == expected && !expected.isClosed()) {
+                        Socket socket = null;
+                        try {
+                            socket = expected.accept();
+                            consecutiveErrors = 0;
+                            socket.setTcpNoDelay(true);
+                            Socket accepted = socket;
+                            transferExecutor.execute(() -> handle(accepted));
+                            socket = null;
+                        } catch (RejectedExecutionException saturated) {
+                            closeQuietly(socket);
+                        } catch (Exception error) {
+                            closeQuietly(socket);
+                            if (server == expected && !expected.isClosed()) {
+                                consecutiveErrors++;
+                                if (listener != null) listener.onError(error);
+                                if (consecutiveErrors >= 5) break;
+                                try {
+                                    Thread.sleep(Math.min(2000L, 250L * consecutiveErrors));
+                                } catch (InterruptedException ie) {
+                                    Thread.currentThread().interrupt();
+                                    break;
+                                }
                             }
                         }
                     }
+                } finally {
+                    synchronized (TcpBulkEndpoint.this) {
+                        if (server == expected) {
+                            server = null;
+                        }
+                    }
+                    try { expected.close(); } catch (Exception ignored) {}
                 }
             });
         } catch (RejectedExecutionException stopped) {
@@ -164,11 +173,12 @@ public final class TcpBulkEndpoint implements AutoCloseable {
             return;
         }
         try (Socket s = socket) {
-            s.setSoTimeout(SOCKET_READ_TIMEOUT_MS);
-            s.setReceiveBufferSize(4 * 1024 * 1024);
+            // Keep pre-auth buffer/timeout tight so idle clients cannot exhaust memory or slots.
+            s.setSoTimeout(5_000);
+            s.setReceiveBufferSize(256 * 1024);
 
             BufferedInputStream bufferedIn =
-                    new BufferedInputStream(s.getInputStream(), 1024 * 1024);
+                    new BufferedInputStream(s.getInputStream(), 64 * 1024);
             DataInputStream in = new DataInputStream(bufferedIn);
             DataOutputStream out = new DataOutputStream(
                     new BufferedOutputStream(s.getOutputStream(), 4096));
@@ -182,6 +192,7 @@ public final class TcpBulkEndpoint implements AutoCloseable {
                         "Unsupported bulk protocol; BCL2/v3 multipath is required");
             }
 
+            s.setSoTimeout(SOCKET_READ_TIMEOUT_MS);
             File result = MultipathReceiver.receive(in, out, directory, sessionToken);
             if (result != null && listener != null) {
                 listener.onTransferComplete(result);

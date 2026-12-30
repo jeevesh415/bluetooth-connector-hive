@@ -13,12 +13,17 @@ import com.jeevesh415.blutoothconnector.transport.DeviceSession;
 import org.json.JSONObject;
 import org.webrtc.IceCandidate;
 
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Couples Bluetooth RFCOMM signaling to WebRTC real-time media.
+ * Couples Bluetooth RFCOMM / TCP signaling to WebRTC real-time media.
  *
  * Remote input is an explicitly authorized capability. Pairing alone does
  * not grant Accessibility-backed control.
@@ -33,54 +38,80 @@ public final class RtcPeerManager implements AutoCloseable {
         void onError(String peerAddress, Exception error);
     }
 
+    private static final class PeerState {
+        final String peer;
+        final String sessionId;
+        final LowLatencyRtcEngine engine;
+        // Separate replay guards per transport channel because RFCOMM/TCP and DataChannel lack cross-order guarantees.
+        final ControlReplayGuard inboundSignalingControl = new ControlReplayGuard();
+        final ControlReplayGuard inboundDataChannelControl = new ControlReplayGuard();
+        final AtomicLong outboundControl = new AtomicLong();
+        final Object sendLock = new Object();
+        volatile org.webrtc.VideoTrack lastRemoteVideo;
+
+        PeerState(String peer, String sessionId, LowLatencyRtcEngine engine) {
+            this.peer = peer;
+            this.sessionId = sessionId;
+            this.engine = engine;
+        }
+    }
+
     private final Context context;
-    private volatile Listener listener;
-    private final java.util.concurrent.atomic.AtomicBoolean closed =
-            new java.util.concurrent.atomic.AtomicBoolean();
-    private final Map<String, LowLatencyRtcEngine> engines =
-            new ConcurrentHashMap<>();
-    private final Map<String, org.webrtc.VideoTrack> lastRemoteVideos =
-            new ConcurrentHashMap<>();
-    private final Map<String, ControlReplayGuard> inboundControl =
-            new ConcurrentHashMap<>();
-    private final Map<String, AtomicLong> outboundControl =
-            new ConcurrentHashMap<>();
-    private final Map<String, String> sessionIds =
-            new ConcurrentHashMap<>();
+    private final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
+    private final AtomicBoolean closed = new AtomicBoolean();
+    private final Object lifecycleLock = new Object();
+    private final Map<String, PeerState> peers = new ConcurrentHashMap<>();
 
     public RtcPeerManager(Context context, Listener listener) {
         this.context = context.getApplicationContext();
-        this.listener = listener;
+        if (listener != null) {
+            this.listeners.add(listener);
+        }
         LowLatencyRtcEngine.initialize(this.context);
     }
 
-    public void setListener(Listener listener) {
-        this.listener = listener;
+    public void addListener(Listener listener) {
         if (listener == null) return;
-        for (Map.Entry<String, org.webrtc.VideoTrack> entry : lastRemoteVideos.entrySet()) {
-            if (!engines.containsKey(entry.getKey())) continue;
+        listeners.addIfAbsent(listener);
+        for (PeerState state : peers.values()) {
+            org.webrtc.VideoTrack track = state.lastRemoteVideo;
+            if (track == null) continue;
             try {
-                listener.onRemoteVideo(entry.getKey(), entry.getValue());
+                listener.onRemoteVideo(state.peer, track);
             } catch (Exception ignored) {}
         }
     }
 
+    public void removeListener(Listener listener) {
+        if (listener != null) {
+            listeners.remove(listener);
+        }
+    }
+
+    /** Kept for backward compatibility; adds rather than overwriting service listeners. */
+    public void setListener(Listener listener) {
+        addListener(listener);
+    }
+
+    /** Kept for backward compatibility; removes only the specified listener. */
     public void clearListener(Listener expected) {
-        if (this.listener == expected) {
-            this.listener = null;
+        removeListener(expected);
+    }
+
+    private void notifyRemoteVideo(String peer, org.webrtc.VideoTrack track) {
+        for (Listener l : listeners) {
+            try { l.onRemoteVideo(peer, track); } catch (Exception ignored) {}
         }
     }
 
     private void notifyState(String peer, String state) {
-        Listener l = listener;
-        if (l != null) {
+        for (Listener l : listeners) {
             try { l.onState(peer, state); } catch (Exception ignored) {}
         }
     }
 
     private void notifyError(String peer, Exception error) {
-        Listener l = listener;
-        if (l != null) {
+        for (Listener l : listeners) {
             try { l.onError(peer, error); } catch (Exception ignored) {}
         }
     }
@@ -88,23 +119,16 @@ public final class RtcPeerManager implements AutoCloseable {
     public void sendControl(String peerAddress, JSONObject command) {
         if (closed.get()) throw new IllegalStateException("RTC manager closed");
         if (command == null) throw new IllegalArgumentException("command");
-        LowLatencyRtcEngine engine = engines.get(peerAddress);
-        if (engine == null) throw new IllegalStateException("RTC session not found");
+        PeerState state = peers.get(peerAddress);
+        if (state == null) throw new IllegalStateException("RTC session not found");
 
-        String sessionId = sessionIds.get(peerAddress);
-        if (sessionId == null) {
-            throw new IllegalStateException("RTC session has no session identifier");
-        }
-        AtomicLong sequence = outboundControl.computeIfAbsent(
-                peerAddress, ignored -> new AtomicLong());
-
-        synchronized (engine) {
-            long seq = sequence.incrementAndGet();
+        synchronized (state.sendLock) {
+            long seq = state.outboundControl.incrementAndGet();
             final String text;
             try {
                 JSONObject envelope = new JSONObject()
                         .put("v", CONTROL_VERSION)
-                        .put("sid", sessionId)
+                        .put("sid", state.sessionId)
                         .put("seq", seq)
                         .put("command", command);
                 text = envelope.toString();
@@ -112,10 +136,10 @@ public final class RtcPeerManager implements AutoCloseable {
                 throw new IllegalStateException("Could not encode control message", error);
             }
             if (text.length() > MAX_CONTROL_BYTES
-                    || text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_CONTROL_BYTES) {
+                    || text.getBytes(StandardCharsets.UTF_8).length > MAX_CONTROL_BYTES) {
                 throw new IllegalArgumentException("Control message too large");
             }
-            engine.sendControl(text);
+            state.engine.sendControl(text);
         }
     }
 
@@ -124,30 +148,18 @@ public final class RtcPeerManager implements AutoCloseable {
                                int width,
                                int height,
                                int fps) {
+        if (session == null) throw new IllegalArgumentException("session");
         final String peer = session.address();
-        stop(peer);
-        String sessionId = java.util.UUID.randomUUID().toString();
-        sessionIds.put(peer, sessionId);
-        outboundControl.put(peer, new AtomicLong());
-        inboundControl.put(peer, new ControlReplayGuard());
-
-        LowLatencyRtcEngine engine = create(session, sessionId);
+        PeerState state = replacePeerSession(session, UUID.randomUUID().toString());
         try {
-            engine.addMicrophone();
-            engine.startScreen(projectionData, width, height, fps);
-            engine.createControlChannel();
-            engine.createOffer();
+            state.engine.addMicrophone();
+            state.engine.startScreen(projectionData, width, height, fps);
+            state.engine.createControlChannel();
+            state.engine.createOffer();
         } catch (Exception error) {
-            // Remove this session's routing state before closing the peer
-            // connection so late CLOSED/ICE callbacks cannot act on a new one.
-            sessionIds.remove(peer, sessionId);
-            inboundControl.remove(peer);
-            outboundControl.remove(peer);
-            lastRemoteVideos.remove(peer);
-            if (engines.remove(peer, engine)) {
-                engine.close();
-            }
-            listener.onError(peer, error);
+            cleanupFailedSession(state);
+            notifyError(peer, error);
+            throw asRuntime(error, "Could not start screen publisher");
         }
     }
 
@@ -157,31 +169,21 @@ public final class RtcPeerManager implements AutoCloseable {
                                      int width,
                                      int height,
                                      int fps) {
+        if (session == null) throw new IllegalArgumentException("session");
         final String peer = session.address();
-        stop(peer);
-        String sessionId = java.util.UUID.randomUUID().toString();
-        sessionIds.put(peer, sessionId);
-        outboundControl.put(peer, new AtomicLong());
-        inboundControl.put(peer, new ControlReplayGuard());
-
-        LowLatencyRtcEngine engine = create(session, sessionId);
+        PeerState state = replacePeerSession(session, UUID.randomUUID().toString());
         try {
             if (includeMic) {
-                engine.addMicrophone();
+                state.engine.addMicrophone();
             }
-            engine.startCamera(preferBack, width, height, fps);
-            engine.createControlChannel();
-            engine.createOffer();
+            state.engine.startCamera(preferBack, width, height, fps);
+            state.engine.createControlChannel();
+            state.engine.createOffer();
             notifyState(peer, preferBack ? "camera:back" : "camera:front");
         } catch (Exception error) {
-            sessionIds.remove(peer, sessionId);
-            inboundControl.remove(peer);
-            outboundControl.remove(peer);
-            lastRemoteVideos.remove(peer);
-            if (engines.remove(peer, engine)) {
-                engine.close();
-            }
+            cleanupFailedSession(state);
             notifyError(peer, error);
+            throw asRuntime(error, "Could not start camera publisher");
         }
     }
 
@@ -207,10 +209,10 @@ public final class RtcPeerManager implements AutoCloseable {
     public void requestSwitchCamera(DeviceSession session) {
         if (closed.get()) throw new IllegalStateException("RTC manager closed");
         if (session == null) throw new IllegalArgumentException("session");
-        String sid = sessionIds.get(session.address());
+        PeerState state = peers.get(session.address());
         try {
             JSONObject payload = new JSONObject();
-            if (sid != null) payload.put("sid", sid);
+            if (state != null) payload.put("sid", state.sessionId);
             send(session, Protocol.RTC_CAMERA_SWITCH, payload);
         } catch (org.json.JSONException error) {
             throw new IllegalStateException("Could not encode camera switch request", error);
@@ -219,9 +221,9 @@ public final class RtcPeerManager implements AutoCloseable {
 
     public void switchCamera(String peerAddress) {
         if (closed.get() || peerAddress == null) return;
-        LowLatencyRtcEngine engine = engines.get(peerAddress);
-        if (engine != null) {
-            engine.switchCamera();
+        PeerState state = peers.get(peerAddress);
+        if (state != null) {
+            state.engine.switchCamera();
         }
     }
 
@@ -231,28 +233,18 @@ public final class RtcPeerManager implements AutoCloseable {
      * display a visible microphone foreground-service notification.
      */
     public void startAudioPublisher(DeviceSession session) {
+        if (session == null) throw new IllegalArgumentException("session");
         final String peer = session.address();
-        stop(peer);
-        String sessionId = java.util.UUID.randomUUID().toString();
-        sessionIds.put(peer, sessionId);
-        outboundControl.put(peer, new AtomicLong());
-        inboundControl.put(peer, new ControlReplayGuard());
-
-        LowLatencyRtcEngine engine = create(session, sessionId);
+        PeerState state = replacePeerSession(session, UUID.randomUUID().toString());
         try {
-            engine.addMicrophone();
-            engine.createControlChannel();
-            engine.createOffer();
+            state.engine.addMicrophone();
+            state.engine.createControlChannel();
+            state.engine.createOffer();
             notifyState(peer, "audio:live");
         } catch (Exception error) {
-            sessionIds.remove(peer, sessionId);
-            inboundControl.remove(peer);
-            outboundControl.remove(peer);
-            lastRemoteVideos.remove(peer);
-            if (engines.remove(peer, engine)) {
-                engine.close();
-            }
+            cleanupFailedSession(state);
             notifyError(peer, error);
+            throw asRuntime(error, "Could not start audio publisher");
         }
     }
 
@@ -265,10 +257,10 @@ public final class RtcPeerManager implements AutoCloseable {
     public void requestPause(DeviceSession session, boolean paused) {
         if (closed.get()) throw new IllegalStateException("RTC manager closed");
         if (session == null) throw new IllegalArgumentException("session");
-        String sid = sessionIds.get(session.address());
+        PeerState state = peers.get(session.address());
         try {
             JSONObject payload = new JSONObject().put("paused", paused);
-            if (sid != null) payload.put("sid", sid);
+            if (state != null) payload.put("sid", state.sessionId);
             send(session, Protocol.RTC_PAUSE, payload);
         } catch (org.json.JSONException error) {
             throw new IllegalStateException("Could not encode pause request", error);
@@ -278,13 +270,13 @@ public final class RtcPeerManager implements AutoCloseable {
     public void requestQuality(DeviceSession session, int width, int height, int fps) {
         if (closed.get()) throw new IllegalStateException("RTC manager closed");
         if (session == null) throw new IllegalArgumentException("session");
-        String sid = sessionIds.get(session.address());
+        PeerState state = peers.get(session.address());
         try {
             JSONObject payload = new JSONObject()
                     .put("width", width)
                     .put("height", height)
                     .put("fps", fps);
-            if (sid != null) payload.put("sid", sid);
+            if (state != null) payload.put("sid", state.sessionId);
             send(session, Protocol.RTC_QUALITY, payload);
         } catch (org.json.JSONException error) {
             throw new IllegalStateException("Could not encode quality request", error);
@@ -293,89 +285,85 @@ public final class RtcPeerManager implements AutoCloseable {
 
     public void setRemoteAudioEnabled(String peerAddress, boolean enabled) {
         if (closed.get() || peerAddress == null) return;
-        LowLatencyRtcEngine engine = engines.get(peerAddress);
-        if (engine != null) {
-            engine.setRemoteAudioEnabled(enabled);
+        PeerState state = peers.get(peerAddress);
+        if (state != null) {
+            state.engine.setRemoteAudioEnabled(enabled);
         }
     }
 
     public void setOutgoingPaused(String peerAddress, boolean paused) {
         if (closed.get() || peerAddress == null) return;
-        LowLatencyRtcEngine engine = engines.get(peerAddress);
-        if (engine != null) {
-            engine.setOutgoingPaused(paused);
+        PeerState state = peers.get(peerAddress);
+        if (state != null) {
+            state.engine.setOutgoingPaused(paused);
         }
     }
 
     public void handle(DeviceSession session, Frame frame) {
+        if (session == null || frame == null) return;
         final String peer = session.address();
         try {
             switch (frame.type) {
-                case Protocol.RTC_OFFER:
+                case Protocol.RTC_OFFER: {
                     String offerSessionId = requireSessionId(frame);
-                    LowLatencyRtcEngine receiver = engines.get(peer);
-                    if (receiver == null) {
-                        sessionIds.put(peer, offerSessionId);
-                        inboundControl.put(peer, new ControlReplayGuard());
-                        outboundControl.put(peer, new AtomicLong());
-                        receiver = create(session, offerSessionId);
-                    } else if (!offerSessionId.equals(sessionIds.get(peer))) {
-                        throw new SecurityException("RTC session identifier mismatch");
-                    }
-                    receiver.acceptOffer(frame.payload.getString("sdp"));
+                    PeerState receiver = getOrCreateOfferSession(session, offerSessionId);
+                    receiver.engine.acceptOffer(frame.payload.getString("sdp"));
                     break;
-                case Protocol.RTC_ANSWER:
-                    requireSessionMatch(peer, frame);
-                    LowLatencyRtcEngine publisher = engines.get(peer);
-                    if (publisher == null) {
-                        throw new IllegalStateException("RTC session not found");
-                    }
-                    publisher.acceptAnswer(frame.payload.getString("sdp"));
+                }
+                case Protocol.RTC_ANSWER: {
+                    PeerState publisher = requireSessionMatch(peer, frame);
+                    publisher.engine.acceptAnswer(frame.payload.getString("sdp"));
                     break;
-                case Protocol.RTC_ICE:
-                    requireSessionMatch(peer, frame);
-                    LowLatencyRtcEngine engine = engines.get(peer);
-                    if (engine == null) {
-                        throw new IllegalStateException("RTC session not found");
-                    }
-                    engine.addIce(
+                }
+                case Protocol.RTC_ICE: {
+                    PeerState state = requireSessionMatch(peer, frame);
+                    state.engine.addIce(
                             frame.payload.optString("sdpMid", null),
                             frame.payload.optInt("sdpMLineIndex", 0),
                             frame.payload.getString("candidate"));
                     break;
-                case Protocol.RTC_CONTROL:
-                    handleControlEnvelope(
-                            peer,
-                            frame.payload.toString());
+                }
+                case Protocol.RTC_CONTROL: {
+                    PeerState state = peers.get(peer);
+                    if (state == null) {
+                        throw new IllegalStateException("RTC session not found");
+                    }
+                    handleControlEnvelope(state, frame.payload.toString(), true);
                     break;
-                case Protocol.RTC_CAMERA_SWITCH:
+                }
+                case Protocol.RTC_CAMERA_SWITCH: {
                     if (!RemoteControlAuthorization.isAuthorized(context, peer)) {
                         throw new SecurityException("Remote camera control is not authorized for this peer");
                     }
-                    requireSessionMatch(peer, frame);
-                    switchCamera(peer);
+                    PeerState state = requireSessionMatch(peer, frame);
+                    state.engine.switchCamera();
                     break;
-                case Protocol.RTC_PAUSE:
-                    requireSessionMatch(peer, frame);
-                    setOutgoingPaused(peer, frame.payload.optBoolean("paused", true));
+                }
+                case Protocol.RTC_PAUSE: {
+                    if (!RemoteControlAuthorization.isAuthorized(context, peer)) {
+                        throw new SecurityException("Remote pause control is not authorized for this peer");
+                    }
+                    PeerState state = requireSessionMatch(peer, frame);
+                    boolean paused = frame.payload.optBoolean("paused", true);
+                    state.engine.setRemotePaused(paused);
                     break;
-                case Protocol.RTC_QUALITY:
+                }
+                case Protocol.RTC_QUALITY: {
                     if (!RemoteControlAuthorization.isAuthorized(context, peer)) {
                         throw new SecurityException("Stream quality change is not authorized for this peer");
                     }
-                    requireSessionMatch(peer, frame);
-                    LowLatencyRtcEngine qEngine = engines.get(peer);
-                    if (qEngine != null) {
-                        qEngine.applyCaptureQuality(
-                                frame.payload.optInt("width", 1280),
-                                frame.payload.optInt("height", 720),
-                                frame.payload.optInt("fps", 30));
-                    }
+                    PeerState state = requireSessionMatch(peer, frame);
+                    state.engine.applyCaptureQuality(
+                            frame.payload.optInt("width", 1280),
+                            frame.payload.optInt("height", 720),
+                            frame.payload.optInt("fps", 30));
                     break;
-                case Protocol.RTC_STOP:
-                    requireSessionMatch(peer, frame);
-                    stop(peer);
+                }
+                case Protocol.RTC_STOP: {
+                    PeerState state = requireSessionMatch(peer, frame);
+                    stop(peer, state.sessionId);
                     break;
+                }
                 default:
                     break;
             }
@@ -384,9 +372,10 @@ public final class RtcPeerManager implements AutoCloseable {
         }
     }
 
-    private void handleControlEnvelope(String peer, String text) throws Exception {
+    private void handleControlEnvelope(PeerState state, String text, boolean viaSignaling) throws Exception {
+        String peer = state.peer;
         if (text == null
-                || text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_CONTROL_BYTES) {
+                || text.getBytes(StandardCharsets.UTF_8).length > MAX_CONTROL_BYTES) {
             throw new SecurityException("Control message rejected");
         }
         if (!isRemoteControlAuthorized(peer)) {
@@ -399,13 +388,14 @@ public final class RtcPeerManager implements AutoCloseable {
         }
 
         String sid = envelope.optString("sid", "");
-        if (!sid.equals(sessionIds.get(peer))) {
+        if (!state.sessionId.equals(sid) || !isCurrentSession(state)) {
             throw new SecurityException("RTC session identifier mismatch");
         }
 
         long sequence = envelope.optLong("seq", 0);
-        ControlReplayGuard guard = inboundControl.computeIfAbsent(
-                peer, ignored -> new ControlReplayGuard());
+        ControlReplayGuard guard = viaSignaling
+                ? state.inboundSignalingControl
+                : state.inboundDataChannelControl;
         if (!guard.accept(sequence)) {
             throw new SecurityException("Replay or out-of-order control message rejected");
         }
@@ -434,12 +424,13 @@ public final class RtcPeerManager implements AutoCloseable {
         return sid;
     }
 
-    private void requireSessionMatch(String peer, Frame frame) throws Exception {
+    private PeerState requireSessionMatch(String peer, Frame frame) throws Exception {
         String sid = requireSessionId(frame);
-        String expected = sessionIds.get(peer);
-        if (expected == null || !sid.equals(expected)) {
+        PeerState state = peers.get(peer);
+        if (state == null || !sid.equals(state.sessionId)) {
             throw new SecurityException("RTC session identifier mismatch");
         }
+        return state;
     }
 
     private boolean isRemoteControlAuthorized(String peerAddress) {
@@ -447,38 +438,77 @@ public final class RtcPeerManager implements AutoCloseable {
                 && RemoteControlAuthorization.isAuthorized(context, peerAddress);
     }
 
-    private LowLatencyRtcEngine create(
-            DeviceSession session, String sessionId) {
+    private PeerState replacePeerSession(DeviceSession session, String sessionId) {
         final String peer = session.address();
+        PeerState created;
+        PeerState replaced;
+        synchronized (lifecycleLock) {
+            if (closed.get()) {
+                throw new IllegalStateException("RTC manager closed");
+            }
+            created = createState(session, sessionId);
+            replaced = peers.put(peer, created);
+        }
+        if (replaced != null) {
+            try { replaced.engine.close(); } catch (Exception ignored) {}
+        }
+        return created;
+    }
+
+    private PeerState getOrCreateOfferSession(DeviceSession session, String offerSessionId) {
+        final String peer = session.address();
+        synchronized (lifecycleLock) {
+            if (closed.get()) {
+                throw new IllegalStateException("RTC manager closed");
+            }
+            PeerState existing = peers.get(peer);
+            if (existing != null) {
+                if (!offerSessionId.equals(existing.sessionId)) {
+                    throw new SecurityException("RTC session identifier mismatch");
+                }
+                return existing;
+            }
+            PeerState created = createState(session, offerSessionId);
+            peers.put(peer, created);
+            return created;
+        }
+    }
+
+    private PeerState createState(DeviceSession session, String sessionId) {
+        final String peer = session.address();
+        final PeerState[] holder = new PeerState[1];
         final LowLatencyRtcEngine engine = new LowLatencyRtcEngine(
                 context,
                 new LowLatencyRtcEngine.Listener() {
                     @Override public void onLocalOffer(String sdp) {
-                        if (!isCurrentSession(peer, sessionId)) return;
+                        PeerState self = holder[0];
+                        if (!isCurrentSession(self)) return;
                         try {
                             send(session, Protocol.RTC_OFFER,
                                     new JSONObject()
                                             .put("sid", sessionId)
                                             .put("sdp", sdp));
                         } catch (Exception error) {
-                            listener.onError(peer, error);
+                            notifyError(peer, error);
                         }
                     }
 
                     @Override public void onLocalAnswer(String sdp) {
-                        if (!isCurrentSession(peer, sessionId)) return;
+                        PeerState self = holder[0];
+                        if (!isCurrentSession(self)) return;
                         try {
                             send(session, Protocol.RTC_ANSWER,
                                     new JSONObject()
                                             .put("sid", sessionId)
                                             .put("sdp", sdp));
                         } catch (Exception error) {
-                            listener.onError(peer, error);
+                            notifyError(peer, error);
                         }
                     }
 
                     @Override public void onIceCandidate(IceCandidate candidate) {
-                        if (!isCurrentSession(peer, sessionId)) return;
+                        PeerState self = holder[0];
+                        if (!isCurrentSession(self)) return;
                         try {
                             send(session, Protocol.RTC_ICE,
                                     new JSONObject()
@@ -487,60 +517,73 @@ public final class RtcPeerManager implements AutoCloseable {
                                             .put("sdpMLineIndex", candidate.sdpMLineIndex)
                                             .put("candidate", candidate.sdp));
                         } catch (Exception error) {
-                            listener.onError(peer, error);
+                            notifyError(peer, error);
                         }
                     }
 
                     @Override public void onRemoteVideo(org.webrtc.VideoTrack track) {
-                        if (!isCurrentSession(peer, sessionId)) return;
-                        lastRemoteVideos.put(peer, track);
-                        try {
-                            listener.onRemoteVideo(peer, track);
-                        } catch (Exception error) {
-                            listener.onError(peer, error);
-                        }
+                        PeerState self = holder[0];
+                        if (!isCurrentSession(self)) return;
+                        self.lastRemoteVideo = track;
+                        notifyRemoteVideo(peer, track);
                     }
 
                     @Override public void onDataMessage(String text) {
-                        if (!isCurrentSession(peer, sessionId)) return;
+                        PeerState self = holder[0];
+                        if (!isCurrentSession(self)) return;
                         try {
-                            handleControlEnvelope(peer, text);
+                            handleControlEnvelope(self, text, false);
                         } catch (Exception error) {
-                            listener.onError(peer, error);
+                            notifyError(peer, error);
                         }
                     }
 
                     @Override public void onState(String state) {
-                        if (!isCurrentSession(peer, sessionId)) return;
-                        listener.onState(peer, state);
+                        PeerState self = holder[0];
+                        if (!isCurrentSession(self)) return;
+                        notifyState(peer, state);
                         if ("mediaProjection:stopped".equals(state)) {
                             try {
                                 send(session, Protocol.RTC_STOP,
                                         new JSONObject().put("sid", sessionId));
-                            } catch (org.json.JSONException error) {
+                            } catch (Exception error) {
                                 notifyError(peer, error);
                             }
                             stop(peer, sessionId);
                         } else if ("peer:FAILED".equals(state)
                                 || "peer:CLOSED".equals(state)
-                                || "ice:FAILED".equals(state)) {
+                                || "ice:FAILED".equals(state)
+                                || "ice:CLOSED".equals(state)) {
                             stop(peer, sessionId);
                         }
                     }
 
                     @Override public void onError(Exception error) {
-                        if (!isCurrentSession(peer, sessionId)) return;
+                        PeerState self = holder[0];
+                        if (!isCurrentSession(self)) return;
                         notifyError(peer, error);
                     }
                 });
-
-        LowLatencyRtcEngine old = engines.put(peer, engine);
-        if (old != null) old.close();
-        return engine;
+        PeerState state = new PeerState(peer, sessionId, engine);
+        holder[0] = state;
+        return state;
     }
 
-    private boolean isCurrentSession(String peer, String sessionId) {
-        return !closed.get() && sessionId != null && sessionId.equals(sessionIds.get(peer));
+    private boolean isCurrentSession(PeerState state) {
+        return !closed.get() && state != null && peers.get(state.peer) == state;
+    }
+
+    private void cleanupFailedSession(PeerState state) {
+        boolean removed;
+        synchronized (lifecycleLock) {
+            removed = peers.remove(state.peer, state);
+        }
+        try {
+            state.engine.close();
+        } catch (Exception ignored) {}
+        if (removed) {
+            notifyState(state.peer, "stopped");
+        }
     }
 
     private void send(DeviceSession session, String type, JSONObject payload) {
@@ -548,18 +591,31 @@ public final class RtcPeerManager implements AutoCloseable {
             session.sendSequenced(Protocol.VERSION, type, System.currentTimeMillis(), payload);
         } catch (Exception error) {
             notifyError(session.address(), error);
+            throw asRuntime(error, "RTC signaling send failed: " + type);
         }
+    }
+
+    private static RuntimeException asRuntime(Exception error, String fallback) {
+        if (error instanceof RuntimeException) {
+            return (RuntimeException) error;
+        }
+        return new IllegalStateException(
+                error.getMessage() == null || error.getMessage().isEmpty()
+                        ? fallback
+                        : error.getMessage(),
+                error);
     }
 
     public void requestStop(DeviceSession session) {
         if (session == null) return;
         String peer = session.address();
-        String sid = sessionIds.get(peer);
+        PeerState state = peers.get(peer);
+        String sid = state == null ? null : state.sessionId;
         if (sid != null) {
             try {
                 send(session, Protocol.RTC_STOP, new JSONObject().put("sid", sid));
-            } catch (Exception error) {
-                notifyError(peer, error);
+            } catch (Exception ignored) {
+                // notifyError already dispatched inside send(); still tear down locally.
             }
         }
         stop(peer, sid);
@@ -571,43 +627,43 @@ public final class RtcPeerManager implements AutoCloseable {
 
     public void stop(String peerAddress, String expectedSessionId) {
         if (peerAddress == null) return;
-        if (expectedSessionId != null && !sessionIds.remove(peerAddress, expectedSessionId)) {
-            return;
+        PeerState removed = null;
+        synchronized (lifecycleLock) {
+            PeerState current = peers.get(peerAddress);
+            if (current != null
+                    && (expectedSessionId == null || expectedSessionId.equals(current.sessionId))) {
+                if (peers.remove(peerAddress, current)) {
+                    removed = current;
+                }
+            }
         }
-        if (expectedSessionId == null) {
-            sessionIds.remove(peerAddress);
-        }
-        inboundControl.remove(peerAddress);
-        outboundControl.remove(peerAddress);
-        lastRemoteVideos.remove(peerAddress);
-        LowLatencyRtcEngine engine = engines.remove(peerAddress);
-        if (engine != null) {
-            engine.close();
+        if (removed != null) {
+            try { removed.engine.close(); } catch (Exception ignored) {}
+            notifyState(peerAddress, "stopped");
         }
     }
 
     public void stopAll() {
-        sessionIds.clear();
-        inboundControl.clear();
-        outboundControl.clear();
-        lastRemoteVideos.clear();
-        java.util.ArrayList<LowLatencyRtcEngine> active =
-                new java.util.ArrayList<>(engines.values());
-        engines.clear();
-        for (LowLatencyRtcEngine engine : active) {
-            try { engine.close(); } catch (Exception ignored) {}
+        ArrayList<PeerState> active;
+        synchronized (lifecycleLock) {
+            active = new ArrayList<>(peers.values());
+            peers.clear();
+        }
+        for (PeerState state : active) {
+            try { state.engine.close(); } catch (Exception ignored) {}
+            notifyState(state.peer, "stopped");
         }
     }
 
     @Override public void close() {
-        closed.set(true);
-        sessionIds.clear();
-        inboundControl.clear();
-        outboundControl.clear();
-        lastRemoteVideos.clear();
-        for (LowLatencyRtcEngine engine : engines.values()) {
-            engine.close();
+        ArrayList<PeerState> active;
+        synchronized (lifecycleLock) {
+            if (!closed.compareAndSet(false, true)) return;
+            active = new ArrayList<>(peers.values());
+            peers.clear();
         }
-        engines.clear();
+        for (PeerState state : active) {
+            try { state.engine.close(); } catch (Exception ignored) {}
+        }
     }
 }

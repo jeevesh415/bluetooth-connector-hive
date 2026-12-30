@@ -61,17 +61,46 @@ public final class Frame {
             throw new JSONException("Invalid UTF-8 in frame");
         }
         JSONObject root = new JSONObject(json);
-        int version = root.getInt("v");
-        if (version != Protocol.VERSION) {
-            throw new JSONException("Unsupported frame version: " + version);
+        long versionLong = strictLong(root, "v");
+        if (versionLong != Protocol.VERSION) {
+            throw new JSONException("Unsupported frame version: " + versionLong);
         }
-        String type = root.getString("type");
-        long seq = root.getLong("seq");
-        long ts = root.getLong("ts");
+        Object rawType = root.opt("type");
+        if (!(rawType instanceof String) || ((String) rawType).isEmpty()) {
+            throw new JSONException("Frame type must be a non-empty string");
+        }
+        String type = (String) rawType;
+        if (type.length() > 64) {
+            throw new JSONException("Frame type is too long");
+        }
+        long seq = strictLong(root, "seq");
+        if (seq < 0) {
+            throw new JSONException("Frame sequence must be non-negative");
+        }
+        long ts = strictLong(root, "ts");
         if (root.has("payload") && !root.isNull("payload") && !(root.opt("payload") instanceof JSONObject)) {
             throw new JSONException("Frame payload must be a JSON object");
         }
         JSONObject payload = root.optJSONObject("payload");
-        return new Frame(version, type, seq, ts, payload);
+        return new Frame((int) versionLong, type, seq, ts, payload);
+    }
+
+    private static long strictLong(JSONObject root, String key) throws JSONException {
+        if (!root.has(key) || root.isNull(key)) {
+            throw new JSONException("Missing integral field: " + key);
+        }
+        Object val = root.opt(key);
+        if (val instanceof Integer || val instanceof Long
+                || val instanceof Short || val instanceof Byte) {
+            return ((Number) val).longValue();
+        }
+        if (val instanceof java.math.BigInteger) {
+            try {
+                return ((java.math.BigInteger) val).longValueExact();
+            } catch (ArithmeticException overflow) {
+                throw new JSONException("Integral field out of range: " + key);
+            }
+        }
+        throw new JSONException("Field must be an integer: " + key);
     }
 }

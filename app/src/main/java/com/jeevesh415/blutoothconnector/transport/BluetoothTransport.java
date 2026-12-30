@@ -13,8 +13,11 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
@@ -25,11 +28,12 @@ public final class BluetoothTransport implements AutoCloseable {
     }
 
     private static final int MAX_WORKERS = 16;
+    private static final long CONNECT_TIMEOUT_MS = 12_000L;
 
     private final BluetoothAdapter adapter;
     private final Listener listener;
     private final Map<String, BluetoothSocket> sockets = new ConcurrentHashMap<>();
-    private final Map<String, BluetoothSocket> inFlightConnects = new ConcurrentHashMap<>();
+    private final Map<String, Set<BluetoothSocket>> inFlightConnects = new ConcurrentHashMap<>();
     private final ExecutorService connectExecutor = new ThreadPoolExecutor(
             2, MAX_WORKERS, 30L, TimeUnit.SECONDS,
             new LinkedBlockingQueue<>(32),
@@ -39,6 +43,11 @@ public final class BluetoothTransport implements AutoCloseable {
                 return t;
             },
             new ThreadPoolExecutor.AbortPolicy());
+    private final ScheduledExecutorService watchdog = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "bt-connect-watchdog");
+        t.setDaemon(true);
+        return t;
+    });
     private volatile BluetoothServerSocket serverSocket;
     private volatile boolean running;
     private volatile boolean closed;
@@ -58,7 +67,7 @@ public final class BluetoothTransport implements AutoCloseable {
         if (closed) throw new IOException("Transport closed");
         if (running && serverSocket != null) return;
         closeServer();
-        if (!adapter.isEnabled()) {
+        if (!safeAdapterEnabled()) {
             throw new IOException("Bluetooth is turned off");
         }
         final BluetoothServerSocket expected = adapter.listenUsingRfcommWithServiceRecord(
@@ -74,47 +83,68 @@ public final class BluetoothTransport implements AutoCloseable {
         }
     }
 
+    private boolean safeAdapterEnabled() {
+        try {
+            return adapter.isEnabled();
+        } catch (RuntimeException error) {
+            return false;
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private void acceptLoop(BluetoothServerSocket expected) {
         int consecutiveErrors = 0;
-        while (running && !closed && serverSocket == expected) {
-            try {
-                BluetoothSocket accepted = expected.accept();
-                consecutiveErrors = 0;
-                BluetoothDevice device = accepted.getRemoteDevice();
-                String addr = device.getAddress();
-                final boolean[] installed = {false};
-                sockets.compute(addr, (k, existing) -> {
-                    if (existing != null && existing.isConnected()) {
-                        return existing;
-                    }
-                    installed[0] = true;
-                    return accepted;
-                });
-                if (!installed[0] || closed) {
-                    closeQuietly(accepted);
-                    continue;
-                }
-                notifyConnected(device, accepted, true);
-            } catch (Exception e) {
-                if (!running || closed || serverSocket != expected) {
-                    break;
-                }
-                consecutiveErrors++;
-                notifyError(null, e);
-                if (!adapter.isEnabled() || consecutiveErrors >= 5) {
-                    synchronized (this) {
-                        if (serverSocket == expected) {
-                            closeServer();
-                        }
-                    }
-                    break;
-                }
+        try {
+            while (running && !closed && serverSocket == expected) {
+                BluetoothSocket accepted = null;
                 try {
-                    Thread.sleep(Math.min(2000L, 250L * consecutiveErrors));
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    break;
+                    accepted = expected.accept();
+                    consecutiveErrors = 0;
+                    BluetoothDevice device = accepted.getRemoteDevice();
+                    String addr = device.getAddress();
+                    final BluetoothSocket candidate = accepted;
+                    final BluetoothSocket[] displaced = new BluetoothSocket[1];
+                    final boolean[] installed = {false};
+                    sockets.compute(addr, (k, existing) -> {
+                        if (existing != null && existing.isConnected()) {
+                            return existing;
+                        }
+                        displaced[0] = existing;
+                        installed[0] = true;
+                        return candidate;
+                    });
+                    if (displaced[0] != null) {
+                        closeQuietly(displaced[0]);
+                    }
+                    if (!installed[0] || closed) {
+                        closeQuietly(accepted);
+                        accepted = null;
+                        continue;
+                    }
+                    accepted = null;
+                    notifyConnected(device, candidate, true);
+                } catch (Exception e) {
+                    closeQuietly(accepted);
+                    if (!running || closed || serverSocket != expected) {
+                        break;
+                    }
+                    consecutiveErrors++;
+                    notifyError(null, e);
+                    if (e instanceof SecurityException || !safeAdapterEnabled() || consecutiveErrors >= 5) {
+                        break;
+                    }
+                    try {
+                        Thread.sleep(Math.min(2000L, 250L * consecutiveErrors));
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            }
+        } finally {
+            synchronized (this) {
+                if (serverSocket == expected) {
+                    closeServer();
                 }
             }
         }
@@ -130,10 +160,25 @@ public final class BluetoothTransport implements AutoCloseable {
         }
     }
 
+    private void addInFlight(String addr, BluetoothSocket socket) {
+        inFlightConnects.compute(addr, (k, set) -> {
+            Set<BluetoothSocket> target = set != null ? set : ConcurrentHashMap.newKeySet();
+            target.add(socket);
+            return target;
+        });
+    }
+
+    private void removeInFlight(String addr, BluetoothSocket socket) {
+        inFlightConnects.computeIfPresent(addr, (k, set) -> {
+            set.remove(socket);
+            return set.isEmpty() ? null : set;
+        });
+    }
+
     @SuppressLint("MissingPermission")
     private void connectWorker(BluetoothDevice device) {
         if (closed) return;
-        if (!adapter.isEnabled()) {
+        if (!safeAdapterEnabled()) {
             notifyError(device, new IOException("Bluetooth is turned off"));
             return;
         }
@@ -147,47 +192,73 @@ public final class BluetoothTransport implements AutoCloseable {
         Exception lastError = null;
         for (int attempt = 0; attempt < 2 && !closed; attempt++) {
             BluetoothSocket socket = null;
+            ScheduledFuture<?> timer = null;
             try {
-                if (adapter.isDiscovering()) {
-                    adapter.cancelDiscovery();
+                try {
+                    if (adapter.isDiscovering()) {
+                        adapter.cancelDiscovery();
+                    }
+                } catch (SecurityException ignored) {
+                    // BLUETOOTH_SCAN may not be granted while BLUETOOTH_CONNECT is granted.
                 }
                 if (attempt > 0) {
                     Thread.sleep(400);
                 }
                 if (closed) return;
                 socket = device.createRfcommSocketToServiceRecord(Protocol.RFCOMM_UUID);
-                inFlightConnects.put(addr, socket);
-                socket.connect();
-                inFlightConnects.remove(addr, socket);
+                final BluetoothSocket activeSocket = socket;
+                addInFlight(addr, activeSocket);
                 if (closed) {
-                    closeQuietly(socket);
+                    removeInFlight(addr, activeSocket);
+                    closeQuietly(activeSocket);
                     return;
                 }
-                final BluetoothSocket candidate = socket;
+                timer = watchdog.schedule(() -> closeQuietly(activeSocket),
+                        CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                activeSocket.connect();
+                timer.cancel(false);
+                removeInFlight(addr, activeSocket);
+                if (closed) {
+                    closeQuietly(activeSocket);
+                    return;
+                }
+                final BluetoothSocket[] displaced = new BluetoothSocket[1];
                 final boolean[] installed = {false};
                 BluetoothSocket winner = sockets.compute(addr, (k, existing) -> {
                     if (existing != null && existing.isConnected()) {
                         return existing;
                     }
+                    displaced[0] = existing;
                     installed[0] = true;
-                    return candidate;
+                    return activeSocket;
                 });
+                if (displaced[0] != null) {
+                    closeQuietly(displaced[0]);
+                }
                 if (!installed[0]) {
-                    closeQuietly(candidate);
+                    closeQuietly(activeSocket);
                     notifyConnected(device, winner, false);
                     return;
                 }
-                notifyConnected(device, candidate, false);
+                notifyConnected(device, activeSocket, false);
                 return;
+            } catch (SecurityException secError) {
+                if (timer != null) timer.cancel(false);
+                if (socket != null) removeInFlight(addr, socket);
+                closeQuietly(socket);
+                lastError = secError;
+                break; // Do not retry missing permission.
             } catch (InterruptedException ie) {
+                if (timer != null) timer.cancel(false);
                 Thread.currentThread().interrupt();
                 lastError = ie;
+                if (socket != null) removeInFlight(addr, socket);
                 closeQuietly(socket);
-                if (socket != null) inFlightConnects.remove(addr, socket);
                 break;
             } catch (Exception e) {
+                if (timer != null) timer.cancel(false);
                 lastError = e;
-                if (socket != null) inFlightConnects.remove(addr, socket);
+                if (socket != null) removeInFlight(addr, socket);
                 closeQuietly(socket);
             }
         }
@@ -216,6 +287,11 @@ public final class BluetoothTransport implements AutoCloseable {
     }
 
     public void disconnect(String address) {
+        if (address == null) return;
+        Set<BluetoothSocket> pending = inFlightConnects.remove(address);
+        if (pending != null) {
+            for (BluetoothSocket s : pending) closeQuietly(s);
+        }
         BluetoothSocket socket = sockets.remove(address);
         closeQuietly(socket);
     }
@@ -242,14 +318,17 @@ public final class BluetoothTransport implements AutoCloseable {
     public void close() {
         closed = true;
         closeServer();
-        for (BluetoothSocket socket : inFlightConnects.values()) {
-            closeQuietly(socket);
+        for (Set<BluetoothSocket> set : inFlightConnects.values()) {
+            for (BluetoothSocket socket : set) {
+                closeQuietly(socket);
+            }
         }
         inFlightConnects.clear();
         for (BluetoothSocket socket : sockets.values()) {
             closeQuietly(socket);
         }
         sockets.clear();
+        watchdog.shutdownNow();
         connectExecutor.shutdownNow();
     }
 }

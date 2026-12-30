@@ -15,11 +15,20 @@ public final class CapabilityManifest {
         public final String id;
         public final String version;
         public final boolean requiresExplicitAuthorization;
+        public final boolean requiresBulkAuthorization;
 
         public Entry(
                 String id,
                 String version,
                 boolean requiresExplicitAuthorization) {
+            this(id, version, requiresExplicitAuthorization, false);
+        }
+
+        public Entry(
+                String id,
+                String version,
+                boolean requiresExplicitAuthorization,
+                boolean requiresBulkAuthorization) {
             if (id == null || id.isEmpty()) throw new IllegalArgumentException("id");
             if (version == null || version.isEmpty()) {
                 throw new IllegalArgumentException("version");
@@ -28,6 +37,8 @@ public final class CapabilityManifest {
             this.version = version;
             this.requiresExplicitAuthorization =
                     requiresExplicitAuthorization;
+            this.requiresBulkAuthorization =
+                    requiresBulkAuthorization;
         }
     }
 
@@ -41,7 +52,8 @@ public final class CapabilityManifest {
             result.add(new Entry(
                     capability.id(),
                     capability.version(),
-                    capability.requiresExplicitAuthorization()));
+                    capability.requiresExplicitAuthorization(),
+                    capability.requiresBulkAuthorization()));
         }
         return Collections.unmodifiableList(result);
     }

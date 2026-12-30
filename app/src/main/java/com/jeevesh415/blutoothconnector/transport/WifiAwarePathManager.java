@@ -27,27 +27,19 @@ import java.net.Inet6Address;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Arrays;
-import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Optional Wi-Fi Aware transport path.
  *
- * Both devices advertise the BCL service. The publisher includes its TCP
- * bulk-server port in discovery information. The subscriber creates a secure
- * Aware Network request for that publisher. The publisher also requests an
- * Aware Network using its publish session so both peers obtain a usable
- * Network object.
- *
- * The existing BCL3 AES-GCM/token layer remains the application-level
- * authorization boundary. Wi-Fi Aware derives a symmetric PMK from both
- * peers' authenticated BCL3 bulk tokens; the raw tokens are not advertised
- * in Aware discovery metadata.
+ * Uses separate publisher and subscriber NetworkCallbacks so neither role tears
+ * down the other. Guards all callbacks against SecurityException/RuntimeException
+ * and post-close delivery.
  */
 public final class WifiAwarePathManager implements AutoCloseable {
     public static final String SERVICE_NAME = "bcl-connector";
     private static final byte[] SERVICE_INFO_PREFIX =
-            "BCL-AWARE-1:".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            "BCL-AWARE-1:".getBytes(StandardCharsets.UTF_8);
 
     public interface Listener {
         void onPathAvailable(Network network, String localIpv6, int peerPort);
@@ -68,9 +60,11 @@ public final class WifiAwarePathManager implements AutoCloseable {
     private SubscribeDiscoverySession subscribeSession;
 
     private PeerHandle peerHandle;
-    private int peerPort = -1;
-    private Network network;
-    private ConnectivityManager.NetworkCallback networkCallback;
+    private volatile int peerPort = -1;
+    private volatile Network publisherNetwork;
+    private volatile Network subscriberNetwork;
+    private ConnectivityManager.NetworkCallback publisherCallback;
+    private ConnectivityManager.NetworkCallback subscriberCallback;
 
     private final int bulkPort;
     private final byte[] localBulkToken;
@@ -124,160 +118,169 @@ public final class WifiAwarePathManager implements AutoCloseable {
                     "Secure Wi-Fi Aware transport requires Android 12+ and device support"));
             return;
         }
-        if (!awareManager.isAvailable()) {
-            notifyError(new IllegalStateException(
-                    "Wi-Fi Aware is not currently available"));
-            return;
-        }
-
-        started = true;
-        awareManager.attach(new AttachCallback() {
-            @Override public void onAttached(WifiAwareSession session) {
-                synchronized (WifiAwarePathManager.this) {
-                    if (closed) {
-                        session.close();
-                        return;
-                    }
-                    awareSession = session;
-                }
-                startDiscovery(session);
-            }
-
-            @Override public void onAttachFailed() {
-                synchronized (WifiAwarePathManager.this) {
-                    started = false;
-                }
+        try {
+            if (!awareManager.isAvailable()) {
                 notifyError(new IllegalStateException(
-                        "Wi-Fi Aware attach failed"));
+                        "Wi-Fi Aware is not currently available"));
+                return;
             }
+            awareManager.attach(new AttachCallback() {
+                @Override public void onAttached(WifiAwareSession session) {
+                    synchronized (WifiAwarePathManager.this) {
+                        if (closed) {
+                            try { session.close(); } catch (Exception ignored) {}
+                            return;
+                        }
+                        awareSession = session;
+                    }
+                    startDiscovery(session);
+                }
 
-            @Override public void onAwareSessionTerminated() {
-                synchronized (WifiAwarePathManager.this) {
-                    started = false;
-                    awareSession = null;
-                    publishSession = null;
-                    subscribeSession = null;
-                }
-                clearPath();
-                if (!closed) {
+                @Override public void onAttachFailed() {
+                    synchronized (WifiAwarePathManager.this) {
+                        started = false;
+                    }
                     notifyError(new IllegalStateException(
-                            "Wi-Fi Aware session terminated"));
+                            "Wi-Fi Aware attach failed"));
                 }
-            }
-        }, handler);
+
+                @Override public void onAwareSessionTerminated() {
+                    synchronized (WifiAwarePathManager.this) {
+                        started = false;
+                        awareSession = null;
+                        publishSession = null;
+                        subscribeSession = null;
+                    }
+                    clearAllPaths();
+                    if (!closed) {
+                        notifyError(new IllegalStateException(
+                                "Wi-Fi Aware session terminated"));
+                    }
+                }
+            }, handler);
+            started = true;
+        } catch (SecurityException denied) {
+            started = false;
+            notifyError(new SecurityException("Wi-Fi Aware permission not granted", denied));
+        } catch (RuntimeException error) {
+            started = false;
+            notifyError(error);
+        }
     }
 
     @SuppressLint("MissingPermission")
     private void startDiscovery(WifiAwareSession session) {
+        if (closed) return;
         byte[] info = serviceInfo();
-
-        session.publish(
-                new PublishConfig.Builder()
-                        .setServiceName(SERVICE_NAME)
-                        .setPublishType(
-                                PublishConfig.PUBLISH_TYPE_UNSOLICITED)
-                        .setServiceSpecificInfo(info)
-                        .build(),
-                new DiscoverySessionCallback() {
-                    @Override public void onPublishStarted(
-                            PublishDiscoverySession session) {
-                        synchronized (WifiAwarePathManager.this) {
-                            publishSession = session;
-                        }
-                        requestPublisherNetworkIfReady(session);
-                    }
-
-                    @Override public void onSessionConfigFailed() {
-                        notifyError(new IllegalStateException(
-                                "Wi-Fi Aware publish failed"));
-                    }
-
-                    @Override public void onSessionTerminated() {
-                        synchronized (WifiAwarePathManager.this) {
-                            publishSession = null;
-                        }
-                        clearPath();
-                    }
-
-                    @Override public void onServiceLost(
-                            PeerHandle peerHandle, int reason) {
-                        clearPath();
-                    }
-                },
-                handler);
-
-        session.subscribe(
-                new SubscribeConfig.Builder()
-                        .setServiceName(SERVICE_NAME)
-                        .setSubscribeType(
-                                SubscribeConfig.SUBSCRIBE_TYPE_PASSIVE)
-                        .build(),
-                new DiscoverySessionCallback() {
-                    @Override public void onSubscribeStarted(
-                            SubscribeDiscoverySession session) {
-                        synchronized (WifiAwarePathManager.this) {
-                            subscribeSession = session;
-                        }
-                    }
-
-                    @Override public void onServiceDiscovered(
-                            PeerHandle handle,
-                            byte[] serviceSpecificInfo,
-                            java.util.List<byte[]> matchFilter) {
-                        int remotePort =
-                                parsePort(serviceSpecificInfo);
-                        if (remotePort <= 0) return;
-
-                        synchronized (WifiAwarePathManager.this) {
-                            peerHandle = handle;
-                            peerPort = remotePort;
+        try {
+            session.publish(
+                    new PublishConfig.Builder()
+                            .setServiceName(SERVICE_NAME)
+                            .setPublishType(PublishConfig.PUBLISH_TYPE_UNSOLICITED)
+                            .setServiceSpecificInfo(info)
+                            .build(),
+                    new DiscoverySessionCallback() {
+                        @Override public void onPublishStarted(PublishDiscoverySession pub) {
+                            synchronized (WifiAwarePathManager.this) {
+                                if (closed) {
+                                    try { pub.close(); } catch (Exception ignored) {}
+                                    return;
+                                }
+                                publishSession = pub;
+                            }
+                            requestPublisherNetworkIfReady(pub);
                         }
 
-                        SubscribeDiscoverySession discoverySession;
-                        synchronized (WifiAwarePathManager.this) {
-                            discoverySession = subscribeSession;
+                        @Override public void onSessionConfigFailed() {
+                            notifyError(new IllegalStateException("Wi-Fi Aware publish failed"));
                         }
-                        if (discoverySession != null) {
-                            requestSubscriberNetworkIfReady(
-                                    discoverySession,
-                                    handle,
-                                    remotePort);
-                        }
-                    }
 
-                    @Override public void onServiceLost(
-                            PeerHandle handle, int reason) {
-                        synchronized (WifiAwarePathManager.this) {
-                            if (peerHandle == handle
-                                    || (peerHandle != null
-                                    && peerHandle.equals(handle))) {
-                                peerHandle = null;
-                                peerPort = -1;
+                        @Override public void onSessionTerminated() {
+                            synchronized (WifiAwarePathManager.this) {
+                                publishSession = null;
+                            }
+                            clearRolePath(true);
+                        }
+
+                        @Override public void onServiceLost(PeerHandle peerHandle, int reason) {
+                            clearRolePath(true);
+                        }
+                    },
+                    handler);
+        } catch (SecurityException | RuntimeException error) {
+            notifyError(error);
+        }
+
+        try {
+            session.subscribe(
+                    new SubscribeConfig.Builder()
+                            .setServiceName(SERVICE_NAME)
+                            .setSubscribeType(SubscribeConfig.SUBSCRIBE_TYPE_PASSIVE)
+                            .build(),
+                    new DiscoverySessionCallback() {
+                        @Override public void onSubscribeStarted(SubscribeDiscoverySession sub) {
+                            synchronized (WifiAwarePathManager.this) {
+                                if (closed) {
+                                    try { sub.close(); } catch (Exception ignored) {}
+                                    return;
+                                }
+                                subscribeSession = sub;
                             }
                         }
-                        clearPath();
-                    }
 
-                    @Override public void onSessionConfigFailed() {
-                        notifyError(new IllegalStateException(
-                                "Wi-Fi Aware subscribe failed"));
-                    }
+                        @Override public void onServiceDiscovered(
+                                PeerHandle handle,
+                                byte[] serviceSpecificInfo,
+                                java.util.List<byte[]> matchFilter) {
+                            if (closed) return;
+                            int remotePort = parsePort(serviceSpecificInfo);
+                            if (remotePort <= 0) return;
 
-                    @Override public void onSessionTerminated() {
-                        synchronized (WifiAwarePathManager.this) {
-                            subscribeSession = null;
+                            SubscribeDiscoverySession discoverySession;
+                            synchronized (WifiAwarePathManager.this) {
+                                if (closed) return;
+                                peerHandle = handle;
+                                peerPort = remotePort;
+                                discoverySession = subscribeSession;
+                            }
+                            if (discoverySession != null) {
+                                requestSubscriberNetworkIfReady(discoverySession, handle);
+                            }
                         }
-                        clearPath();
-                    }
-                },
-                handler);
+
+                        @Override public void onServiceLost(PeerHandle handle, int reason) {
+                            synchronized (WifiAwarePathManager.this) {
+                                if (peerHandle == handle
+                                        || (peerHandle != null && peerHandle.equals(handle))) {
+                                    peerHandle = null;
+                                    peerPort = -1;
+                                }
+                            }
+                            clearRolePath(false);
+                        }
+
+                        @Override public void onSessionConfigFailed() {
+                            notifyError(new IllegalStateException("Wi-Fi Aware subscribe failed"));
+                        }
+
+                        @Override public void onSessionTerminated() {
+                            synchronized (WifiAwarePathManager.this) {
+                                subscribeSession = null;
+                            }
+                            clearRolePath(false);
+                        }
+                    },
+                    handler);
+        } catch (SecurityException | RuntimeException error) {
+            notifyError(error);
+        }
     }
 
     @SuppressLint("MissingPermission")
-    private void requestPublisherNetworkIfReady(
-            PublishDiscoverySession session) {
+    private void requestPublisherNetworkIfReady(PublishDiscoverySession session) {
+        if (closed || Build.VERSION.SDK_INT < 31) return;
         byte[] key = peerPmkSnapshot();
-        if (Build.VERSION.SDK_INT < 31 || key == null) return;
+        if (key == null) return;
 
         try {
             WifiAwareNetworkSpecifier specifier =
@@ -289,10 +292,10 @@ public final class WifiAwarePathManager implements AutoCloseable {
 
             requestNetwork(
                     new NetworkRequest.Builder()
-                            .addTransportType(
-                                    NetworkCapabilities.TRANSPORT_WIFI_AWARE)
+                            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
                             .setNetworkSpecifier(specifier)
-                            .build());
+                            .build(),
+                    true);
         } catch (Exception error) {
             notifyError(error);
         } finally {
@@ -303,24 +306,23 @@ public final class WifiAwarePathManager implements AutoCloseable {
     @SuppressLint("MissingPermission")
     private void requestSubscriberNetworkIfReady(
             SubscribeDiscoverySession session,
-            PeerHandle peer,
-            int remotePort) {
+            PeerHandle peer) {
+        if (closed || Build.VERSION.SDK_INT < 31) return;
         byte[] key = peerPmkSnapshot();
-        if (Build.VERSION.SDK_INT < 31 || key == null) return;
+        if (key == null) return;
 
         try {
             WifiAwareNetworkSpecifier specifier =
-                    new WifiAwareNetworkSpecifier.Builder(
-                            session, peer)
+                    new WifiAwareNetworkSpecifier.Builder(session, peer)
                             .setPmk(key)
                             .build();
 
             requestNetwork(
                     new NetworkRequest.Builder()
-                            .addTransportType(
-                                    NetworkCapabilities.TRANSPORT_WIFI_AWARE)
+                            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
                             .setNetworkSpecifier(specifier)
-                            .build());
+                            .build(),
+                    false);
         } catch (Exception error) {
             notifyError(error);
         } finally {
@@ -328,11 +330,6 @@ public final class WifiAwarePathManager implements AutoCloseable {
         }
     }
 
-    /**
-     * Called after the remote bulk token has arrived over the authenticated
-     * Bluetooth channel. The PMK is derived symmetrically from both tokens,
-     * so neither side has to expose its token over Wi-Fi Aware discovery.
-     */
     public synchronized void setPeerBulkToken(byte[] remoteToken) {
         if (closed) return;
         if (remoteToken == null || remoteToken.length != 32) {
@@ -345,20 +342,15 @@ public final class WifiAwarePathManager implements AutoCloseable {
         if (peerPmk != null) Arrays.fill(peerPmk, (byte) 0);
         peerPmk = derived;
 
-        if (publishSession != null && network == null) {
+        if (publishSession != null && publisherNetwork == null) {
             requestPublisherNetworkIfReady(publishSession);
         }
-        if (subscribeSession != null && peerHandle != null) {
-            requestSubscriberNetworkIfReady(
-                    subscribeSession,
-                    peerHandle,
-                    peerPort);
+        if (subscribeSession != null && peerHandle != null && subscriberNetwork == null) {
+            requestSubscriberNetworkIfReady(subscribeSession, peerHandle);
         }
     }
 
-    static byte[] derivePmk(
-            byte[] tokenA,
-            byte[] tokenB) {
+    static byte[] derivePmk(byte[] tokenA, byte[] tokenB) {
         if (tokenA == null || tokenA.length != 32
                 || tokenB == null || tokenB.length != 32) {
             throw new IllegalArgumentException("Tokens must be 32 bytes");
@@ -367,8 +359,7 @@ public final class WifiAwarePathManager implements AutoCloseable {
             throw new IllegalArgumentException("Peer tokens must be distinct");
         }
         try {
-            MessageDigest digest =
-                    MessageDigest.getInstance("SHA-256");
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
             digest.update("BCL-AWARE-PMK-1".getBytes(StandardCharsets.US_ASCII));
             if (compare(tokenA, tokenB) < 0) {
                 digest.update(tokenA);
@@ -397,102 +388,105 @@ public final class WifiAwarePathManager implements AutoCloseable {
     }
 
     @SuppressLint("MissingPermission")
-    private synchronized void requestNetwork(
-            NetworkRequest request) {
-        if (networkCallback != null) {
-            try {
-                connectivityManager.unregisterNetworkCallback(
-                        networkCallback);
-            } catch (Exception ignored) {}
-            networkCallback = null;
+    private synchronized void requestNetwork(NetworkRequest request, final boolean isPublisher) {
+        if (closed) return;
+        ConnectivityManager.NetworkCallback prev = isPublisher ? publisherCallback : subscriberCallback;
+        if (prev != null) {
+            try { connectivityManager.unregisterNetworkCallback(prev); } catch (Exception ignored) {}
+            if (isPublisher) publisherCallback = null;
+            else subscriberCallback = null;
         }
 
-        networkCallback = new ConnectivityManager.NetworkCallback() {
+        final ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
             @Override public void onAvailable(Network candidate) {
                 synchronized (WifiAwarePathManager.this) {
-                    network = candidate;
+                    if (closed || (isPublisher ? publisherCallback : subscriberCallback) != this) {
+                        return;
+                    }
+                    if (isPublisher) publisherNetwork = candidate;
+                    else subscriberNetwork = candidate;
                 }
                 publishLocalAddress(candidate);
             }
 
-            @Override public void onLinkPropertiesChanged(
-                    Network candidate,
-                    LinkProperties properties) {
-                if (candidate.equals(network)) {
-                    publishLocalAddress(candidate, properties);
+            @Override public void onLinkPropertiesChanged(Network candidate, LinkProperties properties) {
+                synchronized (WifiAwarePathManager.this) {
+                    if (closed) return;
+                    Network current = isPublisher ? publisherNetwork : subscriberNetwork;
+                    if (!candidate.equals(current)) return;
                 }
+                publishLocalAddress(candidate, properties);
             }
 
             @Override public void onLost(Network candidate) {
+                boolean notifyLost = false;
                 synchronized (WifiAwarePathManager.this) {
-                    if (candidate.equals(network)) {
-                        network = null;
+                    if (isPublisher) {
+                        if (candidate.equals(publisherNetwork)) {
+                            publisherNetwork = null;
+                            notifyLost = (subscriberNetwork == null);
+                        }
+                    } else {
+                        if (candidate.equals(subscriberNetwork)) {
+                            subscriberNetwork = null;
+                            notifyLost = (publisherNetwork == null);
+                        }
                     }
                 }
-                clearPath();
+                if (notifyLost && listener != null && !closed) {
+                    listener.onPathLost();
+                }
             }
         };
 
+        if (isPublisher) publisherCallback = cb;
+        else subscriberCallback = cb;
+
         try {
-            connectivityManager.requestNetwork(
-                    request,
-                    networkCallback);
+            connectivityManager.requestNetwork(request, cb);
         } catch (Exception error) {
-            networkCallback = null;
+            if (isPublisher && publisherCallback == cb) publisherCallback = null;
+            if (!isPublisher && subscriberCallback == cb) subscriberCallback = null;
             notifyError(error);
         }
     }
 
     private void publishLocalAddress(Network candidate) {
+        if (closed) return;
         try {
-            LinkProperties properties =
-                    connectivityManager.getLinkProperties(candidate);
+            LinkProperties properties = connectivityManager.getLinkProperties(candidate);
             publishLocalAddress(candidate, properties);
         } catch (Exception error) {
             notifyError(error);
         }
     }
 
-    private void publishLocalAddress(
-            Network candidate,
-            LinkProperties properties) {
-        if (properties == null) return;
-
-        String local = null;
-        for (LinkAddress linkAddress :
-                properties.getLinkAddresses()) {
-            if (linkAddress.getAddress() instanceof Inet6Address) {
-                Inet6Address address =
-                        (Inet6Address) linkAddress.getAddress();
-                if (!address.isLoopbackAddress()
-                        && !address.isMulticastAddress()) {
-                    local = address.getHostAddress();
-                    break;
-                }
-            }
-        }
-
-        if (local != null && listener != null) {
-            listener.onPathAvailable(
-                    candidate,
-                    local,
-                    peerPort > 0 ? peerPort : bulkPort);
+    private void publishLocalAddress(Network candidate, LinkProperties properties) {
+        if (closed || properties == null) return;
+        String local = extractIpv6(properties);
+        if (local != null && listener != null && !closed) {
+            listener.onPathAvailable(candidate, local, peerPort);
         }
     }
 
+    private static String extractIpv6(LinkProperties lp) {
+        if (lp == null) return null;
+        for (LinkAddress linkAddress : lp.getLinkAddresses()) {
+            if (linkAddress.getAddress() instanceof Inet6Address) {
+                Inet6Address address = (Inet6Address) linkAddress.getAddress();
+                if (!address.isLoopbackAddress() && !address.isMulticastAddress()) {
+                    return address.getHostAddress();
+                }
+            }
+        }
+        return null;
+    }
+
     private byte[] serviceInfo() {
-        byte[] portBytes = Integer.toString(bulkPort)
-                .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
-        byte[] output =
-                new byte[SERVICE_INFO_PREFIX.length + portBytes.length];
-        System.arraycopy(
-                SERVICE_INFO_PREFIX, 0,
-                output, 0,
-                SERVICE_INFO_PREFIX.length);
-        System.arraycopy(
-                portBytes, 0,
-                output, SERVICE_INFO_PREFIX.length,
-                portBytes.length);
+        byte[] portBytes = Integer.toString(bulkPort).getBytes(StandardCharsets.US_ASCII);
+        byte[] output = new byte[SERVICE_INFO_PREFIX.length + portBytes.length];
+        System.arraycopy(SERVICE_INFO_PREFIX, 0, output, 0, SERVICE_INFO_PREFIX.length);
+        System.arraycopy(portBytes, 0, output, SERVICE_INFO_PREFIX.length, portBytes.length);
         return output;
     }
 
@@ -501,21 +495,13 @@ public final class WifiAwarePathManager implements AutoCloseable {
     }
 
     static int parsePort(byte[] info) {
-        if (info == null
-                || info.length <= SERVICE_INFO_PREFIX.length) {
-            return -1;
-        }
-
+        if (info == null || info.length <= SERVICE_INFO_PREFIX.length) return -1;
         for (int i = 0; i < SERVICE_INFO_PREFIX.length; i++) {
             if (info[i] != SERVICE_INFO_PREFIX[i]) return -1;
         }
-
-        String value =
-                new String(
-                        info,
-                        SERVICE_INFO_PREFIX.length,
-                        info.length - SERVICE_INFO_PREFIX.length,
-                        java.nio.charset.StandardCharsets.US_ASCII);
+        String value = new String(
+                info, SERVICE_INFO_PREFIX.length, info.length - SERVICE_INFO_PREFIX.length,
+                StandardCharsets.US_ASCII);
         try {
             int port = Integer.parseInt(value);
             return port > 0 && port <= 65535 ? port : -1;
@@ -524,49 +510,61 @@ public final class WifiAwarePathManager implements AutoCloseable {
         }
     }
 
-    private void clearPath() {
-        Network previous;
+    private void clearRolePath(boolean isPublisher) {
+        boolean notifyLost;
         synchronized (this) {
-            previous = network;
-            network = null;
+            if (isPublisher) {
+                if (publisherNetwork == null) return;
+                publisherNetwork = null;
+                notifyLost = (subscriberNetwork == null);
+            } else {
+                if (subscriberNetwork == null) return;
+                subscriberNetwork = null;
+                notifyLost = (publisherNetwork == null);
+            }
         }
-        if (listener != null && previous != null) {
+        if (notifyLost && listener != null && !closed) {
             listener.onPathLost();
         }
     }
 
-    public synchronized Network network() {
-        return network;
+    private void clearAllPaths() {
+        boolean hadAny;
+        synchronized (this) {
+            hadAny = publisherNetwork != null || subscriberNetwork != null;
+            publisherNetwork = null;
+            subscriberNetwork = null;
+        }
+        if (hadAny && listener != null && !closed) {
+            listener.onPathLost();
+        }
     }
 
-    public synchronized String localIpv6() {
-        if (network == null) return null;
+    public Network network() {
+        Network pub = publisherNetwork;
+        return pub != null ? pub : subscriberNetwork;
+    }
+
+    public String localIpv6() {
+        Network active = network();
+        if (active == null) return null;
         try {
-            LinkProperties lp =
-                    connectivityManager.getLinkProperties(network);
-            if (lp == null) return null;
-            for (LinkAddress link :
-                    lp.getLinkAddresses()) {
-                if (link.getAddress() instanceof Inet6Address
-                        && !link.getAddress().isLoopbackAddress()
-                        && !link.getAddress().isMulticastAddress()) {
-                    return link.getAddress().getHostAddress();
-                }
-            }
-        } catch (Exception ignored) {}
-        return null;
+            return extractIpv6(connectivityManager.getLinkProperties(active));
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
-    public synchronized int peerPort() {
+    public int peerPort() {
         return peerPort;
     }
 
-    public synchronized String localPort() {
+    public String localPort() {
         return Integer.toString(bulkPort);
     }
 
     private void notifyError(Exception error) {
-        if (listener != null) listener.onError(error);
+        if (!closed && listener != null) listener.onError(error);
     }
 
     @SuppressLint("MissingPermission")
@@ -575,29 +573,27 @@ public final class WifiAwarePathManager implements AutoCloseable {
         closed = true;
         started = false;
 
-        if (networkCallback != null) {
-            try {
-                connectivityManager.unregisterNetworkCallback(
-                        networkCallback);
-            } catch (Exception ignored) {}
-            networkCallback = null;
+        if (publisherCallback != null) {
+            try { connectivityManager.unregisterNetworkCallback(publisherCallback); } catch (Exception ignored) {}
+            publisherCallback = null;
         }
-
-        clearPath();
+        if (subscriberCallback != null) {
+            try { connectivityManager.unregisterNetworkCallback(subscriberCallback); } catch (Exception ignored) {}
+            subscriberCallback = null;
+        }
+        publisherNetwork = null;
+        subscriberNetwork = null;
 
         if (publishSession != null) {
-            try { publishSession.close(); }
-            catch (Exception ignored) {}
+            try { publishSession.close(); } catch (Exception ignored) {}
             publishSession = null;
         }
         if (subscribeSession != null) {
-            try { subscribeSession.close(); }
-            catch (Exception ignored) {}
+            try { subscribeSession.close(); } catch (Exception ignored) {}
             subscribeSession = null;
         }
         if (awareSession != null) {
-            try { awareSession.close(); }
-            catch (Exception ignored) {}
+            try { awareSession.close(); } catch (Exception ignored) {}
             awareSession = null;
         }
 

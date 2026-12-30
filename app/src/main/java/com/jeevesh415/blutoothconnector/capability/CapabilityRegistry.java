@@ -12,7 +12,16 @@ public final class CapabilityRegistry {
         if (capability == null || capability.id() == null || capability.id().isEmpty()) {
             throw new IllegalArgumentException("capability");
         }
-        capabilities.removeIf(c -> c.id().equals(capability.id()));
+        List<Capability> replaced = new ArrayList<>();
+        for (Capability existing : capabilities) {
+            if (existing.id().equals(capability.id())) {
+                replaced.add(existing);
+            }
+        }
+        capabilities.removeAll(replaced);
+        for (Capability old : replaced) {
+            try { old.close(); } catch (Exception ignored) {}
+        }
         capabilities.add(capability);
     }
 

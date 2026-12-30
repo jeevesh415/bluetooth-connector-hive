@@ -5,6 +5,8 @@ import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
+import android.hardware.TriggerEvent;
+import android.hardware.TriggerEventListener;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.SystemClock;
@@ -29,11 +31,22 @@ import java.util.concurrent.atomic.AtomicInteger;
  * Events run on a dedicated background HandlerThread so the main thread stays responsive.
  */
 public final class SensorControlCapability implements Capability {
+    private static final class TriggerRegistration {
+        final TriggerEventListener listener;
+        final Sensor sensor;
+
+        TriggerRegistration(TriggerEventListener listener, Sensor sensor) {
+            this.listener = listener;
+            this.sensor = sensor;
+        }
+    }
+
     private final SensorManager manager;
+    // Serializes callback identity checks with latest/fusion mutations and stop/reset.
+    private final Object sampleLock = new Object();
     private final Map<Integer, SensorSample> latest = new ConcurrentHashMap<>();
     private final Map<Integer, SensorEventListener> listeners = new ConcurrentHashMap<>();
-    private final Map<Integer, android.hardware.TriggerEventListener> triggerListeners =
-            new ConcurrentHashMap<>();
+    private final Map<Integer, TriggerRegistration> triggerListeners = new ConcurrentHashMap<>();
     private final SensorFusionEngine fusion = new SensorFusionEngine();
     private final Map<String, Integer> fallbackHandles = new ConcurrentHashMap<>();
     private final AtomicInteger nextFallbackHandle = new AtomicInteger(0x40000000);
@@ -105,6 +118,14 @@ public final class SensorControlCapability implements Capability {
             sensorHandler = new Handler(sensorThread.getLooper());
         }
         return sensorHandler;
+    }
+
+    private void cleanupIdleHandlerLocked() {
+        if (listeners.isEmpty() && sensorThread != null) {
+            sensorThread.quitSafely();
+            sensorThread = null;
+            sensorHandler = null;
+        }
     }
 
     private JSONObject listSensors() throws Exception {
@@ -202,27 +223,35 @@ public final class SensorControlCapability implements Capability {
 
         cancelTrigger(handle);
         final int expectedHandle = handle;
-        android.hardware.TriggerEventListener listener =
-                new android.hardware.TriggerEventListener() {
-                    @Override public void onTrigger(android.hardware.TriggerEvent event) {
+        TriggerEventListener listener =
+                new TriggerEventListener() {
+                    @Override public void onTrigger(TriggerEvent event) {
                         if (event == null || event.sensor == null) return;
                         int evHandle = handleFor(event.sensor);
-                        if (triggerListeners.get(evHandle) != this) return;
                         float[] values = new float[event.values.length];
                         System.arraycopy(event.values, 0, values, 0, event.values.length);
-                        latest.put(evHandle, new SensorSample(
-                                evHandle, event.sensor.getType(), event.timestamp, -1, values));
-                        if (values.length >= 3) {
-                            fusion.onSample(event.sensor.getType(), event.timestamp, values);
+                        synchronized (sampleLock) {
+                            TriggerRegistration reg = triggerListeners.get(evHandle);
+                            if (reg == null || reg.listener != this) return;
+                            latest.put(evHandle, new SensorSample(
+                                    evHandle, event.sensor.getType(), event.timestamp, -1, values));
+                            if (values.length >= 3) {
+                                fusion.onSample(event.sensor.getType(), event.timestamp, values);
+                            }
+                            triggerListeners.remove(expectedHandle, reg);
                         }
-                        triggerListeners.remove(expectedHandle, this);
                     }
                 };
 
+        TriggerRegistration reg = new TriggerRegistration(listener, sensor);
         // Insert before arming so synchronous/immediate triggers remove the exact entry.
-        triggerListeners.put(handle, listener);
+        synchronized (sampleLock) {
+            triggerListeners.put(handle, reg);
+        }
         if (!manager.requestTriggerSensor(listener, sensor)) {
-            triggerListeners.remove(handle, listener);
+            synchronized (sampleLock) {
+                triggerListeners.remove(handle, reg);
+            }
             throw new IllegalStateException("Trigger registration rejected");
         }
 
@@ -261,30 +290,44 @@ public final class SensorControlCapability implements Capability {
 
     private void register(Sensor sensor, int periodUs, int maxLatencyUs) {
         final int handle = handleFor(sensor);
-        SensorEventListener previous = listeners.get(handle);
+        SensorEventListener previous;
+        synchronized (sampleLock) {
+            previous = listeners.get(handle);
+        }
 
         SensorEventListener listener = new SensorEventListener() {
             @Override public void onSensorChanged(SensorEvent event) {
                 if (event == null || event.sensor == null) return;
-                if (listeners.get(handle) != this) return;
                 float[] values = new float[event.values.length];
                 System.arraycopy(event.values, 0, values, 0, event.values.length);
-                latest.put(handle, new SensorSample(
-                        handle, event.sensor.getType(), event.timestamp, event.accuracy, values));
-                if (values.length >= 3) {
-                    fusion.onSample(event.sensor.getType(), event.timestamp, values);
+                synchronized (sampleLock) {
+                    if (listeners.get(handle) != this) return;
+                    latest.put(handle, new SensorSample(
+                            handle, event.sensor.getType(), event.timestamp, event.accuracy, values));
+                    if (values.length >= 3) {
+                        fusion.onSample(event.sensor.getType(), event.timestamp, values);
+                    }
                 }
             }
 
             @Override public void onAccuracyChanged(Sensor s, int accuracy) {}
         };
 
-        boolean registered = manager.registerListener(
-                listener, sensor, periodUs, maxLatencyUs, ensureHandlerLocked());
+        boolean registered = false;
+        try {
+            registered = manager.registerListener(
+                    listener, sensor, periodUs, maxLatencyUs, ensureHandlerLocked());
+        } catch (RuntimeException error) {
+            cleanupIdleHandlerLocked();
+            throw error;
+        }
         if (!registered) {
+            cleanupIdleHandlerLocked();
             throw new IllegalStateException("Sensor registration rejected");
         }
-        listeners.put(handle, listener);
+        synchronized (sampleLock) {
+            listeners.put(handle, listener);
+        }
         if (previous != null) {
             manager.unregisterListener(previous);
         }
@@ -322,16 +365,22 @@ public final class SensorControlCapability implements Capability {
                     .put("activeCount", 0);
         }
         stopSensor(handle);
+        cleanupIdleHandlerLocked();
         return new JSONObject()
                 .put("stopped", handle)
                 .put("activeCount", listeners.size());
     }
 
     private void stopAllLocked() {
-        HashSet<Integer> ids = new HashSet<>(listeners.keySet());
-        ids.addAll(triggerListeners.keySet());
+        HashSet<Integer> ids = new HashSet<>();
+        synchronized (sampleLock) {
+            ids.addAll(listeners.keySet());
+            ids.addAll(triggerListeners.keySet());
+        }
         for (Integer id : ids) stopSensor(id);
-        fusion.reset();
+        synchronized (sampleLock) {
+            fusion.reset();
+        }
     }
 
     @Override public synchronized void close() {
@@ -344,18 +393,26 @@ public final class SensorControlCapability implements Capability {
     }
 
     private void stopSensor(int id) {
-        SensorEventListener listener = listeners.remove(id);
+        SensorEventListener listener;
+        TriggerRegistration reg;
+        synchronized (sampleLock) {
+            listener = listeners.remove(id);
+            reg = triggerListeners.remove(id);
+            latest.remove(id);
+        }
         if (listener != null) manager.unregisterListener(listener);
-        cancelTrigger(id);
-        latest.remove(id);
+        if (reg != null) {
+            manager.cancelTriggerSensor(reg.listener, reg.sensor);
+        }
     }
 
     private void cancelTrigger(int id) {
-        android.hardware.TriggerEventListener listener = triggerListeners.remove(id);
-        if (listener == null) return;
-        Sensor sensor = findByHandle(id);
-        if (sensor != null) {
-            manager.cancelTriggerSensor(listener, sensor);
+        TriggerRegistration reg;
+        synchronized (sampleLock) {
+            reg = triggerListeners.remove(id);
+        }
+        if (reg != null) {
+            manager.cancelTriggerSensor(reg.listener, reg.sensor);
         }
     }
 
@@ -372,7 +429,9 @@ public final class SensorControlCapability implements Capability {
         if (androidId > 0) return androidId;
 
         String key = sensor.getType() + "|" + sensor.getStringType() + "|"
-                + sensor.getName() + "|" + sensor.getVendor() + "|" + sensor.getVersion();
+                + sensor.getName() + "|" + sensor.getVendor() + "|" + sensor.getVersion()
+                + "|" + sensor.isWakeUpSensor() + "|" + sensor.getReportingMode()
+                + "|" + sensor.getFifoMaxEventCount();
         Integer existing = fallbackHandles.get(key);
         if (existing != null) return existing;
 

@@ -5,12 +5,14 @@ import org.json.JSONObject;
 import java.io.IOException;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -40,11 +42,25 @@ public final class ReliableCommandClient implements AutoCloseable {
     private final Map<String, Pending> pending = new ConcurrentHashMap<>();
     private final Object lifecycleLock = new Object();
     private volatile boolean closed;
-    private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2, runnable -> {
-        Thread t = new Thread(runnable, "reliable-cmd");
+
+    // Timer scheduler never performs blocking socket I/O so timeout tasks cannot starve.
+    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
+        Thread t = new Thread(runnable, "reliable-cmd-timer");
         t.setDaemon(true);
         return t;
     });
+    private final ThreadPoolExecutor sendExecutor = new ThreadPoolExecutor(
+            1,
+            1,
+            30L,
+            TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(256),
+            runnable -> {
+                Thread t = new Thread(runnable, "reliable-cmd-io");
+                t.setDaemon(true);
+                return t;
+            },
+            new ThreadPoolExecutor.AbortPolicy());
 
     private static final class Pending {
         final CompletableFuture<Frame> future;
@@ -115,9 +131,15 @@ public final class ReliableCommandClient implements AutoCloseable {
             return failedFuture(new IllegalArgumentException("Operation is required"));
         }
 
+        final JSONObject argsCopy;
+        try {
+            argsCopy = copyJson(arguments);
+        } catch (Exception badJson) {
+            return failedFuture(badJson);
+        }
+
         String requestId = UUID.randomUUID().toString();
         CompletableFuture<Frame> future = new CompletableFuture<>();
-        JSONObject argsCopy = copyJson(arguments);
         Pending state = new Pending(future, Math.max(0L, sequence), capability, operation, argsCopy);
 
         synchronized (lifecycleLock) {
@@ -150,8 +172,20 @@ public final class ReliableCommandClient implements AutoCloseable {
             }
         });
 
-        sendAttempt(requestId, state, true);
+        // Dispatch initial attempt off the caller thread (prevents NetworkOnMainThreadException).
+        dispatchSendAttempt(requestId, state, true);
         return future;
+    }
+
+    private void dispatchSendAttempt(String requestId, Pending state, boolean firstAttempt) {
+        if (closed || state.future.isDone()) return;
+        try {
+            sendExecutor.execute(() -> sendAttempt(requestId, state, firstAttempt));
+        } catch (RejectedExecutionException busy) {
+            Pending removed = pending.remove(requestId);
+            if (removed != null) removed.cancelTasks();
+            state.future.completeExceptionally(new IOException("Command client busy or closed", busy));
+        }
     }
 
     private static CompletableFuture<Frame> failedFuture(Throwable error) {
@@ -164,8 +198,8 @@ public final class ReliableCommandClient implements AutoCloseable {
         if (src == null) return new JSONObject();
         try {
             return new JSONObject(src.toString());
-        } catch (Exception ignored) {
-            return src;
+        } catch (Exception error) {
+            throw new IllegalArgumentException("Could not copy command arguments", error);
         }
     }
 
@@ -238,11 +272,14 @@ public final class ReliableCommandClient implements AutoCloseable {
                 if (closed || state.future.isDone()) return;
                 try {
                     ScheduledFuture<?> retry = scheduler.schedule(
-                            () -> sendAttempt(requestId, state, false),
+                            () -> dispatchSendAttempt(requestId, state, false),
                             delay,
                             TimeUnit.MILLISECONDS);
                     ScheduledFuture<?> prev = state.retryTask.getAndSet(retry);
                     if (prev != null) prev.cancel(false);
+                    if (state.future.isDone()) {
+                        retry.cancel(false);
+                    }
                 } catch (RejectedExecutionException ignored) {
                     // Client closed concurrently.
                 }
@@ -272,6 +309,7 @@ public final class ReliableCommandClient implements AutoCloseable {
             if (closed) return;
             closed = true;
             scheduler.shutdownNow();
+            sendExecutor.shutdownNow();
         }
         for (Map.Entry<String, Pending> entry : pending.entrySet()) {
             Pending state = pending.remove(entry.getKey());

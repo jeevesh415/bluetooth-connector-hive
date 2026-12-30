@@ -429,21 +429,28 @@ public final class PermissionsActivity extends Activity {
     }
 
     private void toggleStandby(boolean enable) {
-        PermissionsPrefs.setStandbyEnabled(this, enable);
         if (service != null) {
-            service.setStandbyEnabled(enable);
+            try {
+                service.setStandbyEnabled(enable);
+            } catch (Exception error) {
+                setStatus("Could not start Standby: " + safeError(error));
+                refreshUi();
+                return;
+            }
         } else if (enable) {
             Intent intent = new Intent(this, ConnectionService.class)
                     .setAction(ConnectionService.ACTION_START_STANDBY);
             try {
                 if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent);
                 else startService(intent);
+                PermissionsPrefs.setStandbyEnabled(this, true);
             } catch (Exception error) {
                 setStatus("Could not start Standby: " + safeError(error));
                 refreshUi();
                 return;
             }
         } else {
+            PermissionsPrefs.setStandbyEnabled(this, false);
             try {
                 stopService(new Intent(this, ConnectionService.class));
             } catch (Exception ignored) {}
@@ -686,7 +693,7 @@ public final class PermissionsActivity extends Activity {
                 TcpControlTransport.DEFAULT_PORT));
         ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
         if (cm != null) {
-            cm.setPrimaryClip(ClipData.newPlainText("Hive Wake Code", code));
+            setSensitiveClip(cm, "Hive Wake Code", code);
         }
         TextView body = new TextView(this);
         body.setText(code);
@@ -700,12 +707,22 @@ public final class PermissionsActivity extends Activity {
                 .setView(body)
                 .setPositiveButton("Copy Again", (d, w) -> {
                     if (cm != null) {
-                        cm.setPrimaryClip(ClipData.newPlainText("Hive Wake Code", code));
+                        setSensitiveClip(cm, "Hive Wake Code", code);
                         setStatus("Wake Code copied to clipboard.");
                     }
                 })
                 .setNegativeButton("Done", null)
                 .show();
+    }
+
+    private static void setSensitiveClip(ClipboardManager cm, String label, String secret) {
+        ClipData clip = ClipData.newPlainText(label, secret);
+        if (Build.VERSION.SDK_INT >= 33) {
+            android.os.PersistableBundle extras = new android.os.PersistableBundle();
+            extras.putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true);
+            clip.getDescription().setExtras(extras);
+        }
+        cm.setPrimaryClip(clip);
     }
 
     private void setStatus(String text) {

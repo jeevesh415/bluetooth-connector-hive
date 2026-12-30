@@ -25,6 +25,7 @@ public final class DeviceIdentity {
     private static final String EMULATOR_SENTINEL = "9774d56d682e549c";
     private static final String PREFS = "hive_device_identity";
     private static final String KEY_FALLBACK_ID = "fallback_uuid";
+    private static final Object INIT_LOCK = new Object();
 
     private DeviceIdentity() {}
 
@@ -39,21 +40,26 @@ public final class DeviceIdentity {
         } catch (Exception ignored) {
             // Fall back to a persisted per-install UUID below.
         }
-        String trimmed = androidId == null ? "" : androidId.trim();
+        String trimmed = trimUnicode(androidId);
         if (trimmed.isEmpty() || EMULATOR_SENTINEL.equalsIgnoreCase(trimmed)) {
-            SharedPreferences prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-            String saved = prefs.getString(KEY_FALLBACK_ID, null);
-            if (saved == null || saved.trim().isEmpty()) {
-                saved = UUID.randomUUID().toString();
-                prefs.edit().putString(KEY_FALLBACK_ID, saved).commit();
+            synchronized (INIT_LOCK) {
+                SharedPreferences prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                String saved = prefs.getString(KEY_FALLBACK_ID, null);
+                String savedTrimmed = trimUnicode(saved);
+                if (savedTrimmed.isEmpty()) {
+                    savedTrimmed = UUID.randomUUID().toString();
+                    if (!prefs.edit().putString(KEY_FALLBACK_ID, savedTrimmed).commit()) {
+                        throw new IllegalStateException("Could not persist Hive fallback device ID");
+                    }
+                }
+                trimmed = savedTrimmed;
             }
-            trimmed = saved;
         }
         return formatDeviceId("android-" + trimmed);
     }
 
     public static String formatDeviceId(String platformId) {
-        String normalized = platformId == null ? "" : platformId.trim();
+        String normalized = trimUnicode(platformId);
         if (normalized.isEmpty()) {
             throw new IllegalArgumentException("platformId must not be blank");
         }
@@ -79,5 +85,22 @@ public final class DeviceIdentity {
         } catch (Exception e) {
             throw new IllegalStateException("SHA-256 unavailable for Hive Device ID", e);
         }
+    }
+
+    private static String trimUnicode(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        int start = 0;
+        int end = raw.length();
+        while (start < end) {
+            int cp = raw.codePointAt(start);
+            if (!Character.isWhitespace(cp) && !Character.isSpaceChar(cp)) break;
+            start += Character.charCount(cp);
+        }
+        while (end > start) {
+            int cp = raw.codePointBefore(end);
+            if (!Character.isWhitespace(cp) && !Character.isSpaceChar(cp)) break;
+            end -= Character.charCount(cp);
+        }
+        return raw.substring(start, end);
     }
 }

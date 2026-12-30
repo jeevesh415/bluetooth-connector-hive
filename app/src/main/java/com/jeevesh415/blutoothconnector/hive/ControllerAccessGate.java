@@ -9,8 +9,11 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Base64;
 
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
+
 /**
- * Local Controller ("Phone A") role gate backed by length-prefixed salted SHA-256 and
+ * Local Controller ("Phone A") role gate backed by PBKDF2-HMAC-SHA256 (v3) and
  * monotonic boot-scoped retry lockout.
  *
  * Devices start in Node mode. Entering the owner's configured Access Code unlocks full
@@ -22,6 +25,9 @@ public final class ControllerAccessGate {
     public static final int MIN_CODE_LENGTH = 4;
 
     private static final int HASH_VERSION_V2 = 2;
+    private static final int HASH_VERSION_V3 = 3;
+    private static final int PBKDF2_ITERATIONS = 120_000;
+    private static final int PBKDF2_KEY_BITS = 256;
     private static final int KDF_ROUNDS = 10_000;
     private static final String PREFS = "hive_controller_access";
     private static final String KEY_SALT = "salt_b64";
@@ -67,36 +73,50 @@ public final class ControllerAccessGate {
 
     public static void lock(Context context) {
         synchronized (LOCK) {
-            prefs(context).edit().putBoolean(KEY_UNLOCKED, false).commit();
+            if (!prefs(context).edit().putBoolean(KEY_UNLOCKED, false).commit()) {
+                throw new IllegalStateException("Could not persist controller lock state");
+            }
         }
     }
 
+    /**
+     * Configures the initial access code, or rotates it only when Controller mode is already unlocked.
+     */
     public static Result setCode(Context context, String rawCode) {
-        String code = rawCode == null ? "" : rawCode.trim();
+        String code = trimUnicode(rawCode);
         int charCount = code.codePointCount(0, code.length());
         if (charCount < MIN_CODE_LENGTH) {
             return new Result(false, "Access code must be at least " + MIN_CODE_LENGTH + " characters.");
         }
         synchronized (LOCK) {
-            try {
-                byte[] salt = new byte[16];
-                new SecureRandom().nextBytes(salt);
-                byte[] hash = hashCodeV2(salt, code);
-                boolean saved = prefs(context).edit()
-                        .putString(KEY_SALT, Base64.getEncoder().encodeToString(salt))
-                        .putString(KEY_HASH, Base64.getEncoder().encodeToString(hash))
-                        .putInt(KEY_HASH_VERSION, HASH_VERSION_V2)
-                        .putInt(KEY_FAILS, 0)
-                        .putLong(KEY_LOCKED_UNTIL_ELAPSED, 0L)
-                        .putBoolean(KEY_UNLOCKED, true)
-                        .commit();
-                if (!saved) {
-                    return new Result(false, "Could not persist access code.");
-                }
-                return new Result(true, "Controller access code saved. Phone A mode unlocked.");
-            } catch (Exception error) {
-                return new Result(false, "Could not save access code: " + error.getMessage());
+            SharedPreferences p = prefs(context);
+            boolean configured = p.contains(KEY_SALT) && p.contains(KEY_HASH);
+            if (configured && !p.getBoolean(KEY_UNLOCKED, false)) {
+                return new Result(false, "Unlock Controller mode with the current code before resetting.");
             }
+            return storeNewCodeLocked(p, code);
+        }
+    }
+
+    private static Result storeNewCodeLocked(SharedPreferences p, String code) {
+        try {
+            byte[] salt = new byte[16];
+            new SecureRandom().nextBytes(salt);
+            byte[] hash = hashCodeV3(salt, code);
+            boolean saved = p.edit()
+                    .putString(KEY_SALT, Base64.getEncoder().encodeToString(salt))
+                    .putString(KEY_HASH, Base64.getEncoder().encodeToString(hash))
+                    .putInt(KEY_HASH_VERSION, HASH_VERSION_V3)
+                    .putInt(KEY_FAILS, 0)
+                    .putLong(KEY_LOCKED_UNTIL_ELAPSED, 0L)
+                    .putBoolean(KEY_UNLOCKED, true)
+                    .commit();
+            if (!saved) {
+                return new Result(false, "Could not persist access code.");
+            }
+            return new Result(true, "Controller access code saved. Phone A mode unlocked.");
+        } catch (Exception error) {
+            return new Result(false, "Could not save access code: " + error.getMessage());
         }
     }
 
@@ -118,25 +138,32 @@ public final class ControllerAccessGate {
             if (saltB64 == null || hashB64 == null) {
                 return new Result(false, "No controller access code configured yet.");
             }
-            String code = rawCode == null ? "" : rawCode.trim();
+            String code = trimUnicode(rawCode);
             int version = p.getInt(KEY_HASH_VERSION, 1);
             try {
                 byte[] salt = Base64.getDecoder().decode(saltB64);
                 byte[] expected = Base64.getDecoder().decode(hashB64);
-                byte[] candidate = version >= HASH_VERSION_V2
-                        ? hashCodeV2(salt, code)
-                        : hashCodeLegacyV1(salt, code);
+                byte[] candidate;
+                if (version >= HASH_VERSION_V3) {
+                    candidate = hashCodeV3(salt, code);
+                } else if (version == HASH_VERSION_V2) {
+                    candidate = hashCodeV2(salt, code);
+                } else {
+                    candidate = hashCodeLegacyV1(salt, code);
+                }
                 if (MessageDigest.isEqual(candidate, expected)) {
                     SharedPreferences.Editor editor = p.edit()
                             .putInt(KEY_FAILS, 0)
                             .putLong(KEY_LOCKED_UNTIL_ELAPSED, 0L)
                             .putBoolean(KEY_UNLOCKED, true);
-                    if (version < HASH_VERSION_V2) {
-                        byte[] upgraded = hashCodeV2(salt, code);
+                    if (version < HASH_VERSION_V3) {
+                        byte[] upgraded = hashCodeV3(salt, code);
                         editor.putString(KEY_HASH, Base64.getEncoder().encodeToString(upgraded))
-                                .putInt(KEY_HASH_VERSION, HASH_VERSION_V2);
+                                .putInt(KEY_HASH_VERSION, HASH_VERSION_V3);
                     }
-                    editor.commit();
+                    if (!editor.commit()) {
+                        return new Result(false, "Could not persist unlocked state.");
+                    }
                     return new Result(true, "Controller mode unlocked.");
                 }
                 int fails = p.getInt(KEY_FAILS, 0) + 1;
@@ -163,7 +190,7 @@ public final class ControllerAccessGate {
      * (length-prefixed domain {@code hive-ctrl-v2}, stretched over 10,000 SHA-256 rounds).
      */
     public static byte[] deriveControllerSessionKey(String rawCode) {
-        String code = rawCode == null ? "" : rawCode.trim();
+        String code = trimUnicode(rawCode);
         try {
             byte[] acc = hashCodeV2("hive-ctrl-v2".getBytes(StandardCharsets.UTF_8), code);
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
@@ -181,6 +208,18 @@ public final class ControllerAccessGate {
             return acc;
         } catch (Exception e) {
             throw new IllegalStateException("SHA-256 unavailable for controller key derivation", e);
+        }
+    }
+
+    private static byte[] hashCodeV3(byte[] salt, String code) throws Exception {
+        char[] chars = code.toCharArray();
+        PBEKeySpec spec = new PBEKeySpec(chars, salt, PBKDF2_ITERATIONS, PBKDF2_KEY_BITS);
+        try {
+            SecretKeyFactory factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256");
+            return factory.generateSecret(spec).getEncoded();
+        } finally {
+            spec.clearPassword();
+            java.util.Arrays.fill(chars, '\0');
         }
     }
 
@@ -207,5 +246,22 @@ public final class ControllerAccessGate {
         digest.update((byte) (value >>> 16));
         digest.update((byte) (value >>> 8));
         digest.update((byte) value);
+    }
+
+    private static String trimUnicode(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        int start = 0;
+        int end = raw.length();
+        while (start < end) {
+            int cp = raw.codePointAt(start);
+            if (!Character.isWhitespace(cp) && !Character.isSpaceChar(cp)) break;
+            start += Character.charCount(cp);
+        }
+        while (end > start) {
+            int cp = raw.codePointBefore(end);
+            if (!Character.isWhitespace(cp) && !Character.isSpaceChar(cp)) break;
+            end -= Character.charCount(cp);
+        }
+        return raw.substring(start, end);
     }
 }

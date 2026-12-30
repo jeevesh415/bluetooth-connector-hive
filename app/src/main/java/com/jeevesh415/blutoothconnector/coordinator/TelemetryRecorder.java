@@ -20,6 +20,7 @@ public final class TelemetryRecorder implements AutoCloseable {
     private volatile boolean enabled;
     private BufferedWriter writer;
     private long writtenBytes;
+    private int pendingFlushCount;
 
     public TelemetryRecorder(Context context) {
         this.dir = context == null
@@ -44,7 +45,7 @@ public final class TelemetryRecorder implements AutoCloseable {
             String policyName) {
         if (!enabled || dir == null || snapshot == null || action == null) return;
         try {
-            if (!dir.exists() && !dir.mkdirs()) return;
+            if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory()) return;
             File active = new File(dir, "hive-telemetry-v1.jsonl");
             if (writer == null) {
                 writtenBytes = active.exists() ? active.length() : 0L;
@@ -53,8 +54,12 @@ public final class TelemetryRecorder implements AutoCloseable {
             if (writtenBytes >= MAX_FILE_BYTES) {
                 closeWriterLocked();
                 File backup = new File(dir, "hive-telemetry-v1.prev.jsonl");
-                if (backup.exists()) backup.delete();
-                active.renameTo(backup);
+                if (backup.exists() && !backup.delete()) {
+                    return;
+                }
+                if (active.exists() && !active.renameTo(backup)) {
+                    return;
+                }
                 writtenBytes = 0L;
                 writer = new BufferedWriter(new FileWriter(active, false));
             }
@@ -75,8 +80,12 @@ public final class TelemetryRecorder implements AutoCloseable {
               .append("}\n");
             String line = sb.toString();
             writer.write(line);
-            writer.flush();
             writtenBytes += line.length();
+            pendingFlushCount++;
+            if (pendingFlushCount >= 16) {
+                writer.flush();
+                pendingFlushCount = 0;
+            }
         } catch (Exception ignored) {
             closeWriterLocked();
         }
@@ -84,14 +93,17 @@ public final class TelemetryRecorder implements AutoCloseable {
 
     private static String sanitize(String s) {
         if (s == null) return "unknown";
-        return s.replaceAll("[^a-zA-Z0-9._-]", "_");
+        String clean = s.replaceAll("[^a-zA-Z0-9._-]", "_");
+        return clean.length() > 64 ? clean.substring(0, 64) : clean;
     }
 
     private void closeWriterLocked() {
         if (writer != null) {
+            try { writer.flush(); } catch (Exception ignored) {}
             try { writer.close(); } catch (Exception ignored) {}
             writer = null;
         }
+        pendingFlushCount = 0;
     }
 
     @Override public synchronized void close() {

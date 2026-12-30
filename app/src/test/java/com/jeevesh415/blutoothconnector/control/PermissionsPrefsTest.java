@@ -31,14 +31,15 @@ public final class PermissionsPrefsTest {
             assertEquals(3, PermissionPlan.bluetoothPermissions(sdk).size());
             assertTrue(PermissionPlan.notificationPermissions(sdk).isEmpty());
             assertEquals(
-                    List.of(PermissionsPrefs.PERM_FINE_LOCATION),
+                    List.of(PermissionsPrefs.PERM_FINE_LOCATION, PermissionsPrefs.PERM_COARSE_LOCATION),
                     PermissionPlan.nearbyWifiPermissions(sdk));
             List<String> all = PermissionPlan.allRuntimePermissions(sdk);
-            assertEquals(6, all.size());
+            assertEquals(7, all.size());
             assertTrue(all.contains(PermissionsPrefs.PERM_BLUETOOTH_SCAN));
             assertTrue(all.contains(PermissionsPrefs.PERM_BLUETOOTH_CONNECT));
             assertTrue(all.contains(PermissionsPrefs.PERM_BLUETOOTH_ADVERTISE));
             assertTrue(all.contains(PermissionsPrefs.PERM_FINE_LOCATION));
+            assertTrue(all.contains(PermissionsPrefs.PERM_COARSE_LOCATION));
             assertTrue(all.contains(PermissionsPrefs.PERM_CAMERA));
             assertTrue(all.contains(PermissionsPrefs.PERM_RECORD_AUDIO));
         }

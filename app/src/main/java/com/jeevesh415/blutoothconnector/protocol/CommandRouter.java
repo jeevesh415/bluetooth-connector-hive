@@ -90,9 +90,11 @@ public final class CommandRouter {
                     "Peer is not explicitly authorized for file transfer management");
         }
 
-        // Length-prefixed scope + requestId key prevents delimiter collisions across peers.
-        String cacheKey = scope.length() + ":" + scope + ":" + requestId.length() + ":" + requestId;
-        Frame previous = deduplicator.get(cacheKey);
+        // Partition per scope and include capability/operation so reusing requestId cannot return a different command's result.
+        String cacheKey = requestId.length() + ":" + requestId
+                + ":" + capabilityId.length() + ":" + capabilityId
+                + ":" + operation.length() + ":" + operation;
+        Frame previous = deduplicator.get(scope, cacheKey);
         if (previous != null) return previous;
 
         if (!capability.canHandle(command)) {
@@ -112,7 +114,7 @@ public final class CommandRouter {
                             .put("result", result.payload)
                             .put("type", result.type));
             // Cache only terminal successful results (never auth rejections or transient errors).
-            deduplicator.put(cacheKey, normalized);
+            deduplicator.put(scope, cacheKey, normalized);
             return normalized;
         } catch (Exception error) {
             return error(command, "CAPABILITY_ERROR", error.getClass().getSimpleName());
@@ -132,7 +134,9 @@ public final class CommandRouter {
         String requestId = "";
         if (command != null && command.payload != null) {
             Object raw = command.payload.opt("requestId");
-            if (raw instanceof String) requestId = (String) raw;
+            if (raw instanceof String && ((String) raw).length() <= MAX_REQUEST_ID) {
+                requestId = (String) raw;
+            }
         }
         long sequence = command == null ? 0 : command.sequence;
 

@@ -4,22 +4,25 @@ import android.app.Activity;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.content.ComponentName;
-import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
+import android.view.ViewGroup;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
+import com.jeevesh415.blutoothconnector.control.PermissionsPrefs.PermissionPlan;
 import com.jeevesh415.blutoothconnector.hive.ControllerAccessGate;
 import com.jeevesh415.blutoothconnector.protocol.Protocol;
 import com.jeevesh415.blutoothconnector.transport.DeviceSession;
 import com.jeevesh415.blutoothconnector.transport.MultiDeviceManager;
+import com.jeevesh415.blutoothconnector.ui.HiveUi;
 
 import org.json.JSONObject;
 
@@ -29,12 +32,19 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public final class WebDashboardActivity extends Activity {
     private volatile WebView webView;
     private volatile ConnectionService service;
     private volatile MultiDeviceManager peers;
-    private volatile boolean bound;
+    private volatile boolean serviceBound;
+    private final ExecutorService bridgeIo = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "web-bridge-io");
+        t.setDaemon(true);
+        return t;
+    });
 
     private final ServiceConnection connection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder binder) {
@@ -42,12 +52,10 @@ public final class WebDashboardActivity extends Activity {
             ConnectionService svc = local.service();
             service = svc;
             peers = svc == null ? null : svc.peers();
-            bound = svc != null && peers != null;
             pushStatus();
         }
 
         @Override public void onServiceDisconnected(ComponentName name) {
-            bound = false;
             service = null;
             peers = null;
             pushStatus();
@@ -56,7 +64,13 @@ public final class WebDashboardActivity extends Activity {
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
-        WebView view = new WebView(this);
+        final WebView view;
+        try {
+            view = new WebView(this);
+        } catch (RuntimeException error) {
+            HiveUi.showStartupError(this, "WebDashboardActivity", error);
+            return;
+        }
         webView = view;
         WebSettings settings = view.getSettings();
         settings.setJavaScriptEnabled(true);
@@ -94,16 +108,16 @@ public final class WebDashboardActivity extends Activity {
         });
         view.addJavascriptInterface(new Bridge(), "AndroidBridge");
         android.widget.FrameLayout shell = new android.widget.FrameLayout(this);
-        shell.setBackgroundColor(com.jeevesh415.blutoothconnector.ui.HiveUi.BG);
-        com.jeevesh415.blutoothconnector.ui.HiveUi.applyEdgeToEdgeInsets(shell, 0, 0, 0, 0);
+        shell.setBackgroundColor(HiveUi.BG);
+        HiveUi.applyEdgeToEdgeInsets(shell, 0, 0, 0, 0);
         shell.addView(view, new android.widget.FrameLayout.LayoutParams(-1, -1));
         setContentView(shell);
-        com.jeevesh415.blutoothconnector.ui.HiveUi.styleSystemBars(
-                this, com.jeevesh415.blutoothconnector.ui.HiveUi.BG);
+        HiveUi.styleSystemBars(this, HiveUi.BG);
 
         try {
-            ConnectionService.attach(this, connection);
+            serviceBound = ConnectionService.attach(this, connection);
         } catch (Exception ignored) {
+            serviceBound = false;
             pushStatus();
         }
         view.loadUrl("file:///android_asset/web/index.html");
@@ -132,7 +146,7 @@ public final class WebDashboardActivity extends Activity {
         if (view == null) return;
         final String status = JSONObject.quote(statusText());
         view.post(() -> {
-            if (webView == view) {
+            if (webView == view && !isFinishing() && !isDestroyed()) {
                 view.evaluateJavascript("setStatus(" + status + ")", null);
             }
         });
@@ -140,7 +154,7 @@ public final class WebDashboardActivity extends Activity {
 
     private String statusText() {
         MultiDeviceManager localPeers = peers;
-        if (!bound || localPeers == null) return "Connection service unavailable.";
+        if (localPeers == null) return "Connection service unavailable.";
         List<DeviceSession> list = localPeers.sessions();
         StringBuilder out = new StringBuilder();
         out.append("Connected peers: ").append(list.size()).append("\n");
@@ -156,6 +170,13 @@ public final class WebDashboardActivity extends Activity {
         return ControllerAccessGate.isControllerUnlocked(this);
     }
 
+    private boolean hasNearbyWifiPermissions() {
+        for (String perm : PermissionPlan.nearbyWifiPermissions(Build.VERSION.SDK_INT)) {
+            if (checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED) return false;
+        }
+        return true;
+    }
+
     public final class Bridge {
         @android.webkit.JavascriptInterface
         public String status() {
@@ -166,7 +187,7 @@ public final class WebDashboardActivity extends Activity {
         public String scan() {
             BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
             if (adapter == null) return "Bluetooth unavailable.";
-            if (android.os.Build.VERSION.SDK_INT >= 31
+            if (Build.VERSION.SDK_INT >= 31
                     && checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT)
                     != PackageManager.PERMISSION_GRANTED) {
                 return "Bluetooth permission is required. Open the native screen once to grant it.";
@@ -195,7 +216,7 @@ public final class WebDashboardActivity extends Activity {
             if (localPeers == null) return "Connection service is not ready.";
             BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
             if (adapter == null) return "Bluetooth unavailable.";
-            if (android.os.Build.VERSION.SDK_INT >= 31
+            if (Build.VERSION.SDK_INT >= 31
                     && checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT)
                     != PackageManager.PERMISSION_GRANTED) {
                 return "Bluetooth permission is required.";
@@ -217,18 +238,28 @@ public final class WebDashboardActivity extends Activity {
                 return "Controller Access Code is locked. Unlock Phone A mode first.";
             }
             MultiDeviceManager localPeers = peers;
-            if (localPeers == null || localPeers.sessions().isEmpty()) return "No connected peers.";
-            try {
-                localPeers.broadcast(new com.jeevesh415.blutoothconnector.protocol.Frame(
-                        Protocol.VERSION,
-                        Protocol.PING,
-                        0,
-                        System.currentTimeMillis(),
-                        new JSONObject().put("source", "web-dashboard")));
-                return "PING sent to " + localPeers.sessions().size() + " peers.";
-            } catch (Exception e) {
-                return "PING failed: " + e.getMessage();
+            if (localPeers == null) return "Connection service is not ready.";
+            List<DeviceSession> active = localPeers.sessions();
+            if (active.isEmpty()) return "No connected peers.";
+            int authCount = 0;
+            for (DeviceSession s : active) {
+                if (!s.authenticated) continue;
+                authCount++;
+                final DeviceSession target = s;
+                bridgeIo.execute(() -> {
+                    try {
+                        long t0 = System.nanoTime();
+                        target.lastPingSentNs = t0;
+                        target.sendSequenced(
+                                Protocol.VERSION,
+                                Protocol.PING,
+                                System.currentTimeMillis(),
+                                new JSONObject().put("t0", t0).put("source", "web-dashboard"));
+                    } catch (Exception ignored) {}
+                });
             }
+            if (authCount == 0) return "No authenticated peers ready to ping.";
+            return "PING queued for " + authCount + " authenticated peer(s).";
         }
 
         @android.webkit.JavascriptInterface
@@ -236,16 +267,25 @@ public final class WebDashboardActivity extends Activity {
             if (!requireControllerAccess()) {
                 return "Controller Access Code is locked. Unlock Phone A mode first.";
             }
+            if (!hasNearbyWifiPermissions()) {
+                return "Nearby Wi-Fi permission required. Open Permissions first.";
+            }
             ConnectionService localService = service;
             if (localService == null) return "Connection service is not ready.";
             localService.startWifiDirect();
-            return "Wi-Fi Direct discovery requested.";
+            return localService.wifiDirect() != null
+                    ? "Wi-Fi Direct discovery started."
+                    : "Wi-Fi Direct failed: " + (localService.lastServiceError() == null
+                            ? "unavailable" : localService.lastServiceError());
         }
 
         @android.webkit.JavascriptInterface
         public String wifiPeer() {
             if (!requireControllerAccess()) {
                 return "Controller Access Code is locked. Unlock Phone A mode first.";
+            }
+            if (!hasNearbyWifiPermissions()) {
+                return "Nearby Wi-Fi permission required. Open Permissions first.";
             }
             ConnectionService localService = service;
             if (localService == null || localService.wifiDirect() == null) {
@@ -260,15 +300,19 @@ public final class WebDashboardActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
-        if (bound) {
+        bridgeIo.shutdownNow();
+        if (serviceBound) {
             try { unbindService(connection); } catch (Exception ignored) {}
-            bound = false;
+            serviceBound = false;
         }
         WebView view = webView;
         webView = null;
         if (view != null) {
             try { view.removeJavascriptInterface("AndroidBridge"); } catch (Exception ignored) {}
             try { view.stopLoading(); } catch (Exception ignored) {}
+            if (view.getParent() instanceof ViewGroup) {
+                ((ViewGroup) view.getParent()).removeView(view);
+            }
             view.destroy();
         }
         service = null;

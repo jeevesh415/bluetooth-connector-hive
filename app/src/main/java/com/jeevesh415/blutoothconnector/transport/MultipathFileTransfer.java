@@ -47,14 +47,17 @@ public final class MultipathFileTransfer {
     private static final class Candidate {
         final BulkEndpointInfo endpoint;
         final Network network;
+        final String interfaceName;
         final String pathId;
 
         Candidate(
                 BulkEndpointInfo endpoint,
                 Network network,
+                String interfaceName,
                 String pathId) {
             this.endpoint = endpoint;
             this.network = network;
+            this.interfaceName = interfaceName == null ? "" : interfaceName;
             this.pathId = pathId;
         }
     }
@@ -169,6 +172,7 @@ public final class MultipathFileTransfer {
         for (BulkEndpointInfo advertisedEndpoint : endpoints) {
             if (advertisedEndpoint == null
                     || advertisedEndpoint.port < 1
+                    || advertisedEndpoint.port > 65535
                     || advertisedEndpoint.tokenBase64 == null
                     || advertisedEndpoint.tokenBase64.isEmpty()) {
                 continue;
@@ -198,7 +202,7 @@ public final class MultipathFileTransfer {
                         + ":" + endpoint.port
                         + "@" + path.id;
 
-                candidates.add(new Candidate(endpoint, path.network, pathId));
+                candidates.add(new Candidate(endpoint, path.network, path.interfaceName, pathId));
                 matchedNetwork = true;
             }
 
@@ -209,7 +213,7 @@ public final class MultipathFileTransfer {
                         + ":" + endpoint.host
                         + ":" + endpoint.port
                         + "@unbound";
-                candidates.add(new Candidate(endpoint, null, pathId));
+                candidates.add(new Candidate(endpoint, null, "", pathId));
             }
         }
 
@@ -541,62 +545,97 @@ public final class MultipathFileTransfer {
         Candidate candidate = initialCandidate;
         Set<String> failedPaths = new HashSet<>();
 
-        for (int attempt = 1;
-                attempt <= maxAttempts;
-                attempt++) {
-            try {
-                long sent =
-                        sendChunkOnce(
-                                file,
-                                sharedChannel,
-                                initialFileSize,
-                                initialLastModified,
-                                candidate,
-                                transferId,
-                                hash,
-                                chunkIndex,
-                                chunkCount,
-                                offset,
-                                length);
-
-                return new ChunkTransferResult(
-                        candidate, sent);
-            } catch (Exception error) {
-                last = error;
-
-                scheduler.path(
-                        candidate.pathId,
-                        candidate.endpoint.transport)
-                        .observeFailure();
-                failedPaths.add(candidate.pathId);
-
-                if (attempt == maxAttempts) {
-                    break;
-                }
-
-                candidate = chooseAlternative(
-                        scheduler,
-                        candidates,
-                        failedPaths,
-                        chunkIndex,
-                        attempt);
-
+        // Read the chunk once before retrying so a concurrent same-size source edit can never
+        // cause AES-GCM (key, deterministicIv) reuse with two different plaintexts.
+        byte[] plaintext = readChunkOnce(
+                file, sharedChannel, initialFileSize, initialLastModified, offset, length);
+        try {
+            for (int attempt = 1;
+                    attempt <= maxAttempts;
+                    attempt++) {
                 try {
-                    Thread.sleep(
-                            Math.min(
-                                    2000L,
-                                    100L * attempt * attempt));
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                    throw interrupted;
+                    long sent =
+                            sendChunkOnce(
+                                    file,
+                                    initialFileSize,
+                                    plaintext,
+                                    candidate,
+                                    transferId,
+                                    hash,
+                                    chunkIndex,
+                                    chunkCount,
+                                    offset,
+                                    length);
+
+                    return new ChunkTransferResult(
+                            candidate, sent);
+                } catch (Exception error) {
+                    last = error;
+                    failedPaths.add(candidate.pathId);
+
+                    if (attempt == maxAttempts) {
+                        break;
+                    }
+                    scheduler.path(
+                            candidate.pathId,
+                            candidate.endpoint.transport)
+                            .observeFailure();
+
+                    candidate = chooseAlternative(
+                            scheduler,
+                            candidates,
+                            failedPaths,
+                            chunkIndex,
+                            attempt);
+
+                    try {
+                        Thread.sleep(
+                                Math.min(
+                                        2000L,
+                                        100L * attempt * attempt));
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw interrupted;
+                    }
                 }
             }
+        } finally {
+            java.util.Arrays.fill(plaintext, (byte) 0);
         }
 
         throw last == null
                 ? new java.io.IOException(
                         "Chunk transfer failed")
                 : last;
+    }
+
+    private static byte[] readChunkOnce(
+            File file,
+            FileChannel sharedChannel,
+            long initialFileSize,
+            long initialLastModified,
+            long offset,
+            long length) throws Exception {
+        if (file.length() != initialFileSize || file.lastModified() != initialLastModified) {
+            throw new java.io.IOException("Source file changed before chunk read");
+        }
+        byte[] plaintext = new byte[(int) length];
+        ByteBuffer buffer = ByteBuffer.wrap(plaintext);
+        long position = offset;
+        while (buffer.hasRemaining()) {
+            int n = sharedChannel.read(buffer, position);
+            if (n < 0) {
+                java.util.Arrays.fill(plaintext, (byte) 0);
+                throw new EOFException("Unexpected file EOF");
+            }
+            if (n == 0) continue;
+            position += n;
+        }
+        if (file.length() != initialFileSize || file.lastModified() != initialLastModified) {
+            java.util.Arrays.fill(plaintext, (byte) 0);
+            throw new java.io.IOException("Source file changed during chunk read");
+        }
+        return plaintext;
     }
 
     private static Candidate chooseAlternative(
@@ -670,11 +709,24 @@ public final class MultipathFileTransfer {
                 chunk % candidates.size());
     }
 
+    private static String scopedConnectHost(Candidate candidate) {
+        String host = candidate.endpoint.host;
+        if (host != null && host.indexOf(':') >= 0 && host.indexOf('%') < 0
+                && !candidate.interfaceName.isEmpty()) {
+            try {
+                InetAddress addr = InetAddress.getByName(host);
+                if (addr instanceof Inet6Address && addr.isLinkLocalAddress()) {
+                    return host + "%" + candidate.interfaceName;
+                }
+            } catch (Exception ignored) {}
+        }
+        return host;
+    }
+
     private static long sendChunkOnce(
             File file,
-            FileChannel sharedChannel,
             long initialFileSize,
-            long initialLastModified,
+            byte[] plaintext,
             Candidate candidate,
             String transferId,
             byte[] hash,
@@ -686,142 +738,98 @@ public final class MultipathFileTransfer {
                 BulkTransferProtocol.decodeToken(
                         candidate.endpoint.tokenBase64);
 
-        if (token.length
-                != MultipathCrypto.TOKEN_BYTES) {
-            throw new java.io.IOException(
-                    "Invalid endpoint token");
-        }
+        try {
+            if (token.length != MultipathCrypto.TOKEN_BYTES) {
+                throw new java.io.IOException("Invalid endpoint token");
+            }
 
-        byte[] iv = MultipathCrypto.deterministicIv(
-                transferId, chunkIndex);
-
-        byte[] aad =
-                MultipathCrypto.descriptor(
-                        transferId,
-                        initialFileSize,
-                        offset,
-                        length,
-                        hash,
-                        chunkIndex,
-                        chunkCount,
-                        file.getName(),
-                        iv);
-
-        byte[] authorizationTag =
-                MultipathCrypto.authorizationTag(
-                        token,
-                        transferId,
-                        initialFileSize,
-                        offset,
-                        length,
-                        hash,
-                        chunkIndex,
-                        chunkCount,
-                        file.getName(),
-                        iv);
-
-        Socket socket =
-                candidate.network == null
-                        ? new Socket()
-                        : candidate.network
-                                .getSocketFactory()
-                                .createSocket();
-
-        try (Socket closeable = socket) {
-            closeable.setTcpNoDelay(true);
-            closeable.setKeepAlive(true);
-            closeable.setSoTimeout(15_000);
-            closeable.setSendBufferSize(
-                    4 * 1024 * 1024);
-            closeable.setReceiveBufferSize(
-                    4 * 1024 * 1024);
-
-            closeable.connect(
-                    new InetSocketAddress(
-                            candidate.endpoint.host,
-                            candidate.endpoint.port),
-                    5000);
-
-            DataOutputStream out =
-                    new DataOutputStream(
-                            new java.io.BufferedOutputStream(
-                                    closeable.getOutputStream(), 64 * 1024));
-            DataInputStream in =
-                    new DataInputStream(
-                            closeable.getInputStream());
-
-            writeRequest(
-                    out,
-                    authorizationTag,
+            byte[] iv = MultipathCrypto.deterministicIv(transferId, chunkIndex);
+            byte[] aad = MultipathCrypto.descriptor(
                     transferId,
                     initialFileSize,
                     offset,
                     length,
                     hash,
-                    file.getName(),
                     chunkIndex,
                     chunkCount,
+                    file.getName(),
+                    iv);
+            byte[] authorizationTag = MultipathCrypto.authorizationTag(
+                    token,
+                    transferId,
+                    initialFileSize,
+                    offset,
+                    length,
+                    hash,
+                    chunkIndex,
+                    chunkCount,
+                    file.getName(),
                     iv);
 
-            if (file.length() != initialFileSize || file.lastModified() != initialLastModified) {
-                throw new java.io.IOException("Source file changed before chunk read");
-            }
+            Socket socket = candidate.network == null
+                    ? new Socket()
+                    : candidate.network.getSocketFactory().createSocket();
 
-            byte[] plaintext =
-                    new byte[(int) length];
-            ByteBuffer buffer =
-                    ByteBuffer.wrap(plaintext);
-            long position = offset;
+            try (Socket closeable = socket) {
+                closeable.setTcpNoDelay(true);
+                closeable.setKeepAlive(true);
+                closeable.setSoTimeout(15_000);
+                closeable.setSendBufferSize(4 * 1024 * 1024);
+                closeable.setReceiveBufferSize(4 * 1024 * 1024);
 
-            while (buffer.hasRemaining()) {
-                int n = sharedChannel.read(
-                        buffer, position);
-                if (n < 0) {
-                    java.util.Arrays.fill(plaintext, (byte) 0);
-                    throw new EOFException(
-                            "Unexpected file EOF");
+                closeable.connect(
+                        new InetSocketAddress(
+                                scopedConnectHost(candidate),
+                                candidate.endpoint.port),
+                        5000);
+
+                DataOutputStream out = new DataOutputStream(
+                        new java.io.BufferedOutputStream(closeable.getOutputStream(), 64 * 1024));
+                DataInputStream in = new DataInputStream(closeable.getInputStream());
+
+                writeRequest(
+                        out,
+                        authorizationTag,
+                        transferId,
+                        initialFileSize,
+                        offset,
+                        length,
+                        hash,
+                        file.getName(),
+                        chunkIndex,
+                        chunkCount,
+                        iv);
+
+                byte[] ciphertext = MultipathCrypto.encrypt(
+                        token,
+                        transferId,
+                        chunkIndex,
+                        plaintext,
+                        aad,
+                        iv);
+                try {
+                    out.writeInt(ciphertext.length);
+                    out.write(ciphertext);
+                    out.flush();
+                } finally {
+                    java.util.Arrays.fill(ciphertext, (byte) 0);
                 }
-                if (n == 0) continue;
-                position += n;
+
+                int responseMagic = in.readInt();
+                int version = in.readInt();
+                int status = in.readInt();
+                long acknowledged = in.readLong();
+
+                if (responseMagic != 0x4241434B
+                        || version != VERSION
+                        || status != 0
+                        || acknowledged != length) {
+                    throw new java.io.IOException(
+                            "Chunk rejected: status=" + status + " ack=" + acknowledged);
+                }
+
+                return length;
             }
-
-            if (file.length() != initialFileSize || file.lastModified() != initialLastModified) {
-                java.util.Arrays.fill(plaintext, (byte) 0);
-                throw new java.io.IOException("Source file changed during chunk read");
-            }
-
-            byte[] ciphertext =
-                    MultipathCrypto.encrypt(
-                            token,
-                            transferId,
-                            chunkIndex,
-                            plaintext,
-                            aad,
-                            iv);
-            try {
-                out.writeInt(ciphertext.length);
-                out.write(ciphertext);
-                out.flush();
-            } finally {
-                java.util.Arrays.fill(plaintext, (byte) 0);
-                java.util.Arrays.fill(ciphertext, (byte) 0);
-                java.util.Arrays.fill(token, (byte) 0);
-            }
-
-            int responseMagic = in.readInt();
-            int version = in.readInt();
-            int status = in.readInt();
-            long acknowledged = in.readLong();
-
-            if (responseMagic != 0x4241434B
-                    || version != VERSION
-                    || status != 0
-                    || acknowledged != length) {
-                throw new java.io.IOException(
-                        "Chunk rejected: status=" + status + " ack=" + acknowledged);
-            }
-
-            return length;
         } finally {
             java.util.Arrays.fill(token, (byte) 0);
         }

@@ -17,7 +17,7 @@ use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hive_core::crypto::random_bytes_32;
 use hive_core::discovery::{DiscoveryBeacon, NodeKind, DISCOVERY_PORT, MAX_NAME_LEN};
@@ -42,7 +42,7 @@ struct Config {
 }
 
 fn validate_node_name(name: &str) -> Result<(), String> {
-    if name.is_empty() {
+    if name.trim().is_empty() {
         return Err("node name must not be empty".to_string());
     }
     if name.len() > MAX_NAME_LEN {
@@ -59,16 +59,14 @@ where
     I: IntoIterator<Item = String>,
 {
     let mut bind_addr: Option<String> = None;
-    let mut session_key = std::env::var("HIVE_SESSION_KEY").ok().and_then(|s| {
-        if s.is_empty() {
-            None
-        } else {
-            Some(s.into_bytes())
+    let mut session_key = match std::env::var("HIVE_SESSION_KEY") {
+        Ok(s) if s.is_empty() => return Err("HIVE_SESSION_KEY is set but empty".to_string()),
+        Ok(s) => Some(s.into_bytes()),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("HIVE_SESSION_KEY is set but contains invalid UTF-8".to_string())
         }
-    });
-    if matches!(std::env::var("HIVE_SESSION_KEY"), Ok(ref s) if s.is_empty()) {
-        return Err("HIVE_SESSION_KEY is set but empty".to_string());
-    }
+    };
     let mut enable_beacon = false;
     let mut allow_loopback_beacon = false;
     let mut node_name = format!("hive-{}-{}", std::env::consts::OS, std::env::consts::ARCH);
@@ -123,6 +121,52 @@ where
     })
 }
 
+fn read_exact_deadline(stream: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+    let mut off = 0usize;
+    while off < buf.len() {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "frame read deadline exceeded"));
+        }
+        let rem = deadline.duration_since(now);
+        let _ = stream.set_read_timeout(Some(rem));
+        match stream.read(&mut buf[off..]) {
+            Ok(0) => {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "peer closed stream"));
+            }
+            Ok(n) => off += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn read_frame_deadline(
+    stream: &mut TcpStream,
+    auth_key: Option<&[u8]>,
+    deadline: Instant,
+) -> io::Result<Result<Frame, CodecError>> {
+    let mut header = [0u8; HEADER_LEN];
+    read_exact_deadline(stream, &mut header, deadline)?;
+    // Validate magic, version, kind, and bounded length BEFORE allocating payload memory.
+    let (_kind, _seq, len, _crc) = match validate_header(&header, MAX_UNAUTH_PAYLOAD_LEN) {
+        Ok(parsed) => parsed,
+        Err(err) => return Ok(Err(err)),
+    };
+    let tag_len = if auth_key.is_some() { AUTH_TAG_LEN } else { 0 };
+    let mut full = Vec::with_capacity(HEADER_LEN + len + tag_len);
+    full.extend_from_slice(&header);
+    let mut tail = vec![0u8; len + tag_len];
+    read_exact_deadline(stream, &mut tail, deadline)?;
+    full.extend_from_slice(&tail);
+    Ok(match auth_key {
+        Some(key) => Frame::decode_verified(&full, key),
+        None => Frame::decode(&full),
+    })
+}
+
+#[cfg(test)]
 fn read_frame<R: Read>(reader: &mut R, auth_key: Option<&[u8]>) -> io::Result<Result<Frame, CodecError>> {
     let mut header = [0u8; HEADER_LEN];
     reader.read_exact(&mut header)?;
@@ -246,6 +290,7 @@ fn perform_server_handshake(
     master_key: &[u8],
     peer: &str,
 ) -> Option<[u8; 32]> {
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let server_nonce = match random_bytes_32() {
         Ok(n) => n,
         Err(err) => {
@@ -263,7 +308,7 @@ fn perform_server_handshake(
         return None;
     }
 
-    let proof_frame = match read_frame(stream, Some(master_key)) {
+    let proof_frame = match read_frame_deadline(stream, Some(master_key), deadline) {
         Ok(Ok(f)) => f,
         Ok(Err(err)) => {
             eprintln!("[hive-agent] auth proof rejected for {peer}: {err:?}");
@@ -324,14 +369,14 @@ fn handle_client(mut stream: TcpStream, auth_key: Option<Arc<Vec<u8>>>) {
         },
         None => None,
     };
-    let _ = stream.set_read_timeout(Some(CLIENT_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
     let key_ref = ephemeral_key.as_ref().map(|k| k.as_slice());
     let mut replay = ReplayGuard::new();
     let mut next_seq = if ephemeral_key.is_some() { 1u64 } else { 0u64 };
 
     loop {
-        match read_frame(&mut stream, key_ref) {
+        let frame_deadline = Instant::now() + CLIENT_TIMEOUT;
+        match read_frame_deadline(&mut stream, key_ref, frame_deadline) {
             Ok(Ok(frame)) => {
                 if let Some(reply) = handle_frame(frame, &mut replay, &mut next_seq) {
                     if let Err(err) = write_frame(&mut stream, &reply, key_ref) {

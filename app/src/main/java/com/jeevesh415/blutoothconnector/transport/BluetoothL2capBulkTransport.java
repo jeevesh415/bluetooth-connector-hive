@@ -72,11 +72,15 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
     private static final int WATCHDOG_PERIOD_MS = 5_000;
 
     private static final ExecutorService CONNECT_EXECUTOR =
-            Executors.newCachedThreadPool(r -> {
-                Thread t = new Thread(r, "bluetooth-l2cap-connect");
-                t.setDaemon(true);
-                return t;
-            });
+            new ThreadPoolExecutor(
+                    2, 8, 30L, TimeUnit.SECONDS,
+                    new ArrayBlockingQueue<>(16),
+                    r -> {
+                        Thread t = new Thread(r, "bluetooth-l2cap-connect");
+                        t.setDaemon(true);
+                        return t;
+                    },
+                    new ThreadPoolExecutor.AbortPolicy());
     private static final java.util.concurrent.ScheduledExecutorService WATCHDOG =
             Executors.newScheduledThreadPool(1, r -> {
                 Thread t = new Thread(r, "bluetooth-l2cap-watchdog");
@@ -229,6 +233,8 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
             int packet = safePacketSize(closeable.getMaxReceivePacketSize());
             int pipeBuffer = throughputOptimizer.bufferBytes(packet);
             AtomicLong lastActivity = new AtomicLong(System.nanoTime());
+            java.util.concurrent.atomic.AtomicBoolean hashing =
+                    new java.util.concurrent.atomic.AtomicBoolean(false);
             DataInputStream in = new DataInputStream(
                     new BufferedInputStream(
                             new ActivityInputStream(closeable.getInputStream(), lastActivity),
@@ -237,7 +243,7 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
                     new BufferedOutputStream(
                             new ActivityOutputStream(closeable.getOutputStream(), lastActivity),
                             4096));
-            watchdog = startWatchdog(closeable, lastActivity);
+            watchdog = startWatchdog(closeable, lastActivity, hashing);
 
             if (in.readInt() != MAGIC || in.readInt() != VERSION) {
                 throw new IOException("Unsupported Bluetooth bulk protocol");
@@ -284,7 +290,9 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
                 }
                 long currentPartialBytes =
                         MultipathReceiver.reservedPartialBytes(directory, candidatePartial);
-                if (directory.getUsableSpace() < fileSize
+                long usable = directory.getUsableSpace();
+                if (usable < fileSize
+                        || usable - fileSize < currentPartialBytes
                         || currentPartialBytes > MAX_PARTIAL_BYTES - fileSize) {
                     throw new IOException("Insufficient Bluetooth bulk storage budget");
                 }
@@ -292,8 +300,6 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
                              new RandomAccessFile(candidatePartial, "rw")) {
                     reservation.setLength(fileSize);
                 } catch (IOException allocationError) {
-                    // This handler owns the path because it was absent under the
-                    // storage lock. Remove a partial reservation if allocation failed.
                     //noinspection ResultOfMethodCallIgnored
                     candidatePartial.delete();
                     throw allocationError;
@@ -342,7 +348,14 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
                 }
             }
 
-            byte[] actualHash = BulkTransferProtocol.sha256(partial);
+            hashing.set(true);
+            byte[] actualHash;
+            try {
+                actualHash = BulkTransferProtocol.sha256(partial);
+            } finally {
+                lastActivity.set(System.nanoTime());
+                hashing.set(false);
+            }
             if (!MessageDigest.isEqual(expectedHash, actualHash)) {
                 out.writeInt(2);
                 out.flush();
@@ -387,13 +400,14 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
             throw new IllegalArgumentException("Not a non-empty file");
         }
         final long sourceSize = file.length();
+        final long sourceLastModified = file.lastModified();
         if (sourceSize > MAX_TRANSFER_BYTES) {
             throw new IllegalArgumentException("Bluetooth transfer exceeds size limit");
         }
 
         byte[] hash = BulkTransferProtocol.sha256(file);
-        if (file.length() != sourceSize) {
-            throw new IOException("Source file changed size during hashing");
+        if (file.length() != sourceSize || file.lastModified() != sourceLastModified) {
+            throw new IOException("Source file changed during hashing");
         }
         String transferId = UUID.randomUUID().toString();
         String name = file.getName();
@@ -418,6 +432,8 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
             int writeQuantum = Math.max(16 * 1024, packet);
 
             AtomicLong lastActivity = new AtomicLong(System.nanoTime());
+            java.util.concurrent.atomic.AtomicBoolean waitingFinalHash =
+                    new java.util.concurrent.atomic.AtomicBoolean(false);
             DataInputStream in = new DataInputStream(
                     new BufferedInputStream(
                             new ActivityInputStream(closeable.getInputStream(), lastActivity),
@@ -426,7 +442,7 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
                     new BufferedOutputStream(
                             new ActivityOutputStream(closeable.getOutputStream(), lastActivity),
                             pipeBuffer));
-            watchdog = startWatchdog(closeable, lastActivity);
+            watchdog = startWatchdog(closeable, lastActivity, waitingFinalHash);
 
             out.writeInt(MAGIC);
             out.writeInt(VERSION);
@@ -511,10 +527,16 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
             }
 
             out.flush();
-            if (file.length() != sourceSize) {
+            if (file.length() != sourceSize || file.lastModified() != sourceLastModified) {
                 throw new IOException("Source file changed during Bluetooth transfer");
             }
-            int status = in.readInt();
+            waitingFinalHash.set(true);
+            int status;
+            try {
+                status = in.readInt();
+            } finally {
+                waitingFinalHash.set(false);
+            }
             if (status != 0) {
                 throw new IOException(
                         "Bluetooth bulk receiver rejected transfer: " + status);
@@ -582,13 +604,18 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
     }
 
     private static java.util.concurrent.ScheduledFuture<?> startWatchdog(
-            BluetoothSocket socket, AtomicLong lastActivity) {
+            BluetoothSocket socket,
+            AtomicLong lastActivity,
+            java.util.concurrent.atomic.AtomicBoolean paused) {
         final java.util.concurrent.ScheduledFuture<?>[] holder =
                 new java.util.concurrent.ScheduledFuture<?>[1];
         holder[0] = WATCHDOG.scheduleAtFixedRate(() -> {
             java.util.concurrent.ScheduledFuture<?> self = holder[0];
             if (!socket.isConnected()) {
                 if (self != null) self.cancel(false);
+                return;
+            }
+            if (paused != null && paused.get()) {
                 return;
             }
             long idleMs = TimeUnit.NANOSECONDS.toMillis(
@@ -772,8 +799,9 @@ public final class BluetoothL2capBulkTransport implements AutoCloseable {
         if (!safe.equals(name)
                 || safe.isEmpty()
                 || ".".equals(safe)
-                || "..".equals(safe)) {
-            throw new IOException("Unsafe Bluetooth destination");
+                || "..".equals(safe)
+                || MultipathReceiver.isReservedInternalName(safe)) {
+            throw new IOException("Unsafe or reserved Bluetooth destination");
         }
         return new File(directory, safe);
     }

@@ -12,15 +12,16 @@ import java.util.Arrays;
  * Lightweight inertial/magnetic fusion for remote sensor telemetry.
  *
  * Propagates attitude with gyroscope angular velocity and adaptively corrects
- * tilt (roll/pitch) from accelerometer gravity and yaw from tilt-compensated
- * magnetometer heading in an East-North-Up convention.
+ * tilt from accelerometer gravity and yaw from magnetometer heading directly in
+ * quaternion/vector space (avoiding Euler gimbal lock at pitch = ±90°) in an
+ * East-North-Up convention.
  */
 public final class SensorFusionEngine {
     private static final double GRAVITY = 9.80665;
     private static final double MIN_DT = 1.0e-5;
     private static final double MAX_DT = 0.05;
 
-    // Quaternion q = [w, x, y, z].
+    // Quaternion q = [w, x, y, z], mapping body-frame vectors to world ENU.
     private final double[] q = {1.0, 0.0, 0.0, 0.0};
     private final float[] accel = new float[3];
     private final float[] magnet = new float[3];
@@ -99,10 +100,11 @@ public final class SensorFusionEngine {
 
     public synchronized JSONObject snapshot() throws JSONException {
         double[] euler = toEuler(q);
+        double ax = accel[0];
+        double ay = accel[1];
+        double az = accel[2];
         double accelNorm = haveAccel
-                ? Math.sqrt(accel[0] * accel[0]
-                        + accel[1] * accel[1]
-                        + accel[2] * accel[2])
+                ? Math.sqrt(ax * ax + ay * ay + az * az)
                 : Double.NaN;
 
         JSONObject out = new JSONObject();
@@ -158,13 +160,59 @@ public final class SensorFusionEngine {
         trust = Math.max(0.0, trust);
         if (trust == 0.0) return;
 
-        double currentYaw = Math.toRadians(toEuler(q)[2]);
-        double roll = Math.atan2(ay, az);
-        double pitch = Math.atan2(-ax, Math.sqrt(ay * ay + az * az));
+        double ux = ax / norm;
+        double uy = ay / norm;
+        double uz = az / norm;
 
-        double[] reference = fromEuler(roll, pitch, currentYaw);
+        // Predicted gravity (+Z_world) expressed in body frame: R(q)^T * (0, 0, 1).
+        double w = q[0];
+        double x = q[1];
+        double y = q[2];
+        double z = q[3];
+        double gx = 2.0 * (x * z - w * y);
+        double gy = 2.0 * (y * z + w * x);
+        double gz = 1.0 - 2.0 * (x * x + y * y);
+
+        // Shortest-arc body-frame correction rotating measured u onto predicted g (gimbal-lock free).
+        double dot = Math.max(-1.0, Math.min(1.0, ux * gx + uy * gy + uz * gz));
+        double cx = uy * gz - uz * gy;
+        double cy = uz * gx - ux * gz;
+        double cz = ux * gy - uy * gx;
+        double crossNorm = Math.sqrt(cx * cx + cy * cy + cz * cz);
+        double angle = Math.acos(dot);
+        if (angle < 1.0e-9) return;
+
+        double axisX;
+        double axisY;
+        double axisZ;
+        if (crossNorm < 1.0e-9) {
+            // Nearly antiparallel (180° inverted); choose any unit axis orthogonal to u.
+            if (Math.abs(ux) < 0.9) {
+                axisX = 0.0;
+                axisY = -uz;
+                axisZ = uy;
+            } else {
+                axisX = uz;
+                axisY = 0.0;
+                axisZ = -ux;
+            }
+            double orthoNorm = Math.sqrt(axisX * axisX + axisY * axisY + axisZ * axisZ);
+            axisX /= orthoNorm;
+            axisY /= orthoNorm;
+            axisZ /= orthoNorm;
+        } else {
+            axisX = cx / crossNorm;
+            axisY = cy / crossNorm;
+            axisZ = cz / crossNorm;
+        }
+
         double alpha = 0.12 * trust;
-        slerpInto(q, reference, alpha);
+        double half = 0.5 * alpha * angle;
+        double s = Math.sin(half);
+        double[] dq = {Math.cos(half), axisX * s, axisY * s, axisZ * s};
+        double[] next = multiply(q, dq);
+        System.arraycopy(next, 0, q, 0, 4);
+        normalize(q);
     }
 
     private void correctHeading() {
@@ -172,48 +220,32 @@ public final class SensorFusionEngine {
         double ax = accel[0];
         double ay = accel[1];
         double az = accel[2];
-        double aNorm = Math.sqrt(ax * ax + ay * ay + az * az);
-        if (aNorm < 1.0e-6) return;
+        if (Math.sqrt(ax * ax + ay * ay + az * az) < 1.0e-6) return;
 
-        double[] euler = toEuler(q);
-        double roll = Math.toRadians(euler[0]);
-        double pitch = Math.toRadians(euler[1]);
-
+        // Rotate body-frame magnetic vector into world ENU frame: m_world = R(q) * m_body.
+        double w = q[0];
+        double x = q[1];
+        double y = q[2];
+        double z = q[3];
         double mx = magnet[0];
         double my = magnet[1];
         double mz = magnet[2];
-        double cr = Math.cos(roll);
-        double sr = Math.sin(roll);
-        double cp = Math.cos(pitch);
-        double sp = Math.sin(pitch);
 
-        // Rotate body-frame magnetic vector into horizontal frame via R_y(pitch) * R_x(roll) * m.
-        double m1x = mx;
-        double m1y = cr * my - sr * mz;
-        double m1z = sr * my + cr * mz;
-        double mxh = cp * m1x + sp * m1z;
-        double myh = m1y;
-        if (Math.hypot(mxh, myh) <= 1.0e-6) return;
+        double mwx = (1.0 - 2.0 * (y * y + z * z)) * mx
+                + 2.0 * (x * y - w * z) * my
+                + 2.0 * (x * z + w * y) * mz;
+        double mwy = 2.0 * (x * y + w * z) * mx
+                + (1.0 - 2.0 * (x * x + z * z)) * my
+                + 2.0 * (y * z - w * x) * mz;
+        if (Math.hypot(mwx, mwy) <= 1.0e-6) return;
 
-        double yaw = Math.atan2(mxh, myh);
-        double[] reference = fromEuler(roll, pitch, yaw);
-        slerpInto(q, reference, 0.06);
-    }
-
-    private static double[] fromEuler(double roll, double pitch, double yaw) {
-        double cr = Math.cos(roll * 0.5);
-        double sr = Math.sin(roll * 0.5);
-        double cp = Math.cos(pitch * 0.5);
-        double sp = Math.sin(pitch * 0.5);
-        double cy = Math.cos(yaw * 0.5);
-        double sy = Math.sin(yaw * 0.5);
-
-        return new double[] {
-                cr * cp * cy + sr * sp * sy,
-                sr * cp * cy - cr * sp * sy,
-                cr * sp * cy + sr * cp * sy,
-                cr * cp * sy - sr * sp * cy
-        };
+        // ENU convention: magnetic North is +Y_world, so world-Z yaw correction aligns (mwx, mwy) to (0, +r).
+        double deltaYaw = Math.atan2(mwx, mwy);
+        double half = 0.5 * 0.06 * deltaYaw;
+        double[] dqYaw = {Math.cos(half), 0.0, 0.0, Math.sin(half)};
+        double[] next = multiply(dqYaw, q);
+        System.arraycopy(next, 0, q, 0, 4);
+        normalize(q);
     }
 
     private static double[] toEuler(double[] quaternion) {
@@ -260,36 +292,6 @@ public final class SensorFusionEngine {
             return;
         }
         for (int i = 0; i < 4; i++) value[i] /= norm;
-    }
-
-    private static void slerpInto(double[] target, double[] reference, double alpha) {
-        double dot = target[0] * reference[0]
-                + target[1] * reference[1]
-                + target[2] * reference[2]
-                + target[3] * reference[3];
-
-        if (dot < 0.0) {
-            dot = -dot;
-            reference = new double[] {
-                    -reference[0], -reference[1], -reference[2], -reference[3]
-            };
-        }
-
-        dot = Math.max(-1.0, Math.min(1.0, dot));
-        if (dot > 0.9995) {
-            for (int i = 0; i < 4; i++) {
-                target[i] += alpha * (reference[i] - target[i]);
-            }
-            normalize(target);
-            return;
-        }
-
-        double theta = Math.acos(dot);
-        double sinTheta = Math.sin(theta);
-        double a = Math.sin((1.0 - alpha) * theta) / sinTheta;
-        double b = Math.sin(alpha * theta) / sinTheta;
-        for (int i = 0; i < 4; i++) target[i] = a * target[i] + b * reference[i];
-        normalize(target);
     }
 
     private static Object finiteOrNull(double value) {

@@ -7,6 +7,7 @@ import android.app.Service;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.net.ConnectivityManager;
 import android.net.Network;
@@ -36,12 +37,14 @@ import com.jeevesh415.blutoothconnector.media.RtcPeerManager;
 import com.jeevesh415.blutoothconnector.protocol.CommandRouter;
 import com.jeevesh415.blutoothconnector.protocol.Frame;
 import com.jeevesh415.blutoothconnector.protocol.Protocol;
+import com.jeevesh415.blutoothconnector.push.UnifiedPushReceiver;
 import com.jeevesh415.blutoothconnector.security.SessionAuthenticator;
 import com.jeevesh415.blutoothconnector.transport.BluetoothL2capBulkTransport;
 import com.jeevesh415.blutoothconnector.transport.BulkTransferProtocol;
 import com.jeevesh415.blutoothconnector.transport.DeviceSession;
 import com.jeevesh415.blutoothconnector.transport.MultiDeviceManager;
 import com.jeevesh415.blutoothconnector.transport.TcpBulkEndpoint;
+import com.jeevesh415.blutoothconnector.transport.TcpControlTransport;
 import com.jeevesh415.blutoothconnector.transport.WifiAwarePathManager;
 import com.jeevesh415.blutoothconnector.transport.WifiDirectPathManager;
 
@@ -53,6 +56,7 @@ import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
@@ -75,6 +79,7 @@ public final class ConnectionService extends Service {
     private static final int NOTIFICATION_ID = 7;
     private static final int COMMAND_WORKERS = 4;
     private static final int MAX_PENDING_COMMANDS = 64;
+    private static final int MAX_ECHOED_REQUEST_ID = 128;
 
     public static boolean attach(
             android.content.Context context,
@@ -95,6 +100,7 @@ public final class ConnectionService extends Service {
     private final IBinder binder = new LocalBinder();
     private final CapabilityRegistry registry = new CapabilityRegistry();
     private final CommandRouter router = new CommandRouter(registry);
+    private final Object lifecycleLock = new Object();
 
     private volatile MultiDeviceManager peers;
     private volatile BluetoothAdapter bluetoothAdapter;
@@ -103,6 +109,7 @@ public final class ConnectionService extends Service {
     private volatile WifiDirectPathManager wifiDirect;
     private volatile WifiAwarePathManager wifiAware;
     private volatile RtcPeerManager rtc;
+    private volatile boolean destroyed;
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
     private android.content.BroadcastReceiver bluetoothStateReceiver;
@@ -114,10 +121,18 @@ public final class ConnectionService extends Service {
     private final android.os.Handler wakeHandler =
             new android.os.Handler(android.os.Looper.getMainLooper());
     private final Runnable wakeStopRunnable = () -> {
-        MultiDeviceManager mgr = peers;
-        boolean hasPeers = mgr != null && !mgr.sessions().isEmpty();
-        if (!standbyActive && !hasAnyActiveMediaShare() && !hasPeers) {
-            wakeSessionActive = false;
+        boolean shouldStop;
+        synchronized (lifecycleLock) {
+            MultiDeviceManager mgr = peers;
+            boolean hasPeers = mgr != null && !mgr.sessions().isEmpty();
+            if (!standbyActive && !hasAnyActiveMediaShareLocked() && !hasPeers) {
+                wakeSessionActive = false;
+                shouldStop = true;
+            } else {
+                shouldStop = false;
+            }
+        }
+        if (shouldStop) {
             stopForegroundCompat();
             stopSelf();
         }
@@ -157,7 +172,23 @@ public final class ConnectionService extends Service {
         return lastServiceError;
     }
 
+    private boolean runAsync(Runnable task) {
+        if (destroyed) return false;
+        try {
+            commandExecutor.execute(task);
+            return true;
+        } catch (RejectedExecutionException rejected) {
+            if (!destroyed) {
+                lastServiceError = "Service busy; command dropped";
+            }
+            return false;
+        }
+    }
+
     public synchronized RtcPeerManager rtc() {
+        if (destroyed) {
+            throw new IllegalStateException("Connection service destroyed");
+        }
         if (rtc == null) {
             rtc = new RtcPeerManager(
                     this,
@@ -169,9 +200,7 @@ public final class ConnectionService extends Service {
                         @Override public void onState(
                                 String peerAddress,
                                 String state) {
-                            if ("closed".equalsIgnoreCase(state)
-                                    || "failed".equalsIgnoreCase(state)
-                                    || "stopped".equalsIgnoreCase(state)) {
+                            if (isTerminalRtcState(state)) {
                                 clearPeerMediaState(peerAddress);
                             }
                         }
@@ -186,12 +215,66 @@ public final class ConnectionService extends Service {
         return rtc;
     }
 
+    private static boolean isTerminalRtcState(String state) {
+        if (state == null) return false;
+        return "closed".equalsIgnoreCase(state)
+                || "failed".equalsIgnoreCase(state)
+                || "stopped".equalsIgnoreCase(state)
+                || "peer:FAILED".equals(state)
+                || "peer:CLOSED".equals(state)
+                || "ice:FAILED".equals(state)
+                || "ice:CLOSED".equals(state)
+                || "mediaProjection:stopped".equals(state);
+    }
+
+    private void ensureServiceStarted() {
+        try {
+            startService(new Intent(this, ConnectionService.class));
+        } catch (IllegalStateException ignored) {
+            // Caller is foregrounded by active share or already started via FGS.
+        } catch (Exception error) {
+            lastServiceError = formatError(error);
+        }
+    }
+
+    private static final class PeerMediaSnapshot {
+        final boolean screen;
+        final boolean camera;
+        final boolean audio;
+
+        PeerMediaSnapshot(boolean screen, boolean camera, boolean audio) {
+            this.screen = screen;
+            this.camera = camera;
+            this.audio = audio;
+        }
+    }
+
+    private PeerMediaSnapshot snapshotMedia(String peerAddress) {
+        synchronized (lifecycleLock) {
+            return new PeerMediaSnapshot(
+                    activeScreenPeers.contains(peerAddress),
+                    activeCameraPeers.contains(peerAddress),
+                    activeAudioPeers.contains(peerAddress));
+        }
+    }
+
+    private void restoreMedia(String peerAddress, PeerMediaSnapshot snap) {
+        synchronized (lifecycleLock) {
+            if (snap.screen) activeScreenPeers.add(peerAddress);
+            else activeScreenPeers.remove(peerAddress);
+            if (snap.camera) activeCameraPeers.add(peerAddress);
+            else activeCameraPeers.remove(peerAddress);
+            if (snap.audio) activeAudioPeers.add(peerAddress);
+            else activeAudioPeers.remove(peerAddress);
+        }
+    }
+
     public void startScreenShare(
             String peerAddress,
             int resultCode,
             Intent projectionData) {
         MultiDeviceManager manager = peers;
-        if (manager == null) {
+        if (manager == null || destroyed) {
             throw new IllegalStateException("Connection service not ready");
         }
         if (resultCode != android.app.Activity.RESULT_OK) {
@@ -201,7 +284,7 @@ public final class ConnectionService extends Service {
             throw new IllegalArgumentException("projectionData");
         }
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
-                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                != PackageManager.PERMISSION_GRANTED) {
             throw new SecurityException(
                     "Microphone permission is required for screen-share publishing");
         }
@@ -214,12 +297,21 @@ public final class ConnectionService extends Service {
             throw new SecurityException("Peer session is not authenticated");
         }
 
-        activeScreenPeers.add(peerAddress);
+        ensureServiceStarted();
+        PeerMediaSnapshot prev = snapshotMedia(peerAddress);
+        synchronized (lifecycleLock) {
+            activeScreenPeers.add(peerAddress);
+            activeAudioPeers.add(peerAddress);
+        }
         try {
             syncForegroundServiceType();
             rtc().startPublisher(target, projectionData, 1280, 720, 30);
+            synchronized (lifecycleLock) {
+                activeCameraPeers.remove(peerAddress);
+            }
+            syncForegroundServiceTypeSafe();
         } catch (RuntimeException error) {
-            activeScreenPeers.remove(peerAddress);
+            restoreMedia(peerAddress, prev);
             syncForegroundServiceTypeSafe();
             throw error;
         }
@@ -235,11 +327,11 @@ public final class ConnectionService extends Service {
 
     public void startCameraShare(String peerAddress, boolean preferBack, int width, int height, int fps) {
         MultiDeviceManager manager = peers;
-        if (manager == null) {
+        if (manager == null || destroyed) {
             throw new IllegalStateException("Connection service not ready");
         }
         if (checkSelfPermission(android.Manifest.permission.CAMERA)
-                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                != PackageManager.PERMISSION_GRANTED) {
             throw new SecurityException("CAMERA permission must be granted on this device first");
         }
         DeviceSession target = manager.session(peerAddress);
@@ -250,23 +342,29 @@ public final class ConnectionService extends Service {
             throw new SecurityException("Peer session is not authenticated");
         }
         boolean includeMic = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
-                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+                == PackageManager.PERMISSION_GRANTED;
         int safeW = Math.max(320, Math.min(1920, width));
         int safeH = Math.max(240, Math.min(1080, height));
         int safeFps = Math.max(10, Math.min(30, fps));
 
-        activeCameraPeers.add(peerAddress);
-        if (includeMic) {
-            activeAudioPeers.add(peerAddress);
+        ensureServiceStarted();
+        PeerMediaSnapshot prev = snapshotMedia(peerAddress);
+        synchronized (lifecycleLock) {
+            activeCameraPeers.add(peerAddress);
+            if (includeMic) {
+                activeAudioPeers.add(peerAddress);
+            }
         }
         try {
             syncForegroundServiceType();
             rtc().startCameraPublisher(target, preferBack, includeMic, safeW, safeH, safeFps);
-        } catch (RuntimeException error) {
-            activeCameraPeers.remove(peerAddress);
-            if (includeMic) {
-                activeAudioPeers.remove(peerAddress);
+            synchronized (lifecycleLock) {
+                activeScreenPeers.remove(peerAddress);
+                if (!includeMic) activeAudioPeers.remove(peerAddress);
             }
+            syncForegroundServiceTypeSafe();
+        } catch (RuntimeException error) {
+            restoreMedia(peerAddress, prev);
             syncForegroundServiceTypeSafe();
             throw error;
         }
@@ -279,11 +377,11 @@ public final class ConnectionService extends Service {
      */
     public void startAudioShare(String peerAddress) {
         MultiDeviceManager manager = peers;
-        if (manager == null) {
+        if (manager == null || destroyed) {
             throw new IllegalStateException("Connection service not ready");
         }
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
-                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                != PackageManager.PERMISSION_GRANTED) {
             throw new SecurityException("RECORD_AUDIO permission must be granted on this device first");
         }
         DeviceSession target = manager.session(peerAddress);
@@ -293,30 +391,55 @@ public final class ConnectionService extends Service {
         if (!target.authenticated) {
             throw new SecurityException("Peer session is not authenticated");
         }
-        activeAudioPeers.add(peerAddress);
+
+        ensureServiceStarted();
+        PeerMediaSnapshot prev = snapshotMedia(peerAddress);
+        synchronized (lifecycleLock) {
+            activeAudioPeers.add(peerAddress);
+        }
         try {
             syncForegroundServiceType();
             rtc().startAudioPublisher(target);
+            synchronized (lifecycleLock) {
+                activeScreenPeers.remove(peerAddress);
+                activeCameraPeers.remove(peerAddress);
+            }
+            syncForegroundServiceTypeSafe();
         } catch (RuntimeException error) {
-            activeAudioPeers.remove(peerAddress);
+            restoreMedia(peerAddress, prev);
             syncForegroundServiceTypeSafe();
             throw error;
         }
     }
 
     private void clearPeerMediaState(String peerAddress) {
-        if (peerAddress != null) {
-            activeScreenPeers.remove(peerAddress);
-            activeCameraPeers.remove(peerAddress);
-            activeAudioPeers.remove(peerAddress);
+        boolean shouldStop;
+        synchronized (lifecycleLock) {
+            if (peerAddress != null) {
+                activeScreenPeers.remove(peerAddress);
+                activeCameraPeers.remove(peerAddress);
+                activeAudioPeers.remove(peerAddress);
+            }
+            shouldStop = !hasAnyActiveMediaShareLocked() && !standbyActive && !wakeSessionActive;
         }
-        syncForegroundServiceTypeSafe();
+        if (shouldStop) {
+            stopForegroundCompat();
+            stopSelf();
+        } else {
+            syncForegroundServiceTypeSafe();
+        }
     }
 
-    private boolean hasAnyActiveMediaShare() {
+    private boolean hasAnyActiveMediaShareLocked() {
         return !activeScreenPeers.isEmpty()
                 || !activeCameraPeers.isEmpty()
                 || !activeAudioPeers.isEmpty();
+    }
+
+    private boolean hasAnyActiveMediaShare() {
+        synchronized (lifecycleLock) {
+            return hasAnyActiveMediaShareLocked();
+        }
     }
 
     public boolean isStandbyRunning() {
@@ -324,8 +447,6 @@ public final class ConnectionService extends Service {
     }
 
     public void setStandbyEnabled(boolean enabled) {
-        PermissionsPrefs.setStandbyEnabled(this, enabled);
-        standbyActive = enabled;
         if (enabled) {
             Intent intent = new Intent(this, ConnectionService.class)
                     .setAction(ACTION_START_STANDBY);
@@ -334,10 +455,21 @@ public final class ConnectionService extends Service {
                 else startService(intent);
             } catch (Exception error) {
                 lastServiceError = formatError(error);
+                throw new IllegalStateException("Could not start standby service", error);
+            }
+            PermissionsPrefs.setStandbyEnabled(this, true);
+            synchronized (lifecycleLock) {
+                standbyActive = true;
             }
             syncForegroundServiceTypeSafe();
         } else {
-            if (!hasAnyActiveMediaShare()) {
+            PermissionsPrefs.setStandbyEnabled(this, false);
+            boolean shouldStop;
+            synchronized (lifecycleLock) {
+                standbyActive = false;
+                shouldStop = !hasAnyActiveMediaShareLocked() && !wakeSessionActive;
+            }
+            if (shouldStop) {
                 stopForegroundCompat();
                 stopSelf();
             } else {
@@ -347,29 +479,60 @@ public final class ConnectionService extends Service {
     }
 
     private void syncForegroundServiceType() {
-        if (!hasAnyActiveMediaShare() && !standbyActive && !wakeSessionActive) {
+        boolean hasScreen;
+        boolean hasCamera;
+        boolean hasAudio;
+        boolean standby;
+        boolean wake;
+        synchronized (lifecycleLock) {
+            hasScreen = !activeScreenPeers.isEmpty();
+            hasCamera = !activeCameraPeers.isEmpty();
+            hasAudio = !activeAudioPeers.isEmpty();
+            standby = standbyActive;
+            wake = wakeSessionActive;
+        }
+        if (!hasScreen && !hasCamera && !hasAudio && !standby && !wake) {
             stopForegroundCompat();
             return;
         }
-        Notification notif = notification();
+        Notification notif = notification(hasScreen || hasCamera, hasAudio, wake && !standby,
+                hasScreen || hasCamera || hasAudio);
         if (Build.VERSION.SDK_INT < 29) {
             startForeground(NOTIFICATION_ID, notif);
             return;
         }
         int fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE;
-        if (!activeScreenPeers.isEmpty()) {
+        boolean hasMicPerm = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED;
+        boolean hasCamPerm = checkSelfPermission(android.Manifest.permission.CAMERA)
+                == PackageManager.PERMISSION_GRANTED;
+        if (hasScreen) {
             fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
-            if (Build.VERSION.SDK_INT >= 30) {
+            if (Build.VERSION.SDK_INT >= 30 && hasMicPerm) {
                 fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
             }
         }
-        if (!activeCameraPeers.isEmpty() && Build.VERSION.SDK_INT >= 30) {
+        if (hasCamera && Build.VERSION.SDK_INT >= 30 && hasCamPerm) {
             fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
         }
-        if (!activeAudioPeers.isEmpty() && Build.VERSION.SDK_INT >= 30) {
+        if (hasAudio && Build.VERSION.SDK_INT >= 30 && hasMicPerm) {
             fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
         }
         startForeground(NOTIFICATION_ID, notif, fgsType);
+    }
+
+    private void postMinimalForegroundForImmediateStop() {
+        try {
+            Notification notif = notification(false, false, false, false);
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(
+                        NOTIFICATION_ID,
+                        notif,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+            } else {
+                startForeground(NOTIFICATION_ID, notif);
+            }
+        } catch (Exception ignored) {}
     }
 
     private void stopForegroundCompat() {
@@ -385,18 +548,22 @@ public final class ConnectionService extends Service {
     private void syncForegroundServiceTypeSafe() {
         try {
             syncForegroundServiceType();
-        } catch (Exception ignored) {}
+        } catch (Exception error) {
+            lastServiceError = formatError(error);
+        }
     }
 
     private void downgradeForegroundServiceType() {
-        activeScreenPeers.clear();
-        activeCameraPeers.clear();
-        activeAudioPeers.clear();
+        synchronized (lifecycleLock) {
+            activeScreenPeers.clear();
+            activeCameraPeers.clear();
+            activeAudioPeers.clear();
+        }
         syncForegroundServiceTypeSafe();
     }
 
     public synchronized void startWifiDirect() {
-        if (wifiDirect != null) return;
+        if (destroyed || wifiDirect != null) return;
 
         try {
             wifiDirect = new WifiDirectPathManager(
@@ -438,56 +605,58 @@ public final class ConnectionService extends Service {
         return wifiAware;
     }
 
-    public synchronized void startWifiAware() {
-        if (wifiAware != null) return;
+    public void startWifiAware() {
+        if (destroyed) return;
         ensureBulkEndpoint();
-
-        TcpBulkEndpoint localBulk = bulk;
-        if (localBulk == null || localBulk.port() <= 0) {
-            throw new IllegalStateException("Bulk server is not available");
-        }
-        byte[] token = localBulk.authorizationToken();
-        if (token == null) {
-            throw new IllegalStateException("Bulk authorization key is not available");
-        }
-
-        try {
-            wifiAware = new WifiAwarePathManager(
-                    this,
-                    localBulk.port(),
-                    token,
-                    new WifiAwarePathManager.Listener() {
-                        @Override public void onPathAvailable(
-                                Network network,
-                                String localIpv6,
-                                int peerPort) {
-                            refreshCapabilities();
-                        }
-
-                        @Override public void onPathLost() {
-                            refreshCapabilities();
-                        }
-
-                        @Override public void onError(Exception error) {
-                            lastServiceError = formatError(error);
-                        }
-                    });
-            wifiAware.start();
-        } catch (Exception error) {
-            if (wifiAware != null) {
-                try { wifiAware.close(); } catch (Exception ignored) {}
+        synchronized (this) {
+            if (destroyed || wifiAware != null) return;
+            TcpBulkEndpoint localBulk = bulk;
+            if (localBulk == null || localBulk.port() <= 0) {
+                throw new IllegalStateException("Bulk server is not available");
             }
-            wifiAware = null;
-            throw new IllegalStateException("Could not start Wi-Fi Aware transport", error);
-        } finally {
-            Arrays.fill(token, (byte) 0);
+            byte[] token = localBulk.authorizationToken();
+            if (token == null) {
+                throw new IllegalStateException("Bulk authorization key is not available");
+            }
+
+            try {
+                wifiAware = new WifiAwarePathManager(
+                        this,
+                        localBulk.port(),
+                        token,
+                        new WifiAwarePathManager.Listener() {
+                            @Override public void onPathAvailable(
+                                    Network network,
+                                    String localIpv6,
+                                    int peerPort) {
+                                refreshCapabilities();
+                            }
+
+                            @Override public void onPathLost() {
+                                refreshCapabilities();
+                            }
+
+                            @Override public void onError(Exception error) {
+                                lastServiceError = formatError(error);
+                            }
+                        });
+                wifiAware.start();
+            } catch (Exception error) {
+                if (wifiAware != null) {
+                    try { wifiAware.close(); } catch (Exception ignored) {}
+                }
+                wifiAware = null;
+                throw new IllegalStateException("Could not start Wi-Fi Aware transport", error);
+            } finally {
+                Arrays.fill(token, (byte) 0);
+            }
         }
     }
 
     public boolean hasBluetoothConnectPermission() {
         return Build.VERSION.SDK_INT < 31
                 || checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT)
-                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+                == PackageManager.PERMISSION_GRANTED;
     }
 
     @SuppressWarnings("deprecation")
@@ -521,7 +690,7 @@ public final class ConnectionService extends Service {
     }
 
     private synchronized void ensureBluetoothBulkStarted() {
-        if (!hasBluetoothConnectPermission()) return;
+        if (destroyed || !hasBluetoothConnectPermission()) return;
         BluetoothAdapter adapter = bluetoothAdapter;
         if (adapter == null) return;
         if (bluetoothBulk != null && bluetoothBulk.available()) return;
@@ -548,7 +717,9 @@ public final class ConnectionService extends Service {
         super.onCreate();
         createNotificationChannel();
 
-        standbyActive = PermissionsPrefs.isStandbyEnabled(this);
+        synchronized (lifecycleLock) {
+            standbyActive = PermissionsPrefs.isStandbyEnabled(this);
+        }
         if (standbyActive) {
             syncForegroundServiceTypeSafe();
         }
@@ -596,12 +767,16 @@ public final class ConnectionService extends Service {
                                 localRtc.stop(session.address());
                             }
                             clearPeerMediaState(session.address());
-                            if (wakeSessionActive && !standbyActive && !hasAnyActiveMediaShare()) {
+                            boolean scheduleGrace;
+                            synchronized (lifecycleLock) {
                                 MultiDeviceManager mgr = peers;
-                                if (mgr == null || mgr.sessions().isEmpty()) {
-                                    wakeHandler.removeCallbacks(wakeStopRunnable);
-                                    wakeHandler.postDelayed(wakeStopRunnable, WAKE_DISCONNECT_GRACE_MS);
-                                }
+                                scheduleGrace = wakeSessionActive && !standbyActive
+                                        && !hasAnyActiveMediaShareLocked()
+                                        && (mgr == null || mgr.sessions().isEmpty());
+                            }
+                            if (scheduleGrace) {
+                                wakeHandler.removeCallbacks(wakeStopRunnable);
+                                wakeHandler.postDelayed(wakeStopRunnable, WAKE_DISCONNECT_GRACE_MS);
                             }
                         }
 
@@ -620,14 +795,14 @@ public final class ConnectionService extends Service {
         // Defer Bluetooth socket accept startup until runtime permission is granted.
         registerBluetoothStateMonitor();
         if (hasBluetoothConnectPermission()) {
-            commandExecutor.execute(this::ensureReceiverListening);
+            runAsync(this::ensureReceiverListening);
         }
         registerNetworkTopologyMonitor();
     }
 
     @SuppressWarnings("MissingPermission")
     private synchronized void registerNetworkTopologyMonitor() {
-        if (networkCallback != null) return;
+        if (destroyed || networkCallback != null) return;
 
         connectivityManager = getSystemService(ConnectivityManager.class);
         if (connectivityManager == null) return;
@@ -669,7 +844,7 @@ public final class ConnectionService extends Service {
     public void ensureBulkEndpoint() {
         TcpBulkEndpoint candidate;
         synchronized (this) {
-            if (bulk != null) return;
+            if (destroyed || bulk != null) return;
             candidate = new TcpBulkEndpoint();
             try {
                 candidate.start(
@@ -700,12 +875,11 @@ public final class ConnectionService extends Service {
     }
 
     private void refreshCapabilities(boolean rotateBulkToken) {
-        MultiDeviceManager manager = peers;
-        if (manager == null) return;
-
+        if (destroyed) return;
         if (rotateBulkToken) {
             WifiAwarePathManager awareToClose;
             synchronized (this) {
+                if (destroyed) return;
                 if (bluetoothBulk != null) bluetoothBulk.rotateAuthorizationToken();
                 if (bulk != null) bulk.rotateAuthorizationToken();
                 awareToClose = wifiAware;
@@ -716,11 +890,16 @@ public final class ConnectionService extends Service {
             }
         }
 
-        for (DeviceSession session : manager.sessions()) {
-            if (session.authenticated) {
-                sendCapabilities(session);
+        // Never write capabilities on the caller thread (main looper / NetworkCallback).
+        runAsync(() -> {
+            MultiDeviceManager manager = peers;
+            if (manager == null || destroyed) return;
+            for (DeviceSession session : manager.sessions()) {
+                if (session.authenticated) {
+                    sendCapabilities(session);
+                }
             }
-        }
+        });
     }
 
     private void handleFrame(DeviceSession session, Frame frame) {
@@ -801,6 +980,7 @@ public final class ConnectionService extends Service {
                     || Protocol.RTC_STOP.equals(frame.type)) {
                 if ((Protocol.RTC_CONTROL.equals(frame.type)
                         || Protocol.RTC_CAMERA_SWITCH.equals(frame.type)
+                        || Protocol.RTC_PAUSE.equals(frame.type)
                         || Protocol.RTC_QUALITY.equals(frame.type))
                         && !RemoteControlAuthorization.isAuthorized(this, session.address())) {
                     throw new SecurityException("Peer is not authorized for remote control");
@@ -810,7 +990,9 @@ public final class ConnectionService extends Service {
             }
 
             if (Protocol.COMMAND.equals(frame.type)) {
-                commandExecutor.execute(() -> handleCommand(session, frame));
+                if (!runAsync(() -> handleCommand(session, frame))) {
+                    throw new IllegalStateException("Service busy; command rejected");
+                }
             }
         } catch (Exception error) {
             sendProtocolError(session, frame, error);
@@ -820,25 +1002,32 @@ public final class ConnectionService extends Service {
     private void handleHello(DeviceSession session, Frame frame) throws Exception {
         String encodedKey = frame.payload.optString("identityKey", "");
         String encodedNonce = frame.payload.optString("authNonce", "");
-        if (encodedKey.isEmpty() || encodedNonce.isEmpty()) {
-            throw new SecurityException("Peer did not present application identity");
+        String encodedEphKey = frame.payload.optString("ephKey", "");
+        if (encodedKey.isEmpty() || encodedNonce.isEmpty() || encodedEphKey.isEmpty()) {
+            throw new SecurityException("Peer did not present complete application identity and ephemeral key");
         }
 
         byte[] remoteKey = Base64.getDecoder().decode(encodedKey);
         byte[] remoteNonce = Base64.getDecoder().decode(encodedNonce);
+        byte[] remoteEphKey = Base64.getDecoder().decode(encodedEphKey);
         if (remoteKey.length == 0
                 || remoteKey.length > SessionAuthenticator.MAX_PUBLIC_KEY_BYTES
-                || remoteNonce.length != SessionAuthenticator.NONCE_BYTES) {
-            throw new SecurityException("Invalid peer identity material");
+                || remoteNonce.length != SessionAuthenticator.NONCE_BYTES
+                || SessionAuthenticator.parseAndValidateP256PublicKey(remoteKey) == null
+                || SessionAuthenticator.parseAndValidateP256PublicKey(remoteEphKey) == null) {
+            throw new SecurityException("Invalid peer identity or ephemeral P-256 key material");
         }
 
         if (session.remoteIdentityKey != null
                 || session.remoteAuthNonce != null
+                || session.remoteEphemeralKey != null
                 || session.localAuthSent) {
             if (session.remoteIdentityKey == null
                     || session.remoteAuthNonce == null
+                    || session.remoteEphemeralKey == null
                     || !MessageDigest.isEqual(session.remoteIdentityKey, remoteKey)
-                    || !MessageDigest.isEqual(session.remoteAuthNonce, remoteNonce)) {
+                    || !MessageDigest.isEqual(session.remoteAuthNonce, remoteNonce)
+                    || !MessageDigest.isEqual(session.remoteEphemeralKey, remoteEphKey)) {
                 throw new SecurityException(
                         "Peer attempted to renegotiate an authenticated identity");
             }
@@ -854,17 +1043,24 @@ public final class ConnectionService extends Service {
 
         session.remoteIdentityKey = remoteKey;
         session.remoteAuthNonce = remoteNonce;
+        session.remoteEphemeralKey = remoteEphKey;
         sendAuth(session);
     }
 
     private void sendAuth(DeviceSession session) throws Exception {
         byte[] remoteKey = session.remoteIdentityKey;
         byte[] remoteNonce = session.remoteAuthNonce;
-        if (remoteKey == null || remoteNonce == null) return;
+        byte[] remoteEphKey = session.remoteEphemeralKey;
+        java.security.KeyPair localEph = session.localEphemeralKeyPair;
+        if (remoteKey == null || remoteNonce == null || remoteEphKey == null || localEph == null) {
+            return;
+        }
 
         byte[] localKey = SessionAuthenticator.publicKey(this);
+        byte[] localEphPub = localEph.getPublic().getEncoded();
         byte[] transcript = SessionAuthenticator.transcript(
-                localKey, session.localAuthNonce, remoteKey, remoteNonce);
+                localKey, session.localAuthNonce, localEphPub,
+                remoteKey, remoteNonce, remoteEphKey);
         byte[] signature = SessionAuthenticator.sign(this, transcript);
 
         session.sendSequenced(
@@ -882,7 +1078,10 @@ public final class ConnectionService extends Service {
 
     private void handleAuth(DeviceSession session, Frame frame) throws Exception {
         if (session.remoteAuthVerified) return;
-        if (session.remoteIdentityKey == null || session.remoteAuthNonce == null) {
+        if (session.remoteIdentityKey == null
+                || session.remoteAuthNonce == null
+                || session.remoteEphemeralKey == null
+                || session.localEphemeralKeyPair == null) {
             throw new SecurityException("AUTH before HELLO");
         }
 
@@ -895,16 +1094,27 @@ public final class ConnectionService extends Service {
         }
 
         byte[] localKey = SessionAuthenticator.publicKey(this);
+        byte[] localEphPub = session.localEphemeralKeyPair.getPublic().getEncoded();
         byte[] transcript = SessionAuthenticator.transcript(
-                localKey, session.localAuthNonce,
-                session.remoteIdentityKey, session.remoteAuthNonce);
+                localKey, session.localAuthNonce, localEphPub,
+                session.remoteIdentityKey, session.remoteAuthNonce, session.remoteEphemeralKey);
+        byte[][] sessionKeys = null;
         try {
             if (!SessionAuthenticator.verify(presentedKey, transcript, signature)) {
                 throw new SecurityException("Peer identity signature invalid");
             }
             SessionAuthenticator.pinPeer(this, session.address(), presentedKey);
 
-            // Send AUTH_OK before marking peer verified so transient send errors can retry cleanly.
+            sessionKeys = SessionAuthenticator.deriveSessionKeys(
+                    session.localEphemeralKeyPair.getPrivate(),
+                    session.remoteEphemeralKey,
+                    localKey,
+                    presentedKey,
+                    transcript);
+            // Install RX key before sending AUTH_OK so peer's encrypted CAPABILITIES can arrive safely.
+            session.connection.setPendingRxKey(sessionKeys[1]);
+
+            // Send AUTH_OK in plaintext before switching TX to AES-256-GCM.
             session.sendSequenced(
                     Protocol.VERSION,
                     Protocol.AUTH_OK,
@@ -912,12 +1122,17 @@ public final class ConnectionService extends Service {
                     new JSONObject().put(
                             "fingerprint",
                             SessionAuthenticator.publicKeyFingerprint(localKey)));
+            session.connection.enableTxEncryption(sessionKeys[0]);
             session.remoteAuthVerified = true;
             maybeAuthenticate(session);
         } finally {
             Arrays.fill(localKey, (byte) 0);
             Arrays.fill(transcript, (byte) 0);
             Arrays.fill(signature, (byte) 0);
+            if (sessionKeys != null) {
+                Arrays.fill(sessionKeys[0], (byte) 0);
+                Arrays.fill(sessionKeys[1], (byte) 0);
+            }
         }
     }
 
@@ -944,8 +1159,10 @@ public final class ConnectionService extends Service {
                 && session.localAuthSent
                 && session.remoteAuthVerified
                 && session.authOkReceived) {
+            session.connection.requireEncryptedRx();
+            session.clearEphemeralKeys();
             session.authenticated = true;
-            sendCapabilities(session);
+            runAsync(() -> sendCapabilities(session));
         }
     }
 
@@ -977,6 +1194,9 @@ public final class ConnectionService extends Service {
     private void sendProtocolError(DeviceSession session, Frame frame, Exception error) {
         try {
             String requestId = frame == null ? "" : frame.payload.optString("requestId", "");
+            if (requestId.length() > MAX_ECHOED_REQUEST_ID) {
+                requestId = "";
+            }
             session.sendSequenced(
                     Protocol.VERSION,
                     Protocol.ERROR,
@@ -1062,7 +1282,8 @@ public final class ConnectionService extends Service {
                 capabilityManifest.put(new JSONObject()
                         .put("id", entry.id)
                         .put("version", entry.version)
-                        .put("requiresExplicitAuthorization", entry.requiresExplicitAuthorization));
+                        .put("requiresExplicitAuthorization", entry.requiresExplicitAuthorization)
+                        .put("requiresBulkAuthorization", entry.requiresBulkAuthorization));
             }
 
             JSONObject payload = new JSONObject()
@@ -1139,15 +1360,14 @@ public final class ConnectionService extends Service {
         }
     }
 
-    private Notification notification() {
-        boolean sharingVideo = !activeScreenPeers.isEmpty() || !activeCameraPeers.isEmpty();
-        boolean sharingAudio = !activeAudioPeers.isEmpty();
+    private Notification notification(
+            boolean sharingVideo, boolean sharingAudio, boolean wakeOnly, boolean showStopAction) {
         String contentText;
         if (sharingVideo) {
             contentText = "Screen/camera sharing is active";
         } else if (sharingAudio) {
             contentText = "Microphone sharing is active";
-        } else if (wakeSessionActive && !standbyActive) {
+        } else if (wakeOnly) {
             contentText = "Wake session active • auto-stops when idle";
         } else {
             contentText = "Multi-device connection service is active";
@@ -1157,7 +1377,7 @@ public final class ConnectionService extends Service {
                 .setContentText(contentText)
                 .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
                 .setOngoing(true);
-        if (hasAnyActiveMediaShare()) {
+        if (showStopAction) {
             Intent stopIntent = new Intent(this, ConnectionService.class)
                     .setAction(ACTION_STOP_SHARING);
             android.app.PendingIntent stopPending = android.app.PendingIntent.getService(
@@ -1190,6 +1410,7 @@ public final class ConnectionService extends Service {
     }
 
     public synchronized void ensureReceiverListening() {
+        if (destroyed) return;
         if (!hasBluetoothConnectPermission()) {
             lastReceiverError = null;
             return;
@@ -1209,19 +1430,24 @@ public final class ConnectionService extends Service {
         }
     }
 
-    public synchronized void startTcpReceiver(int port) throws Exception {
-        MultiDeviceManager manager = peers;
-        if (manager == null) {
-            throw new IllegalStateException("Connection service not ready");
+    public void startTcpReceiver(int port) throws Exception {
+        if (destroyed) {
+            throw new IllegalStateException("Connection service destroyed");
         }
-        try {
-            manager.startTcpReceiver(port);
-            lastTcpError = null;
-            refreshCapabilities();
-        } catch (Exception error) {
-            lastTcpError = formatError(error);
-            throw error;
+        synchronized (this) {
+            MultiDeviceManager manager = peers;
+            if (manager == null || destroyed) {
+                throw new IllegalStateException("Connection service not ready");
+            }
+            try {
+                manager.startTcpReceiver(port);
+                lastTcpError = null;
+            } catch (Exception error) {
+                lastTcpError = formatError(error);
+                throw error;
+            }
         }
+        refreshCapabilities();
     }
 
     public boolean isTcpListening() {
@@ -1236,7 +1462,7 @@ public final class ConnectionService extends Service {
 
     public void connectTcp(String host, int port) {
         MultiDeviceManager manager = peers;
-        if (manager == null) {
+        if (manager == null || destroyed) {
             throw new IllegalStateException("Connection service not ready");
         }
         manager.connectTcp(host, port);
@@ -1251,13 +1477,15 @@ public final class ConnectionService extends Service {
     }
 
     private synchronized void registerBluetoothStateMonitor() {
-        if (bluetoothStateReceiver != null) return;
+        if (destroyed || bluetoothStateReceiver != null) return;
         android.content.BroadcastReceiver receiver = new android.content.BroadcastReceiver() {
             @Override public void onReceive(android.content.Context ctx, Intent intent) {
-                if (!BluetoothAdapter.ACTION_STATE_CHANGED.equals(intent.getAction())) return;
+                if (intent == null || !BluetoothAdapter.ACTION_STATE_CHANGED.equals(intent.getAction())) {
+                    return;
+                }
                 int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
                 if (state == BluetoothAdapter.STATE_ON && hasBluetoothConnectPermission()) {
-                    commandExecutor.execute(ConnectionService.this::ensureReceiverListening);
+                    runAsync(ConnectionService.this::ensureReceiverListening);
                 }
             }
         };
@@ -1286,42 +1514,67 @@ public final class ConnectionService extends Service {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_STOP_SHARING.equals(action)) {
             stopAllActiveShares();
-            wakeSessionActive = false;
+            boolean shouldStop;
+            synchronized (lifecycleLock) {
+                wakeSessionActive = false;
+                shouldStop = !standbyActive && !PermissionsPrefs.isStandbyEnabled(this);
+            }
             wakeHandler.removeCallbacks(wakeStopRunnable);
-            if (!standbyActive && !PermissionsPrefs.isStandbyEnabled(this)) {
+            if (shouldStop) {
+                postMinimalForegroundForImmediateStop();
                 stopForegroundCompat();
-                stopSelf();
+                stopSelf(startId);
                 return START_NOT_STICKY;
             }
             return START_STICKY;
         }
         if (ACTION_STOP_STANDBY.equals(action)) {
             PermissionsPrefs.setStandbyEnabled(this, false);
-            standbyActive = false;
-            if (!hasAnyActiveMediaShare() && !wakeSessionActive) {
+            boolean shouldStop;
+            synchronized (lifecycleLock) {
+                standbyActive = false;
+                shouldStop = !hasAnyActiveMediaShareLocked() && !wakeSessionActive;
+            }
+            if (shouldStop) {
+                postMinimalForegroundForImmediateStop();
                 stopForegroundCompat();
-                stopSelf();
+                stopSelf(startId);
             } else {
                 syncForegroundServiceTypeSafe();
             }
             return START_NOT_STICKY;
         }
         if (ACTION_WAKE_SESSION.equals(action)) {
-            wakeSessionActive = true;
-            syncForegroundServiceTypeSafe();
+            final String wakeFromId = intent.getStringExtra(EXTRA_WAKE_FROM_ID);
+            final String wakeMedia = intent.getStringExtra(EXTRA_WAKE_MEDIA);
+            synchronized (lifecycleLock) {
+                wakeSessionActive = true;
+            }
+            try {
+                syncForegroundServiceType();
+            } catch (Exception error) {
+                lastServiceError = formatError(error);
+                synchronized (lifecycleLock) {
+                    wakeSessionActive = false;
+                }
+                UnifiedPushReceiver.postWakeNotification(this, wakeFromId, wakeMedia, false);
+                stopForegroundCompat();
+                stopSelf(startId);
+                return START_NOT_STICKY;
+            }
             registerBluetoothStateMonitor();
             final String wakeHost = intent.getStringExtra(EXTRA_WAKE_HOST);
             final int wakePort = intent.getIntExtra(EXTRA_WAKE_PORT, 0);
-            commandExecutor.execute(() -> {
+            runAsync(() -> {
                 ensureReceiverListening();
                 if (!isTcpListening()) {
                     try {
-                        startTcpReceiver(com.jeevesh415.blutoothconnector.transport.TcpControlTransport.DEFAULT_PORT);
+                        startTcpReceiver(TcpControlTransport.DEFAULT_PORT);
                     } catch (Exception ignored) {}
                 }
                 if (wakeHost != null && !wakeHost.isEmpty()
                         && wakePort >= 1 && wakePort <= 65535
-                        && com.jeevesh415.blutoothconnector.transport.TcpControlTransport.isValidHost(wakeHost)) {
+                        && TcpControlTransport.isValidHost(wakeHost)) {
                     try {
                         connectTcp(wakeHost, wakePort);
                     } catch (Exception ignored) {}
@@ -1334,32 +1587,85 @@ public final class ConnectionService extends Service {
         boolean wantStandby = ACTION_START_STANDBY.equals(action)
                 || PermissionsPrefs.isStandbyEnabled(this);
         if (wantStandby) {
-            standbyActive = true;
-            syncForegroundServiceTypeSafe();
+            synchronized (lifecycleLock) {
+                standbyActive = true;
+            }
+            try {
+                syncForegroundServiceType();
+            } catch (Exception error) {
+                lastServiceError = formatError(error);
+                synchronized (lifecycleLock) {
+                    standbyActive = false;
+                }
+                stopForegroundCompat();
+                stopSelf(startId);
+                return START_NOT_STICKY;
+            }
             registerBluetoothStateMonitor();
-            commandExecutor.execute(this::ensureReceiverListening);
+            runAsync(this::ensureReceiverListening);
             return START_STICKY;
         }
-        if (!hasAnyActiveMediaShare() && !wakeSessionActive) {
+        boolean shouldStop;
+        synchronized (lifecycleLock) {
+            shouldStop = !hasAnyActiveMediaShareLocked() && !wakeSessionActive;
+        }
+        if (shouldStop) {
+            postMinimalForegroundForImmediateStop();
             stopForegroundCompat();
-            stopSelf();
+            stopSelf(startId);
         }
         return START_NOT_STICKY;
     }
 
     @Override public void onDestroy() {
-        wakeHandler.removeCallbacks(wakeStopRunnable);
-        commandExecutor.shutdownNow();
-        registry.closeAll();
-        if (rtc != null) rtc.close();
-        unregisterNetworkTopologyMonitor();
-        unregisterBluetoothStateMonitor();
+        RtcPeerManager localRtc;
+        WifiDirectPathManager localDirect;
+        WifiAwarePathManager localAware;
+        MultiDeviceManager localPeers;
+        TcpBulkEndpoint localBulk;
+        BluetoothL2capBulkTransport localBtBulk;
 
-        if (wifiDirect != null) wifiDirect.close();
-        if (wifiAware != null) wifiAware.close();
-        if (peers != null) peers.close();
-        if (bulk != null) bulk.close();
-        if (bluetoothBulk != null) bluetoothBulk.close();
+        synchronized (this) {
+            destroyed = true;
+            wakeHandler.removeCallbacks(wakeStopRunnable);
+            unregisterNetworkTopologyMonitor();
+            unregisterBluetoothStateMonitor();
+            localRtc = rtc;
+            rtc = null;
+            localDirect = wifiDirect;
+            wifiDirect = null;
+            localAware = wifiAware;
+            wifiAware = null;
+            localPeers = peers;
+            peers = null;
+            localBulk = bulk;
+            bulk = null;
+            localBtBulk = bluetoothBulk;
+            bluetoothBulk = null;
+        }
+        synchronized (lifecycleLock) {
+            activeScreenPeers.clear();
+            activeCameraPeers.clear();
+            activeAudioPeers.clear();
+            wakeSessionActive = false;
+            standbyActive = false;
+        }
+        stopForegroundCompat();
+
+        commandExecutor.shutdownNow();
+        try {
+            commandExecutor.awaitTermination(200, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+
+        registry.closeAll();
+        if (localRtc != null) localRtc.close();
+        if (localDirect != null) localDirect.close();
+        if (localAware != null) localAware.close();
+        if (localPeers != null) localPeers.close();
+        if (localBulk != null) localBulk.close();
+        if (localBtBulk != null) localBtBulk.close();
 
         super.onDestroy();
     }

@@ -160,8 +160,9 @@ public final class MultipathReceiver {
                 originalName.replaceAll("[^a-zA-Z0-9._-]", "_");
         if (safeName.isEmpty()
                 || ".".equals(safeName)
-                || "..".equals(safeName)) {
-            throw new java.io.IOException("Invalid sanitized file name");
+                || "..".equals(safeName)
+                || isReservedInternalName(safeName)) {
+            throw new java.io.IOException("Invalid or reserved file name");
         }
 
         byte[] iv =
@@ -328,7 +329,12 @@ public final class MultipathReceiver {
                                 }
                             }
                             state.complete.set(chunkIndex);
-                            persistState(state);
+                            try {
+                                persistState(state);
+                            } catch (java.io.IOException persistError) {
+                                state.complete.clear(chunkIndex);
+                                throw persistError;
+                            }
                         }
 
                         boolean finished =
@@ -412,7 +418,8 @@ public final class MultipathReceiver {
                             : 0L;
             long additionalBytes =
                     fileSize - existingPartBytes;
-            if (directory.getUsableSpace() < additionalBytes) {
+            long usable = directory.getUsableSpace();
+            if (usable < additionalBytes || usable - additionalBytes < reservedByOtherTransfers) {
                 throw new java.io.IOException(
                         "Insufficient free space for partial transfer");
             }
@@ -763,6 +770,18 @@ public final class MultipathReceiver {
     }
 
 
+    private static final Map<String, Long> LAST_CLEANUP_NS = new ConcurrentHashMap<>();
+    private static final long CLEANUP_INTERVAL_NS = 30L * 1_000_000_000L;
+
+    static boolean isReservedInternalName(String name) {
+        if (name == null) return true;
+        String lower = name.toLowerCase(java.util.Locale.US);
+        return lower.endsWith(".part")
+                || lower.endsWith(".meta")
+                || lower.endsWith(".meta.tmp")
+                || lower.startsWith(".bt-");
+    }
+
     private static void cleanupStaleStates(File directory) {
         long cutoff =
                 System.currentTimeMillis()
@@ -773,6 +792,12 @@ public final class MultipathReceiver {
         } catch (java.io.IOException error) {
             return;
         }
+        long nowNs = System.nanoTime();
+        Long lastNs = LAST_CLEANUP_NS.get(root);
+        if (lastNs != null && nowNs - lastNs < CLEANUP_INTERVAL_NS) {
+            return;
+        }
+        LAST_CLEANUP_NS.put(root, nowNs);
 
         synchronized (STATE_LOCK) {
             for (Map.Entry<String, State> entry : STATES.entrySet()) {
@@ -794,16 +819,26 @@ public final class MultipathReceiver {
 
             File[] metadataFiles = directory.listFiles(
                     (dir, name) -> name != null && name.endsWith(".meta"));
-            if (metadataFiles == null) return;
+            if (metadataFiles != null) {
+                for (File metadata : metadataFiles) {
+                    if (metadata.lastModified() >= cutoff) continue;
+                    File part = new File(
+                            metadata.getPath()
+                                    .substring(0, metadata.getPath().length() - 5));
+                    if (isTrackedPartLocked(part)) continue;
+                    try { metadata.delete(); } catch (Exception ignored) {}
+                    try { part.delete(); } catch (Exception ignored) {}
+                }
+            }
 
-            for (File metadata : metadataFiles) {
-                if (metadata.lastModified() >= cutoff) continue;
-                File part = new File(
-                        metadata.getPath()
-                                .substring(0, metadata.getPath().length() - 5));
-                if (isTrackedPartLocked(part)) continue;
-                try { metadata.delete(); } catch (Exception ignored) {}
-                try { part.delete(); } catch (Exception ignored) {}
+            File[] tempMetaFiles = directory.listFiles(
+                    (dir, name) -> name != null && name.endsWith(".meta.tmp"));
+            if (tempMetaFiles != null) {
+                for (File tmp : tempMetaFiles) {
+                    if (tmp.lastModified() < cutoff) {
+                        try { tmp.delete(); } catch (Exception ignored) {}
+                    }
+                }
             }
 
             // A process can die after creating a partial file but before writing

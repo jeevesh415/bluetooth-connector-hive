@@ -1,17 +1,22 @@
 package com.jeevesh415.blutoothconnector.push;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.net.URI;
 import java.net.URL;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -95,12 +100,13 @@ public final class WakeProtocol {
     }
 
     public static final class ReplayCache {
+        private final int cap;
         private final Map<String, Long> seen;
 
         public ReplayCache(int maxEntries) {
-            final int cap = Math.max(16, maxEntries);
+            this.cap = Math.max(16, maxEntries);
             this.seen = Collections.synchronizedMap(
-                    new LinkedHashMap<String, Long>(cap, 0.75f, true) {
+                    new LinkedHashMap<String, Long>(this.cap, 0.75f, true) {
                         @Override protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
                             return size() > cap;
                         }
@@ -113,6 +119,60 @@ public final class WakeProtocol {
             synchronized (seen) {
                 if (seen.containsKey(nonce)) return false;
                 seen.put(nonce, timestampMs);
+                return true;
+            }
+        }
+
+        /**
+         * Prunes entries older than {@code nowMs - MAX_CLOCK_SKEW_MS} before checking/inserting
+         * so valid nonces within the replay window are not needlessly evicted.
+         */
+        public boolean accept(String nonce, long timestampMs, long nowMs) {
+            if (nonce == null || nonce.isEmpty()) return false;
+            synchronized (seen) {
+                pruneExpiredLocked(nowMs);
+                if (seen.containsKey(nonce)) return false;
+                seen.put(nonce, timestampMs);
+                return true;
+            }
+        }
+
+        public Map<String, Long> snapshot(long nowMs) {
+            synchronized (seen) {
+                pruneExpiredLocked(nowMs);
+                return new LinkedHashMap<>(seen);
+            }
+        }
+
+        public void restore(Map<String, Long> entries, long nowMs) {
+            if (entries == null || entries.isEmpty()) return;
+            synchronized (seen) {
+                for (Map.Entry<String, Long> e : entries.entrySet()) {
+                    String k = e.getKey();
+                    Long ts = e.getValue();
+                    if (k == null || k.isEmpty() || ts == null) continue;
+                    if (!isExpired(ts, nowMs)) {
+                        seen.put(k, ts);
+                    }
+                }
+                pruneExpiredLocked(nowMs);
+            }
+        }
+
+        private void pruneExpiredLocked(long nowMs) {
+            Iterator<Map.Entry<String, Long>> it = seen.entrySet().iterator();
+            while (it.hasNext()) {
+                Long ts = it.next().getValue();
+                if (ts == null || isExpired(ts, nowMs)) {
+                    it.remove();
+                }
+            }
+        }
+
+        private static boolean isExpired(long ts, long nowMs) {
+            try {
+                return Math.subtractExact(nowMs, ts) > MAX_CLOCK_SKEW_MS;
+            } catch (ArithmeticException overflow) {
                 return true;
             }
         }
@@ -182,22 +242,122 @@ public final class WakeProtocol {
         if (uri.getRawUserInfo() != null || uri.getRawFragment() != null) return false;
         String host = uri.getHost();
         if (host == null || host.isEmpty()) return false;
+        if (isDisallowedEndpointHostLiteral(host)) return false;
         int port = uri.getPort();
         return port == -1 || (port >= 1 && port <= 65535);
+    }
+
+    private static boolean isDisallowedEndpointHostLiteral(String host) {
+        String h = host.toLowerCase(Locale.US);
+        if (h.startsWith("[") && h.endsWith("]")) {
+            h = h.substring(1, h.length() - 1);
+        }
+        if ("localhost".equals(h) || h.endsWith(".localhost")) return true;
+        if ("::1".equals(h) || "::".equals(h) || "0:0:0:0:0:0:0:1".equals(h)
+                || "0:0:0:0:0:0:0:0".equals(h)) {
+            return true;
+        }
+        if (h.startsWith("fe80:") || h.startsWith("fe9") || h.startsWith("fea") || h.startsWith("feb")) {
+            // Best-effort literal check for fe80::/10 link-local IPv6 before DNS resolution.
+            if (h.contains(":")) return true;
+        }
+        if (isIpv4Literal(h)) {
+            String[] parts = h.split("\\.");
+            int a = Integer.parseInt(parts[0]);
+            int b = Integer.parseInt(parts[1]);
+            if (a == 0 || a == 127) return true;
+            if (a == 169 && b == 254) return true;
+        }
+        return false;
+    }
+
+    private static boolean isDisallowedResolvedAddress(InetAddress addr) {
+        if (addr.isLoopbackAddress() || addr.isAnyLocalAddress() || addr.isLinkLocalAddress()) {
+            return true;
+        }
+        if (addr instanceof Inet6Address) {
+            byte[] bytes = addr.getAddress();
+            if (bytes.length == 16) {
+                int first = bytes[0] & 0xFF;
+                int second = bytes[1] & 0xFF;
+                if (first == 0xFE && (second & 0xC0) == 0x80) return true;
+            }
+        }
+        return false;
     }
 
     public static boolean isValidCallbackHost(String host) {
         if (host == null || host.isEmpty()) return true; // optional
         if (host.length() > 253) return false;
-        for (int i = 0; i < host.length(); i++) {
-            char c = host.charAt(i);
-            boolean ok = (c >= 'a' && c <= 'z')
-                    || (c >= 'A' && c <= 'Z')
-                    || (c >= '0' && c <= '9')
-                    || c == '.' || c == '-' || c == ':' || c == '[' || c == ']';
-            if (!ok) return false;
+        if (host.startsWith("[") && host.endsWith("]")) {
+            String inner = host.substring(1, host.length() - 1);
+            return isValidIpv6Literal(inner);
         }
-        return !host.startsWith("-") && !host.startsWith(".");
+        if (host.indexOf(':') >= 0) {
+            return isValidIpv6Literal(host);
+        }
+        if (isIpv4Literal(host)) {
+            return true;
+        }
+        return isRfc1123Hostname(host);
+    }
+
+    private static boolean isIpv4Literal(String s) {
+        String[] parts = s.split("\\.", -1);
+        if (parts.length != 4) return false;
+        for (String p : parts) {
+            if (p.isEmpty() || p.length() > 3) return false;
+            for (int i = 0; i < p.length(); i++) {
+                char c = p.charAt(i);
+                if (c < '0' || c > '9') return false;
+            }
+            if (p.length() > 1 && p.charAt(0) == '0') return false;
+            int v = Integer.parseInt(p);
+            if (v < 0 || v > 255) return false;
+        }
+        return true;
+    }
+
+    private static boolean isValidIpv6Literal(String s) {
+        if (s.isEmpty() || s.length() > 45 || !s.contains(":")) return false;
+        int doubleColon = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            boolean hex = (c >= '0' && c <= '9')
+                    || (c >= 'a' && c <= 'f')
+                    || (c >= 'A' && c <= 'F');
+            if (!hex && c != ':' && c != '.') return false;
+            if (c == ':' && i + 1 < s.length() && s.charAt(i + 1) == ':') {
+                doubleColon++;
+                if (i + 2 < s.length() && s.charAt(i + 2) == ':') return false;
+            }
+        }
+        if (doubleColon > 1) return false;
+        if (s.startsWith(":") && !s.startsWith("::")) return false;
+        if (s.endsWith(":") && !s.endsWith("::")) return false;
+        return true;
+    }
+
+    private static boolean isRfc1123Hostname(String host) {
+        if (host.startsWith("-") || host.endsWith("-")
+                || host.startsWith(".") || host.endsWith(".")) {
+            return false;
+        }
+        String[] labels = host.split("\\.", -1);
+        if (labels.length == 0) return false;
+        for (String label : labels) {
+            if (label.isEmpty() || label.length() > 63) return false;
+            if (label.startsWith("-") || label.endsWith("-")) return false;
+            for (int i = 0; i < label.length(); i++) {
+                char c = label.charAt(i);
+                boolean ok = (c >= 'a' && c <= 'z')
+                        || (c >= 'A' && c <= 'Z')
+                        || (c >= '0' && c <= '9')
+                        || c == '-';
+                if (!ok) return false;
+            }
+        }
+        return true;
     }
 
     public static String encodeInvite(WakeInvite invite) {
@@ -243,7 +403,7 @@ public final class WakeProtocol {
         String secret = map.get("secret");
         String host = map.getOrDefault("host", "");
         int port = map.containsKey("port") ? parseIntStrict(map.get("port"), -1) : 0;
-        if (id == null || id.trim().isEmpty() || id.length() > 64) {
+        if (id == null || id.trim().isEmpty() || id.length() > 64 || hasControlOrBidi(id)) {
             throw new IllegalArgumentException("Missing device ID");
         }
         if (!isValidEndpointUrl(endpoint)) {
@@ -309,9 +469,19 @@ public final class WakeProtocol {
         } catch (Exception ignored) {
             return null;
         }
+        String decoded;
+        try {
+            decoded = StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(rawBytes))
+                    .toString();
+        } catch (CharacterCodingException badUtf8) {
+            return null;
+        }
         Map<String, String> map;
         try {
-            map = decodeFlatJson(new String(rawBytes, StandardCharsets.UTF_8));
+            map = decodeFlatJson(decoded);
         } catch (Exception ignored) {
             return null;
         }
@@ -326,13 +496,21 @@ public final class WakeProtocol {
         String mac = map.get("mac");
 
         if (v != VERSION || !"wake".equals(op)) return null;
-        if (fromId == null || fromId.isEmpty() || fromId.length() > 64) return null;
+        if (fromId == null || fromId.isEmpty() || fromId.length() > 64 || hasControlOrBidi(fromId)) {
+            return null;
+        }
         if (!isValidCallbackHost(host) || port < 0 || port > 65535) return null;
-        if (mediaRaw == null || nonce == null || nonce.length() < 8 || nonce.length() > 64) return null;
+        if (mediaRaw == null || !isValidNonce(nonce)) return null;
         if (mac == null || mac.isEmpty() || mac.length() > 128) return null;
-        if (ts == Long.MIN_VALUE) return null;
-        long skew = Math.abs(nowMs - ts);
-        if (skew > MAX_CLOCK_SKEW_MS) return null;
+        if (ts <= 0L) return null;
+        try {
+            long diff = Math.subtractExact(nowMs, ts);
+            if (diff < -MAX_CLOCK_SKEW_MS || diff > MAX_CLOCK_SKEW_MS) {
+                return null;
+            }
+        } catch (ArithmeticException overflow) {
+            return null;
+        }
 
         String media = normalizeMedia(mediaRaw);
         if (!media.equals(mediaRaw)) return null;
@@ -343,7 +521,7 @@ public final class WakeProtocol {
         if (!MessageDigest.isEqual(expectedBytes, providedBytes)) {
             return null;
         }
-        if (replayCache != null && !replayCache.accept(nonce, ts)) {
+        if (replayCache != null && !replayCache.accept(nonce, ts, nowMs)) {
             return null;
         }
         return new KnockPayload(v, op, fromId, host, port, media, ts, nonce);
@@ -356,9 +534,28 @@ public final class WakeProtocol {
         if (knockBytes == null || knockBytes.length == 0 || knockBytes.length > MAX_MESSAGE_BYTES) {
             return new SendResult(0, "Invalid knock payload size");
         }
+        URI uri = URI.create(invite.endpoint);
+        String host = uri.getHost();
+        if (host == null || host.isEmpty()) {
+            return new SendResult(0, "Invalid endpoint host");
+        }
+        try {
+            InetAddress[] resolved = InetAddress.getAllByName(host);
+            if (resolved == null || resolved.length == 0) {
+                return new SendResult(0, "Could not resolve endpoint host");
+            }
+            for (InetAddress addr : resolved) {
+                if (isDisallowedResolvedAddress(addr)) {
+                    return new SendResult(0, "Endpoint resolves to a disallowed loopback or link-local address");
+                }
+            }
+        } catch (IOException resolveError) {
+            return new SendResult(0, "Could not resolve endpoint host");
+        }
+
         HttpURLConnection conn = null;
         try {
-            URL url = URI.create(invite.endpoint).toURL();
+            URL url = uri.toURL();
             conn = (HttpURLConnection) url.openConnection();
             conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod("POST");
@@ -373,14 +570,16 @@ public final class WakeProtocol {
                 out.write(knockBytes);
             }
             int code = conn.getResponseCode();
-            String body = readBoundedBody(code >= 200 && code < 400 ? conn.getInputStream() : conn.getErrorStream());
             if (code >= 200 && code < 300) {
+                drainAndCloseQuietly(conn.getInputStream());
                 return new SendResult(code, "Wake knock delivered");
             }
             if (code >= 300 && code < 400) {
+                drainAndCloseQuietly(conn.getErrorStream());
                 return new SendResult(code, "Redirect blocked (HTTP " + code + ")");
             }
-            return new SendResult(code, body.isEmpty() ? ("HTTP " + code) : ("HTTP " + code + ": " + body));
+            drainAndCloseQuietly(conn.getErrorStream());
+            return new SendResult(code, "HTTP " + code);
         } catch (IOException error) {
             String msg = error.getMessage();
             return new SendResult(0, msg == null || msg.isEmpty() ? error.getClass().getSimpleName() : msg);
@@ -389,22 +588,16 @@ public final class WakeProtocol {
         }
     }
 
-    private static String readBoundedBody(InputStream in) {
-        if (in == null) return "";
-        try (InputStream stream = in; ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+    private static void drainAndCloseQuietly(InputStream in) {
+        if (in == null) return;
+        try (InputStream stream = in) {
             byte[] buf = new byte[256];
-            int remaining = 256;
+            int remaining = 1024;
             int n;
             while (remaining > 0 && (n = stream.read(buf, 0, Math.min(buf.length, remaining))) != -1) {
-                out.write(buf, 0, n);
                 remaining -= n;
             }
-            return new String(out.toByteArray(), StandardCharsets.UTF_8)
-                    .replaceAll("[\\r\\n]+", " ")
-                    .trim();
-        } catch (Exception ignored) {
-            return "";
-        }
+        } catch (Exception ignored) {}
     }
 
     private static String canonicalString(
@@ -416,8 +609,21 @@ public final class WakeProtocol {
             String media,
             long ts,
             String nonce) {
-        return version + "\n" + op + "\n" + fromId + "\n" + host + "\n"
-                + port + "\n" + media + "\n" + ts + "\n" + nonce;
+        StringBuilder sb = new StringBuilder(160);
+        appendLp(sb, String.valueOf(version));
+        appendLp(sb, op);
+        appendLp(sb, fromId);
+        appendLp(sb, host);
+        appendLp(sb, String.valueOf(port));
+        appendLp(sb, media);
+        appendLp(sb, String.valueOf(ts));
+        appendLp(sb, nonce);
+        return sb.toString();
+    }
+
+    private static void appendLp(StringBuilder sb, String field) {
+        String safe = field == null ? "" : field;
+        sb.append(safe.length()).append(':').append(safe).append(';');
     }
 
     private static String computeMac(byte[] secret, String canonical) {
@@ -431,6 +637,31 @@ public final class WakeProtocol {
         }
     }
 
+    private static boolean hasControlOrBidi(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x20 || c == 0x7F
+                    || (c >= 0x202A && c <= 0x202E)
+                    || (c >= 0x2066 && c <= 0x2069)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isValidNonce(String nonce) {
+        if (nonce == null || nonce.length() < 12 || nonce.length() > 64) return false;
+        for (int i = 0; i < nonce.length(); i++) {
+            char c = nonce.charAt(i);
+            boolean ok = (c >= 'A' && c <= 'Z')
+                    || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9')
+                    || c == '_' || c == '-';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
     private static String sanitizeShortField(String raw, int maxLen, String fallback) {
         if (raw == null) return fallback;
         String trimmed = raw.trim();
@@ -438,15 +669,28 @@ public final class WakeProtocol {
         StringBuilder out = new StringBuilder(Math.min(maxLen, trimmed.length()));
         for (int i = 0; i < trimmed.length() && out.length() < maxLen; i++) {
             char c = trimmed.charAt(i);
-            if (c >= 0x20 && c != 0x7F && c != '\n' && c != '\r') {
+            if (c >= 0x20 && c != 0x7F && c != '\n' && c != '\r'
+                    && !(c >= 0x202A && c <= 0x202E)
+                    && !(c >= 0x2066 && c <= 0x2069)) {
                 out.append(c);
             }
         }
         return out.length() == 0 ? fallback : out.toString();
     }
 
+    private static boolean isCanonicalUnsignedDecimal(String s) {
+        if (s == null || s.isEmpty()) return false;
+        if (s.length() == 1) return s.charAt(0) >= '0' && s.charAt(0) <= '9';
+        if (s.charAt(0) < '1' || s.charAt(0) > '9') return false;
+        for (int i = 1; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < '0' || c > '9') return false;
+        }
+        return true;
+    }
+
     private static int parseIntStrict(String s, int fallback) {
-        if (s == null || s.isEmpty()) return fallback;
+        if (!isCanonicalUnsignedDecimal(s)) return fallback;
         try {
             return Integer.parseInt(s);
         } catch (NumberFormatException ignored) {
@@ -455,7 +699,7 @@ public final class WakeProtocol {
     }
 
     private static long parseLongStrict(String s, long fallback) {
-        if (s == null || s.isEmpty()) return fallback;
+        if (!isCanonicalUnsignedDecimal(s)) return fallback;
         try {
             return Long.parseLong(s);
         } catch (NumberFormatException ignored) {
@@ -540,6 +784,13 @@ public final class WakeProtocol {
         return out;
     }
 
+    private static int hexDigit(char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    }
+
     private static String readJsonString(String s, int[] idx) {
         expect(s, idx, '"');
         StringBuilder out = new StringBuilder();
@@ -553,21 +804,29 @@ public final class WakeProtocol {
                     case '"': out.append('"'); break;
                     case '\\': out.append('\\'); break;
                     case '/': out.append('/'); break;
-                    case 'b': out.append('\b'); break;
-                    case 'f': out.append('\f'); break;
-                    case 'n': out.append('\n'); break;
-                    case 'r': out.append('\r'); break;
-                    case 't': out.append('\t'); break;
+                    case 'b': throw new IllegalArgumentException("Control character escape rejected");
+                    case 'f': throw new IllegalArgumentException("Control character escape rejected");
+                    case 'n': throw new IllegalArgumentException("Control character escape rejected");
+                    case 'r': throw new IllegalArgumentException("Control character escape rejected");
+                    case 't': throw new IllegalArgumentException("Control character escape rejected");
                     case 'u':
                         if (idx[0] + 4 > s.length()) throw new IllegalArgumentException("Bad unicode escape");
-                        int code = Integer.parseInt(s.substring(idx[0], idx[0] + 4), 16);
+                        int code = 0;
+                        for (int j = 0; j < 4; j++) {
+                            int d = hexDigit(s.charAt(idx[0] + j));
+                            if (d < 0) throw new IllegalArgumentException("Invalid unicode hex digit");
+                            code = (code << 4) | d;
+                        }
+                        if (code < 0x20 || code == 0x7F) {
+                            throw new IllegalArgumentException("Control character escape rejected");
+                        }
                         out.append((char) code);
                         idx[0] += 4;
                         break;
                     default:
                         throw new IllegalArgumentException("Invalid escape: \\" + esc);
                 }
-            } else if (c < 0x20) {
+            } else if (c < 0x20 || c == 0x7F) {
                 throw new IllegalArgumentException("Control character in string");
             } else {
                 out.append(c);

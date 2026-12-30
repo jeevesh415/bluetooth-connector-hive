@@ -2,7 +2,6 @@ package com.jeevesh415.blutoothconnector.media;
 
 import android.content.Context;
 import android.content.Intent;
-import android.view.Surface;
 
 import org.webrtc.AudioSource;
 import org.webrtc.AudioTrack;
@@ -22,9 +21,14 @@ import org.webrtc.SurfaceTextureHelper;
 import org.webrtc.VideoSource;
 import org.webrtc.VideoTrack;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * Low-latency media core.
@@ -32,7 +36,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Transport choice:
  * - WebRTC SRTP for real-time audio/video.
  * - DataChannel for interactive control and telemetry.
- * - Existing Bluetooth control plane can be used as the signaling channel.
+ * - Existing Bluetooth/TCP control plane as the signaling channel.
  *
  * This class deliberately does not hide MediaProjection consent behind an API.
  * Android requires explicit user consent for each projection session.
@@ -56,15 +60,27 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
     private static final AtomicBoolean INITIALIZED = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
 
+    // Lock hierarchy (never acquire in reverse order):
+    //   peerLock -> controlSendLock -> stateLock
+    //   signalEmitLock -> stateLock
+    // Never invoke listener callbacks, socket I/O, stopCapture(), or dispose() while holding stateLock.
+    private final ReentrantReadWriteLock peerLock = new ReentrantReadWriteLock();
+    private final Object controlSendLock = new Object();
+    private final Object signalEmitLock = new Object();
+    private final Object stateLock = new Object();
+
     private AudioSource audioSource;
     private AudioTrack audioTrack;
-    private AudioTrack remoteAudioTrack;
+    private volatile AudioTrack remoteAudioTrack;
     private VideoSource videoSource;
     private VideoTrack videoTrack;
     private SurfaceTextureHelper surfaceTextureHelper;
     private org.webrtc.VideoCapturer screenCapturer;
     private CameraVideoCapturer cameraCapturer;
     private DataChannel controlChannel;
+    private boolean ownerPaused;
+    private boolean remotePaused;
+
     private final ArrayDeque<String> pendingControl = new ArrayDeque<>();
     private static final int MAX_PENDING_CONTROL = 32;
     private final RtcIceCandidateBuffer pendingLocalIce = new RtcIceCandidateBuffer();
@@ -80,8 +96,7 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
                 PeerConnectionFactory.InitializationOptions.builder(context)
                         .setEnableInternalTracer(false)
                         .createInitializationOptions());
-        // Publish success only after the native initialization call returns.
-        // Otherwise one transient initialization failure permanently blocks retry.
+        // Publish success only after native initialization succeeds so transient failures can retry.
         INITIALIZED.set(true);
     }
 
@@ -90,118 +105,185 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
         this.listener = listener;
         initialize(this.context);
 
-        eglBase = EglBase.create();
-        PeerConnectionFactory.Options options = new PeerConnectionFactory.Options();
+        EglBase createdEgl = null;
+        PeerConnectionFactory createdFactory = null;
+        try {
+            createdEgl = EglBase.create();
+            PeerConnectionFactory.Options options = new PeerConnectionFactory.Options();
 
-        factory = PeerConnectionFactory.builder()
-                .setOptions(options)
-                .setVideoEncoderFactory(
-                        new org.webrtc.DefaultVideoEncoderFactory(
-                                eglBase.getEglBaseContext(), true, true))
-                .setVideoDecoderFactory(
-                        new org.webrtc.DefaultVideoDecoderFactory(
-                                eglBase.getEglBaseContext()))
-                .createPeerConnectionFactory();
+            createdFactory = PeerConnectionFactory.builder()
+                    .setOptions(options)
+                    .setVideoEncoderFactory(
+                            new org.webrtc.DefaultVideoEncoderFactory(
+                                    createdEgl.getEglBaseContext(), true, true))
+                    .setVideoDecoderFactory(
+                            new org.webrtc.DefaultVideoDecoderFactory(
+                                    createdEgl.getEglBaseContext()))
+                    .createPeerConnectionFactory();
 
-        List<PeerConnection.IceServer> iceServers = RtcIceConfig.iceServers(this.context);
+            List<PeerConnection.IceServer> iceServers = RtcIceConfig.iceServers(this.context);
 
-        PeerConnection.RTCConfiguration configuration =
-                new PeerConnection.RTCConfiguration(iceServers);
-        configuration.sdpSemantics =
-                PeerConnection.SdpSemantics.UNIFIED_PLAN;
-        configuration.continualGatheringPolicy =
-                PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY;
+            PeerConnection.RTCConfiguration configuration =
+                    new PeerConnection.RTCConfiguration(iceServers);
+            configuration.sdpSemantics =
+                    PeerConnection.SdpSemantics.UNIFIED_PLAN;
+            configuration.continualGatheringPolicy =
+                    PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY;
 
-        peer = factory.createPeerConnection(
-                configuration,
-                new PeerConnection.Observer() {
-                    @Override public void onIceCandidate(IceCandidate candidate) {
-                        synchronized (LowLatencyRtcEngine.this) {
-                            if (closed.get()) return;
-                            if (!localDescriptionSignaled) {
-                                try {
-                                    pendingLocalIce.offer(candidate);
-                                } catch (RuntimeException overflow) {
-                                    listener.onError(new IllegalStateException(
-                                            "Local ICE candidate buffer overflow", overflow));
+            PeerConnection createdPeer = createdFactory.createPeerConnection(
+                    configuration,
+                    new PeerConnection.Observer() {
+                        @Override public void onIceCandidate(IceCandidate candidate) {
+                            if (candidate == null) return;
+                            boolean emitNow;
+                            RuntimeException overflowError = null;
+                            synchronized (stateLock) {
+                                if (closed.get()) return;
+                                if (!localDescriptionSignaled) {
+                                    try {
+                                        pendingLocalIce.offer(candidate);
+                                    } catch (RuntimeException overflow) {
+                                        overflowError = overflow;
+                                    }
+                                    emitNow = false;
+                                } else {
+                                    emitNow = true;
                                 }
+                            }
+                            if (overflowError != null) {
+                                notifyError(new IllegalStateException(
+                                        "Local ICE candidate buffer overflow", overflowError));
                                 return;
                             }
-                        }
-                        emitLocalIceCandidate(candidate);
-                    }
-
-                    @Override public void onAddStream(MediaStream stream) {}
-
-                    @Override public void onRemoveStream(MediaStream stream) {}
-
-                    @Override public void onDataChannel(DataChannel channel) {
-                        if (channel == null || !"control".equals(channel.label())) {
-                            if (channel != null) {
-                                try { channel.close(); channel.dispose(); } catch (Exception ignored) {}
+                            if (emitNow) {
+                                synchronized (signalEmitLock) {
+                                    if (!closed.get()) {
+                                        emitLocalIceCandidate(candidate);
+                                    }
+                                }
                             }
-                            return;
                         }
-                        DataChannel previous;
-                        synchronized (LowLatencyRtcEngine.this) {
-                            if (closed.get()) {
-                                try { channel.close(); channel.dispose(); } catch (Exception ignored) {}
+
+                        @Override public void onAddStream(MediaStream stream) {}
+
+                        @Override public void onRemoveStream(MediaStream stream) {}
+
+                        @Override public void onDataChannel(DataChannel channel) {
+                            if (channel == null) return;
+                            if (!"control".equals(channel.label())) {
+                                disposeChannelQuietly(channel);
                                 return;
                             }
-                            previous = controlChannel;
-                            controlChannel = channel;
+                            boolean accepted = false;
+                            DataChannel.State state = null;
+                            peerLock.readLock().lock();
+                            try {
+                                if (!closed.get()) {
+                                    synchronized (stateLock) {
+                                        if (!closed.get() && controlChannel == null) {
+                                            controlChannel = channel;
+                                            accepted = true;
+                                        }
+                                    }
+                                    if (accepted) {
+                                        channel.registerObserver(controlObserver());
+                                        state = channel.state();
+                                    }
+                                }
+                            } catch (RuntimeException error) {
+                                synchronized (stateLock) {
+                                    if (controlChannel == channel) {
+                                        controlChannel = null;
+                                    }
+                                }
+                                accepted = false;
+                                notifyError(error);
+                            } finally {
+                                peerLock.readLock().unlock();
+                            }
+                            if (!accepted) {
+                                disposeChannelQuietly(channel);
+                                return;
+                            }
+                            notifyState("control-channel:" + state);
                         }
-                        if (previous != null && previous != channel) {
-                            try { previous.unregisterObserver(); previous.close(); previous.dispose(); } catch (Exception ignored) {}
+
+                        @Override public void onSignalingChange(
+                                PeerConnection.SignalingState state) {}
+
+                        @Override public void onIceConnectionChange(
+                                PeerConnection.IceConnectionState state) {
+                            if (!closed.get()) {
+                                notifyState("ice:" + state);
+                            }
                         }
-                        channel.registerObserver(controlObserver());
-                        listener.onState("control-channel:" + channel.state());
-                    }
 
-                    @Override public void onSignalingChange(
-                            PeerConnection.SignalingState state) {}
+                        @Override public void onIceConnectionReceivingChange(
+                                boolean receiving) {}
 
-                    @Override public void onIceConnectionChange(
-                            PeerConnection.IceConnectionState state) {
-                        listener.onState("ice:" + state);
-                    }
+                        @Override public void onIceGatheringChange(
+                                PeerConnection.IceGatheringState state) {}
 
-                    @Override public void onIceConnectionReceivingChange(
-                            boolean receiving) {}
-
-                    @Override public void onIceGatheringChange(
-                            PeerConnection.IceGatheringState state) {}
-
-                    @Override public void onConnectionChange(
-                            PeerConnection.PeerConnectionState state) {
-                        listener.onState("peer:" + state);
-                    }
-
-                    @Override public void onStandardizedIceConnectionChange(
-                            PeerConnection.IceConnectionState state) {}
-
-                    @Override public void onRenegotiationNeeded() {}
-
-                    @Override public void onTrack(RtpTransceiver transceiver) {
-                        RtpReceiver receiver = transceiver.getReceiver();
-                        if (receiver == null) return;
-                        org.webrtc.MediaStreamTrack track = receiver.track();
-                        if (track instanceof VideoTrack) {
-                            listener.onRemoteVideo((VideoTrack) track);
-                        } else if (track instanceof AudioTrack) {
-                            remoteAudioTrack = (AudioTrack) track;
-                            listener.onState("audio:connected");
+                        @Override public void onConnectionChange(
+                                PeerConnection.PeerConnectionState state) {
+                            if (!closed.get()) {
+                                notifyState("peer:" + state);
+                            }
                         }
-                    }
 
-                    @Override public void onIceCandidatesRemoved(
-                            IceCandidate[] candidates) {}
-                });
+                        @Override public void onStandardizedIceConnectionChange(
+                                PeerConnection.IceConnectionState state) {}
 
-        if (peer == null) {
-            factory.dispose();
-            eglBase.release();
-            throw new IllegalStateException("Unable to create WebRTC peer connection");
+                        @Override public void onRenegotiationNeeded() {}
+
+                        @Override public void onTrack(RtpTransceiver transceiver) {
+                            if (closed.get() || transceiver == null) return;
+                            RtpReceiver receiver = transceiver.getReceiver();
+                            if (receiver == null) return;
+                            org.webrtc.MediaStreamTrack track = receiver.track();
+                            if (track instanceof VideoTrack) {
+                                if (!closed.get()) {
+                                    listener.onRemoteVideo((VideoTrack) track);
+                                }
+                            } else if (track instanceof AudioTrack) {
+                                synchronized (stateLock) {
+                                    if (closed.get()) return;
+                                    remoteAudioTrack = (AudioTrack) track;
+                                }
+                                notifyState("audio:connected");
+                            }
+                        }
+
+                        @Override public void onIceCandidatesRemoved(
+                                IceCandidate[] candidates) {}
+                    });
+
+            if (createdPeer == null) {
+                throw new IllegalStateException("Unable to create WebRTC peer connection");
+            }
+            this.eglBase = createdEgl;
+            this.factory = createdFactory;
+            this.peer = createdPeer;
+        } catch (RuntimeException error) {
+            if (createdFactory != null) {
+                try { createdFactory.dispose(); } catch (Exception ignored) {}
+            }
+            if (createdEgl != null) {
+                try { createdEgl.release(); } catch (Exception ignored) {}
+            }
+            throw error;
+        }
+    }
+
+    private void notifyState(String state) {
+        if (!closed.get()) {
+            listener.onState(state);
+        }
+    }
+
+    private void notifyError(Exception error) {
+        if (!closed.get()) {
+            listener.onError(error);
         }
     }
 
@@ -216,19 +298,28 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
             }
 
             @Override public void onMessage(DataChannel.Buffer buffer) {
+                if (closed.get()) return;
                 try {
                     if (buffer == null || buffer.binary || buffer.data == null) return;
                     if (buffer.data.remaining() > 8192) {
-                        listener.onError(new IllegalArgumentException("Incoming control message too large"));
+                        notifyError(new IllegalArgumentException("Incoming control message too large"));
                         return;
                     }
-                    java.nio.ByteBuffer data = buffer.data;
+                    ByteBuffer data = buffer.data;
                     byte[] bytes = new byte[data.remaining()];
                     data.get(bytes);
-                    listener.onDataMessage(
-                            new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
+                    String text = StandardCharsets.UTF_8.newDecoder()
+                            .onMalformedInput(CodingErrorAction.REPORT)
+                            .onUnmappableCharacter(CodingErrorAction.REPORT)
+                            .decode(ByteBuffer.wrap(bytes))
+                            .toString();
+                    if (!closed.get()) {
+                        listener.onDataMessage(text);
+                    }
+                } catch (CharacterCodingException badUtf8) {
+                    notifyError(new IllegalArgumentException("Invalid UTF-8 in control message", badUtf8));
                 } catch (Exception e) {
-                    listener.onError(e);
+                    notifyError(e);
                 }
             }
         };
@@ -238,157 +329,323 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
         return eglBase.getEglBaseContext();
     }
 
-    public synchronized void addMicrophone() {
-        if (closed.get() || audioTrack != null) return;
-        MediaConstraints constraints = new MediaConstraints();
-        audioSource = factory.createAudioSource(constraints);
-        audioTrack = factory.createAudioTrack("mic", audioSource);
-        peer.addTrack(audioTrack);
+    public void addMicrophone() {
+        peerLock.readLock().lock();
+        try {
+            synchronized (stateLock) {
+                if (closed.get() || audioTrack != null) return;
+                MediaConstraints constraints = new MediaConstraints();
+                AudioSource source = factory.createAudioSource(constraints);
+                AudioTrack track = null;
+                try {
+                    track = factory.createAudioTrack("mic", source);
+                    if (ownerPaused || remotePaused) {
+                        track.setEnabled(false);
+                    }
+                    peer.addTrack(track);
+                    audioSource = source;
+                    audioTrack = track;
+                } catch (RuntimeException error) {
+                    if (track != null) {
+                        try { track.dispose(); } catch (Exception ignored) {}
+                    }
+                    if (source != null) {
+                        try { source.dispose(); } catch (Exception ignored) {}
+                    }
+                    throw error;
+                }
+            }
+        } finally {
+            peerLock.readLock().unlock();
+        }
     }
 
-    public synchronized void startScreen(Intent projectionData,
-                                          int width,
-                                          int height,
-                                          int fps) {
-        if (closed.get() || screenCapturer != null || cameraCapturer != null) return;
+    public void startScreen(Intent projectionData,
+                            int width,
+                            int height,
+                            int fps) {
         if (projectionData == null) throw new IllegalArgumentException("projectionData");
+        peerLock.readLock().lock();
+        try {
+            VideoSource source = null;
+            SurfaceTextureHelper helper = null;
+            org.webrtc.VideoCapturer capturer = null;
+            VideoTrack track = null;
+            synchronized (stateLock) {
+                if (closed.get() || screenCapturer != null || cameraCapturer != null) return;
+            }
+            try {
+                source = factory.createVideoSource(true);
+                helper = SurfaceTextureHelper.create(
+                        "BCL-screen-capture",
+                        eglBase.getEglBaseContext());
+                capturer = new org.webrtc.ScreenCapturerAndroid(
+                        projectionData,
+                        new android.media.projection.MediaProjection.Callback() {
+                            @Override public void onStop() {
+                                releaseScreenCaptureAfterProjectionStop();
+                                notifyState("mediaProjection:stopped");
+                            }
+                        });
+                capturer.initialize(helper, context, source.getCapturerObserver());
+                capturer.startCapture(width, height, fps);
 
-        videoSource = factory.createVideoSource(true);
-        surfaceTextureHelper = SurfaceTextureHelper.create(
-                "BCL-screen-capture",
-                eglBase.getEglBaseContext());
-
-        screenCapturer = new org.webrtc.ScreenCapturerAndroid(
-                projectionData,
-                new android.media.projection.MediaProjection.Callback() {
-                    @Override public void onStop() {
-                        releaseScreenCaptureAfterProjectionStop();
-                        listener.onState("mediaProjection:stopped");
+                synchronized (stateLock) {
+                    if (closed.get() || screenCapturer != null || cameraCapturer != null) {
+                        throw new IllegalStateException("RTC engine closed or capturer already active");
                     }
-                });
-
-        screenCapturer.initialize(
-                surfaceTextureHelper,
-                context,
-                videoSource.getCapturerObserver());
-        screenCapturer.startCapture(width, height, fps);
-
-        videoTrack = factory.createVideoTrack("screen", videoSource);
-        peer.addTrack(videoTrack);
+                    track = factory.createVideoTrack("screen", source);
+                    if (ownerPaused || remotePaused) {
+                        track.setEnabled(false);
+                    }
+                    peer.addTrack(track);
+                    videoSource = source;
+                    surfaceTextureHelper = helper;
+                    screenCapturer = capturer;
+                    videoTrack = track;
+                }
+            } catch (RuntimeException error) {
+                if (capturer != null) {
+                    try { capturer.stopCapture(); } catch (Exception ignored) {}
+                    try { capturer.dispose(); } catch (Exception ignored) {}
+                }
+                if (track != null) {
+                    try { track.dispose(); } catch (Exception ignored) {}
+                }
+                if (source != null) {
+                    try { source.dispose(); } catch (Exception ignored) {}
+                }
+                if (helper != null) {
+                    try { helper.dispose(); } catch (Exception ignored) {}
+                }
+                throw error;
+            }
+        } finally {
+            peerLock.readLock().unlock();
+        }
     }
 
     /**
      * Start WebRTC camera capture (rear or front) after runtime CAMERA permission is granted.
      * Mutually exclusive with screen capture on the single outgoing video track.
      */
-    public synchronized void startCamera(boolean preferBack, int width, int height, int fps) {
-        if (closed.get() || cameraCapturer != null || screenCapturer != null) return;
-        Camera2Enumerator enumerator = new Camera2Enumerator(context);
-        String chosen = null;
-        for (String name : enumerator.getDeviceNames()) {
-            if (preferBack && enumerator.isBackFacing(name)) {
-                chosen = name;
-                break;
+    public void startCamera(boolean preferBack, int width, int height, int fps) {
+        peerLock.readLock().lock();
+        try {
+            synchronized (stateLock) {
+                if (closed.get() || cameraCapturer != null || screenCapturer != null) return;
             }
-            if (!preferBack && enumerator.isFrontFacing(name)) {
-                chosen = name;
-                break;
+            Camera2Enumerator enumerator = new Camera2Enumerator(context);
+            String chosen = null;
+            String[] devices = enumerator.getDeviceNames();
+            for (String name : devices) {
+                if (preferBack && enumerator.isBackFacing(name)) {
+                    chosen = name;
+                    break;
+                }
+                if (!preferBack && enumerator.isFrontFacing(name)) {
+                    chosen = name;
+                    break;
+                }
             }
-        }
-        if (chosen == null && enumerator.getDeviceNames().length > 0) {
-            chosen = enumerator.getDeviceNames()[0];
-        }
-        if (chosen == null) {
-            throw new IllegalStateException("No compatible Camera2 device found");
-        }
-        CameraVideoCapturer capturer = enumerator.createCapturer(chosen, null);
-        if (capturer == null) {
-            throw new IllegalStateException("Could not create camera capturer");
-        }
+            if (chosen == null && devices.length > 0) {
+                chosen = devices[0];
+            }
+            if (chosen == null) {
+                throw new IllegalStateException("No compatible Camera2 device found");
+            }
+            CameraVideoCapturer capturer = enumerator.createCapturer(chosen, null);
+            if (capturer == null) {
+                throw new IllegalStateException("Could not create camera capturer");
+            }
 
-        videoSource = factory.createVideoSource(false);
-        surfaceTextureHelper = SurfaceTextureHelper.create(
-                "BCL-camera-capture",
-                eglBase.getEglBaseContext());
-        capturer.initialize(surfaceTextureHelper, context, videoSource.getCapturerObserver());
-        capturer.startCapture(width, height, fps);
-        cameraCapturer = capturer;
+            VideoSource source = null;
+            SurfaceTextureHelper helper = null;
+            VideoTrack track = null;
+            try {
+                source = factory.createVideoSource(false);
+                helper = SurfaceTextureHelper.create(
+                        "BCL-camera-capture",
+                        eglBase.getEglBaseContext());
+                capturer.initialize(helper, context, source.getCapturerObserver());
+                capturer.startCapture(width, height, fps);
 
-        videoTrack = factory.createVideoTrack("camera", videoSource);
-        peer.addTrack(videoTrack);
+                synchronized (stateLock) {
+                    if (closed.get() || cameraCapturer != null || screenCapturer != null) {
+                        throw new IllegalStateException("RTC engine closed or capturer already active");
+                    }
+                    track = factory.createVideoTrack("camera", source);
+                    if (ownerPaused || remotePaused) {
+                        track.setEnabled(false);
+                    }
+                    peer.addTrack(track);
+                    videoSource = source;
+                    surfaceTextureHelper = helper;
+                    cameraCapturer = capturer;
+                    videoTrack = track;
+                }
+            } catch (RuntimeException error) {
+                try { capturer.stopCapture(); } catch (Exception ignored) {}
+                try { capturer.dispose(); } catch (Exception ignored) {}
+                if (track != null) {
+                    try { track.dispose(); } catch (Exception ignored) {}
+                }
+                if (source != null) {
+                    try { source.dispose(); } catch (Exception ignored) {}
+                }
+                if (helper != null) {
+                    try { helper.dispose(); } catch (Exception ignored) {}
+                }
+                throw error;
+            }
+        } finally {
+            peerLock.readLock().unlock();
+        }
     }
 
-    public synchronized void switchCamera() {
-        if (!closed.get() && cameraCapturer != null) {
-            cameraCapturer.switchCamera(null);
+    public void switchCamera() {
+        CameraVideoCapturer capturer;
+        synchronized (stateLock) {
+            if (closed.get()) return;
+            capturer = cameraCapturer;
+        }
+        if (capturer != null) {
+            capturer.switchCamera(null);
         }
     }
 
-    /** Privacy pause: immediately disables/enables outgoing video and microphone tracks. */
-    public synchronized void setOutgoingPaused(boolean paused) {
-        if (closed.get()) return;
-        if (videoTrack != null) videoTrack.setEnabled(!paused);
-        if (audioTrack != null) audioTrack.setEnabled(!paused);
-        listener.onState(paused ? "stream:paused" : "stream:resumed");
+    /** Local owner privacy pause: immediately disables/enables outgoing video and microphone tracks. */
+    public void setOutgoingPaused(boolean paused) {
+        applyPauseState(paused, true);
+    }
+
+    /** Remote pause request: cannot clear an active local owner pause. */
+    public void setRemotePaused(boolean paused) {
+        applyPauseState(paused, false);
+    }
+
+    private void applyPauseState(boolean paused, boolean byOwner) {
+        boolean effective;
+        synchronized (stateLock) {
+            if (closed.get()) return;
+            if (byOwner) {
+                ownerPaused = paused;
+                if (!paused) {
+                    remotePaused = false;
+                }
+            } else {
+                remotePaused = paused;
+            }
+            effective = ownerPaused || remotePaused;
+            if (videoTrack != null) videoTrack.setEnabled(!effective);
+            if (audioTrack != null) audioTrack.setEnabled(!effective);
+        }
+        notifyState(effective ? "stream:paused" : "stream:resumed");
     }
 
     /** Local viewer Ear/Mute toggle for incoming remote microphone audio. */
-    public synchronized void setRemoteAudioEnabled(boolean enabled) {
-        if (closed.get() || remoteAudioTrack == null) return;
-        remoteAudioTrack.setEnabled(enabled);
-        listener.onState(enabled ? "audio:unmuted" : "audio:muted");
+    public void setRemoteAudioEnabled(boolean enabled) {
+        AudioTrack track;
+        synchronized (stateLock) {
+            if (closed.get() || remoteAudioTrack == null) return;
+            track = remoteAudioTrack;
+            track.setEnabled(enabled);
+        }
+        notifyState(enabled ? "audio:unmuted" : "audio:muted");
     }
 
     /** Adjust outgoing capture resolution/fps when supported by the active capturer. */
-    public synchronized void applyCaptureQuality(int width, int height, int fps) {
-        if (closed.get()) return;
+    public void applyCaptureQuality(int width, int height, int fps) {
+        org.webrtc.VideoCapturer active;
+        synchronized (stateLock) {
+            if (closed.get()) return;
+            active = cameraCapturer != null ? cameraCapturer : screenCapturer;
+        }
+        if (active == null) return;
         int w = Math.max(320, Math.min(1920, width));
         int h = Math.max(240, Math.min(1080, height));
         int f = Math.max(10, Math.min(30, fps));
         try {
-            if (cameraCapturer != null) cameraCapturer.changeCaptureFormat(w, h, f);
-            else if (screenCapturer != null) screenCapturer.changeCaptureFormat(w, h, f);
-            listener.onState("quality:" + w + "x" + h + "@" + f);
+            active.changeCaptureFormat(w, h, f);
+            notifyState("quality:" + w + "x" + h + "@" + f);
         } catch (Exception error) {
-            listener.onError(error);
+            notifyError(error);
         }
     }
 
-    public synchronized void createControlChannel() {
-        if (closed.get() || controlChannel != null) return;
-        DataChannel.Init init = new DataChannel.Init();
-        init.ordered = true;
-        controlChannel = peer.createDataChannel("control", init);
-        controlChannel.registerObserver(controlObserver());
-        listener.onState("control-channel:" + controlChannel.state());
+    public void createControlChannel() {
+        DataChannel.State state = null;
+        peerLock.readLock().lock();
+        try {
+            if (closed.get()) return;
+            synchronized (stateLock) {
+                if (closed.get() || controlChannel != null) return;
+            }
+            DataChannel.Init init = new DataChannel.Init();
+            init.ordered = true;
+            DataChannel created = peer.createDataChannel("control", init);
+            if (created == null) {
+                throw new IllegalStateException("WebRTC returned null control DataChannel");
+            }
+            synchronized (stateLock) {
+                if (closed.get() || controlChannel != null) {
+                    disposeChannelQuietly(created);
+                    return;
+                }
+                controlChannel = created;
+            }
+            created.registerObserver(controlObserver());
+            state = created.state();
+        } finally {
+            peerLock.readLock().unlock();
+        }
+        notifyState("control-channel:" + state);
     }
 
-    public synchronized void sendControl(String message) {
+    public void sendControl(String message) {
         if (closed.get() || message == null) return;
         if (message.length() > 8192) {
             throw new IllegalArgumentException("Control message too large");
         }
-        byte[] bytes = message.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] bytes = message.getBytes(StandardCharsets.UTF_8);
         if (bytes.length > 8192) {
             throw new IllegalArgumentException("Control message too large");
         }
 
-        if (controlChannel == null
-                || controlChannel.state() != DataChannel.State.OPEN
-                || !pendingControl.isEmpty()) {
-            enqueuePendingControl(message);
-            flushPendingControl();
-            return;
-        }
-
-        if (!controlChannel.send(
-                new DataChannel.Buffer(
-                        java.nio.ByteBuffer.wrap(bytes), false))) {
-            enqueuePendingControl(message);
+        peerLock.readLock().lock();
+        try {
+            if (closed.get()) return;
+            synchronized (controlSendLock) {
+                DataChannel ch;
+                boolean queueInstead;
+                synchronized (stateLock) {
+                    if (closed.get()) return;
+                    ch = controlChannel;
+                    queueInstead = ch == null
+                            || ch.state() != DataChannel.State.OPEN
+                            || !pendingControl.isEmpty();
+                    if (queueInstead) {
+                        enqueuePendingControlLocked(message);
+                    }
+                }
+                if (queueInstead) {
+                    flushPendingControlLocked();
+                    return;
+                }
+                if (!ch.send(new DataChannel.Buffer(ByteBuffer.wrap(bytes), false))) {
+                    synchronized (stateLock) {
+                        if (!closed.get()) {
+                            enqueuePendingControlLocked(message);
+                        }
+                    }
+                }
+            }
+        } finally {
+            peerLock.readLock().unlock();
         }
     }
 
-    private void enqueuePendingControl(String message) {
+    private void enqueuePendingControlLocked(String message) {
         if (pendingControl.size() >= MAX_PENDING_CONTROL) {
             throw new IllegalStateException(
                     "RTC control queue is full; command was not queued");
@@ -396,117 +653,166 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
         pendingControl.addLast(message);
     }
 
-    private synchronized void flushPendingControl() {
-        if (closed.get()
-                || controlChannel == null
-                || controlChannel.state() != DataChannel.State.OPEN) return;
-
-        while (!pendingControl.isEmpty()) {
-            String message = pendingControl.peekFirst();
-            byte[] bytes = message.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-            if (!controlChannel.send(
-                    new DataChannel.Buffer(
-                            java.nio.ByteBuffer.wrap(bytes), false))) {
-                return;
+    private void flushPendingControl() {
+        peerLock.readLock().lock();
+        try {
+            if (closed.get()) return;
+            synchronized (controlSendLock) {
+                flushPendingControlLocked();
             }
-            pendingControl.removeFirst();
+        } finally {
+            peerLock.readLock().unlock();
         }
     }
 
-    public synchronized void createOffer() {
-        if (closed.get()) return;
-        peer.createOffer(new SdpObserverAdapter() {
+    private void flushPendingControlLocked() {
+        while (true) {
+            DataChannel ch;
+            String message;
+            synchronized (stateLock) {
+                if (closed.get()
+                        || controlChannel == null
+                        || controlChannel.state() != DataChannel.State.OPEN
+                        || pendingControl.isEmpty()) {
+                    return;
+                }
+                ch = controlChannel;
+                message = pendingControl.peekFirst();
+            }
+            byte[] bytes = message.getBytes(StandardCharsets.UTF_8);
+            if (!ch.send(new DataChannel.Buffer(ByteBuffer.wrap(bytes), false))) {
+                return;
+            }
+            synchronized (stateLock) {
+                if (!pendingControl.isEmpty() && message.equals(pendingControl.peekFirst())) {
+                    pendingControl.removeFirst();
+                }
+            }
+        }
+    }
+
+    public void createOffer() {
+        synchronized (stateLock) {
+            if (closed.get()) return;
+            localDescriptionSignaled = false;
+        }
+        withPeerReadLock(() -> peer.createOffer(new SdpObserverAdapter() {
             @Override public void onCreateSuccess(SessionDescription description) {
-                if (closed.get()) return;
-                peer.setLocalDescription(new SdpObserverAdapter() {
+                withPeerReadLock(() -> peer.setLocalDescription(new SdpObserverAdapter() {
                     @Override public void onSetSuccess() {
                         signalLocalDescription(
                                 () -> listener.onLocalOffer(description.description));
                     }
                     @Override public void onSetFailure(String error) {
-                        if (!closed.get()) listener.onError(new IllegalStateException(error));
+                        notifyError(new IllegalStateException(error));
                     }
-                }, description);
+                }, description));
             }
             @Override public void onCreateFailure(String error) {
-                if (!closed.get()) listener.onError(new IllegalStateException(error));
+                notifyError(new IllegalStateException(error));
             }
-        }, new MediaConstraints());
+        }, new MediaConstraints()));
     }
 
-    public synchronized void acceptOffer(String sdp) {
+    public void acceptOffer(String sdp) {
         validateSdp(sdp);
-        if (closed.get()) return;
-        peer.setRemoteDescription(new SdpObserverAdapter() {
+        synchronized (stateLock) {
+            if (closed.get()) return;
+            localDescriptionSignaled = false;
+        }
+        withPeerReadLock(() -> peer.setRemoteDescription(new SdpObserverAdapter() {
             @Override public void onSetSuccess() {
                 if (closed.get()) return;
                 markRemoteDescriptionApplied();
-                peer.createAnswer(new SdpObserverAdapter() {
+                withPeerReadLock(() -> peer.createAnswer(new SdpObserverAdapter() {
                     @Override public void onCreateSuccess(SessionDescription description) {
-                        if (closed.get()) return;
-                        peer.setLocalDescription(new SdpObserverAdapter() {
+                        withPeerReadLock(() -> peer.setLocalDescription(new SdpObserverAdapter() {
                             @Override public void onSetSuccess() {
                                 signalLocalDescription(
                                         () -> listener.onLocalAnswer(description.description));
                             }
                             @Override public void onSetFailure(String error) {
-                                if (!closed.get()) listener.onError(new IllegalStateException(error));
+                                notifyError(new IllegalStateException(error));
                             }
-                        }, description);
+                        }, description));
                     }
                     @Override public void onCreateFailure(String error) {
-                        if (!closed.get()) listener.onError(new IllegalStateException(error));
+                        notifyError(new IllegalStateException(error));
                     }
-                }, new MediaConstraints());
+                }, new MediaConstraints()));
             }
             @Override public void onSetFailure(String error) {
-                if (!closed.get()) listener.onError(new IllegalStateException(error));
+                notifyError(new IllegalStateException(error));
             }
-        }, new SessionDescription(SessionDescription.Type.OFFER, sdp));
+        }, new SessionDescription(SessionDescription.Type.OFFER, sdp)));
     }
 
-    public synchronized void acceptAnswer(String sdp) {
+    public void acceptAnswer(String sdp) {
         validateSdp(sdp);
-        if (closed.get()) return;
-        peer.setRemoteDescription(new SdpObserverAdapter() {
+        withPeerReadLock(() -> peer.setRemoteDescription(new SdpObserverAdapter() {
             @Override public void onSetSuccess() {
                 if (closed.get()) return;
                 markRemoteDescriptionApplied();
-                listener.onState("remote-answer-applied");
+                notifyState("remote-answer-applied");
             }
             @Override public void onSetFailure(String error) {
-                if (!closed.get()) listener.onError(new IllegalStateException(error));
+                notifyError(new IllegalStateException(error));
             }
-        }, new SessionDescription(SessionDescription.Type.ANSWER, sdp));
+        }, new SessionDescription(SessionDescription.Type.ANSWER, sdp)));
     }
 
-    public synchronized void addIce(String sdpMid, int sdpMLineIndex, String candidate) {
+    public void addIce(String sdpMid, int sdpMLineIndex, String candidate) {
         if (closed.get()) return;
         if (sdpMid == null || sdpMid.isEmpty() || sdpMLineIndex < 0) {
             throw new IllegalArgumentException("Invalid ICE candidate media line");
         }
         if (candidate == null
                 || candidate.length() > MAX_ICE_CANDIDATE_BYTES
-                || candidate.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+                || candidate.getBytes(StandardCharsets.UTF_8).length
                         > MAX_ICE_CANDIDATE_BYTES) {
             throw new IllegalArgumentException("Invalid or oversized ICE candidate");
         }
         IceCandidate value = new IceCandidate(sdpMid, sdpMLineIndex, candidate);
-        if (!remoteDescriptionApplied) {
-            pendingRemoteIce.offer(value);
-            return;
+        synchronized (stateLock) {
+            if (closed.get()) return;
+            if (!remoteDescriptionApplied) {
+                pendingRemoteIce.offer(value);
+                return;
+            }
         }
-        if (!peer.addIceCandidate(value)) {
-            listener.onError(new IllegalStateException("WebRTC rejected ICE candidate"));
+        withPeerReadLock(() -> {
+            if (!peer.addIceCandidate(value)) {
+                notifyError(new IllegalStateException("WebRTC rejected ICE candidate"));
+            }
+        });
+    }
+
+    private void withPeerReadLock(Runnable action) {
+        peerLock.readLock().lock();
+        try {
+            if (closed.get()) return;
+            action.run();
+        } catch (IllegalStateException disposed) {
+            if (!closed.get()) {
+                notifyError(disposed);
+            }
+        } finally {
+            peerLock.readLock().unlock();
         }
     }
 
     private void signalLocalDescription(Runnable signalDescription) {
-        synchronized (this) {
+        List<IceCandidate> drained;
+        synchronized (signalEmitLock) {
             if (closed.get()) return;
             signalDescription.run();
-            localDescriptionSignaled = true;
-            for (IceCandidate candidate : pendingLocalIce.drain()) {
+            synchronized (stateLock) {
+                if (closed.get()) return;
+                localDescriptionSignaled = true;
+                drained = pendingLocalIce.drain();
+            }
+            for (IceCandidate candidate : drained) {
+                if (closed.get()) return;
                 emitLocalIceCandidate(candidate);
             }
         }
@@ -516,102 +822,139 @@ public final class LowLatencyRtcEngine implements AutoCloseable {
         String value = candidate == null ? null : candidate.sdp;
         if (value == null
                 || value.length() > MAX_ICE_CANDIDATE_BYTES
-                || value.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+                || value.getBytes(StandardCharsets.UTF_8).length
                         > MAX_ICE_CANDIDATE_BYTES) {
-            listener.onError(new IllegalArgumentException("Invalid local ICE candidate"));
+            notifyError(new IllegalArgumentException("Invalid local ICE candidate"));
             return;
         }
-        listener.onIceCandidate(candidate);
+        if (!closed.get()) {
+            listener.onIceCandidate(candidate);
+        }
     }
 
     private void markRemoteDescriptionApplied() {
-        synchronized (this) {
+        List<IceCandidate> drained;
+        synchronized (stateLock) {
             if (closed.get()) return;
             remoteDescriptionApplied = true;
-            for (IceCandidate candidate : pendingRemoteIce.drain()) {
+            drained = pendingRemoteIce.drain();
+        }
+        withPeerReadLock(() -> {
+            for (IceCandidate candidate : drained) {
+                if (closed.get()) return;
                 if (!peer.addIceCandidate(candidate)) {
-                    listener.onError(new IllegalStateException(
+                    notifyError(new IllegalStateException(
                             "WebRTC rejected queued ICE candidate"));
                 }
             }
-        }
+        });
     }
 
     private static void validateSdp(String sdp) {
         if (sdp == null
                 || !sdp.startsWith("v=0")
                 || sdp.length() > MAX_SDP_BYTES
-                || sdp.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_SDP_BYTES) {
+                || sdp.getBytes(StandardCharsets.UTF_8).length > MAX_SDP_BYTES) {
             throw new IllegalArgumentException("Invalid or oversized SDP");
         }
     }
 
-    private synchronized void releaseScreenCaptureAfterProjectionStop() {
-        if (closed.get()) return;
-        if (screenCapturer != null) {
-            try { screenCapturer.stopCapture(); } catch (Exception ignored) {}
-            try { screenCapturer.dispose(); } catch (Exception ignored) {}
+    private static void disposeChannelQuietly(DataChannel channel) {
+        if (channel == null) return;
+        try { channel.unregisterObserver(); } catch (Exception ignored) {}
+        try { channel.close(); } catch (Exception ignored) {}
+        try { channel.dispose(); } catch (Exception ignored) {}
+    }
+
+    private void releaseScreenCaptureAfterProjectionStop() {
+        org.webrtc.VideoCapturer capturerToStop;
+        SurfaceTextureHelper helperToDispose;
+        synchronized (stateLock) {
+            if (closed.get()) return;
+            // Only release the capturer and texture helper here; keep videoTrack/videoSource alive
+            // until close() disposes peer so active RtpSender never references a disposed track.
+            capturerToStop = screenCapturer;
             screenCapturer = null;
-        }
-        if (videoTrack != null) {
-            try { videoTrack.dispose(); } catch (Exception ignored) {}
-            videoTrack = null;
-        }
-        if (videoSource != null) {
-            try { videoSource.dispose(); } catch (Exception ignored) {}
-            videoSource = null;
-        }
-        if (surfaceTextureHelper != null) {
-            try { surfaceTextureHelper.dispose(); } catch (Exception ignored) {}
+            helperToDispose = surfaceTextureHelper;
             surfaceTextureHelper = null;
+        }
+        if (capturerToStop != null) {
+            try { capturerToStop.stopCapture(); } catch (Exception ignored) {}
+            try { capturerToStop.dispose(); } catch (Exception ignored) {}
+        }
+        if (helperToDispose != null) {
+            try { helperToDispose.dispose(); } catch (Exception ignored) {}
         }
     }
 
-    @Override public synchronized void close() {
-        if (!closed.compareAndSet(false, true)) return;
-        if (screenCapturer != null) {
-            try { screenCapturer.stopCapture(); } catch (Exception ignored) {}
-            try { screenCapturer.dispose(); } catch (Exception ignored) {}
-            screenCapturer = null;
+    @Override public void close() {
+        org.webrtc.VideoCapturer localScreen;
+        CameraVideoCapturer localCamera;
+        DataChannel localControl;
+        VideoTrack localVideoTrack;
+        AudioTrack localAudioTrack;
+        VideoSource localVideoSource;
+        AudioSource localAudioSource;
+        SurfaceTextureHelper localHelper;
+
+        // Flip closed under writeLock so no peer.*/controlChannel.* call is active when we snapshot & dispose.
+        peerLock.writeLock().lock();
+        try {
+            if (!closed.compareAndSet(false, true)) return;
+            synchronized (stateLock) {
+                localScreen = screenCapturer;
+                screenCapturer = null;
+                localCamera = cameraCapturer;
+                cameraCapturer = null;
+                localControl = controlChannel;
+                controlChannel = null;
+                remoteAudioTrack = null;
+                localVideoTrack = videoTrack;
+                videoTrack = null;
+                localAudioTrack = audioTrack;
+                audioTrack = null;
+                localVideoSource = videoSource;
+                videoSource = null;
+                localAudioSource = audioSource;
+                audioSource = null;
+                localHelper = surfaceTextureHelper;
+                surfaceTextureHelper = null;
+                pendingControl.clear();
+                pendingLocalIce.clear();
+                pendingRemoteIce.clear();
+            }
+        } finally {
+            peerLock.writeLock().unlock();
         }
-        if (cameraCapturer != null) {
-            try { cameraCapturer.stopCapture(); } catch (Exception ignored) {}
-            try { cameraCapturer.dispose(); } catch (Exception ignored) {}
-            cameraCapturer = null;
+
+        // Perform all blocking native stop/dispose operations outside every Java monitor.
+        if (localScreen != null) {
+            try { localScreen.stopCapture(); } catch (Exception ignored) {}
+            try { localScreen.dispose(); } catch (Exception ignored) {}
         }
-        pendingControl.clear();
-        pendingLocalIce.clear();
-        pendingRemoteIce.clear();
-        if (controlChannel != null) {
-            try { controlChannel.unregisterObserver(); } catch (Exception ignored) {}
-            try { controlChannel.close(); } catch (Exception ignored) {}
-            try { controlChannel.dispose(); } catch (Exception ignored) {}
-            controlChannel = null;
+        if (localCamera != null) {
+            try { localCamera.stopCapture(); } catch (Exception ignored) {}
+            try { localCamera.dispose(); } catch (Exception ignored) {}
         }
-        remoteAudioTrack = null;
+        disposeChannelQuietly(localControl);
         if (peer != null) {
             try { peer.close(); } catch (Exception ignored) {}
             try { peer.dispose(); } catch (Exception ignored) {}
         }
-        if (videoTrack != null) {
-            try { videoTrack.dispose(); } catch (Exception ignored) {}
-            videoTrack = null;
+        if (localVideoTrack != null) {
+            try { localVideoTrack.dispose(); } catch (Exception ignored) {}
         }
-        if (audioTrack != null) {
-            try { audioTrack.dispose(); } catch (Exception ignored) {}
-            audioTrack = null;
+        if (localAudioTrack != null) {
+            try { localAudioTrack.dispose(); } catch (Exception ignored) {}
         }
-        if (videoSource != null) {
-            try { videoSource.dispose(); } catch (Exception ignored) {}
-            videoSource = null;
+        if (localVideoSource != null) {
+            try { localVideoSource.dispose(); } catch (Exception ignored) {}
         }
-        if (audioSource != null) {
-            try { audioSource.dispose(); } catch (Exception ignored) {}
-            audioSource = null;
+        if (localAudioSource != null) {
+            try { localAudioSource.dispose(); } catch (Exception ignored) {}
         }
-        if (surfaceTextureHelper != null) {
-            try { surfaceTextureHelper.dispose(); } catch (Exception ignored) {}
-            surfaceTextureHelper = null;
+        if (localHelper != null) {
+            try { localHelper.dispose(); } catch (Exception ignored) {}
         }
         if (factory != null) {
             try { factory.dispose(); } catch (Exception ignored) {}

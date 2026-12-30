@@ -327,19 +327,19 @@ pub fn spectral_high_freq_ratio(samples: &[f64]) -> f64 {
     }
 }
 
-/// Optimal in-flight chunk window using Little's Law / Bandwidth-Delay Product:
-/// `W = ceil((throughput_Bps * rtt_sec) / chunk_bytes)`, clamped to `[min_w, max_w]`.
-/// Overflow of finite positive inputs saturates to `max_w` (not `min_w`).
-pub fn optimal_inflight_window(
+/// Optimal in-flight chunk window accepting `f64` chunk size so 32-bit targets (e.g. `armeabi-v7a`)
+/// never truncate chunk sizes > 4 GiB and `max_window` near `usize::MAX` cannot wrap on cast.
+pub fn optimal_inflight_window_f64(
     throughput_bytes_per_sec: f64,
     rtt_ms: f64,
-    chunk_bytes: usize,
+    chunk_bytes: f64,
     min_window: usize,
     max_window: usize,
 ) -> usize {
     let min_w = min_window.max(1);
     let max_w = max_window.max(min_w);
-    if chunk_bytes == 0
+    if !chunk_bytes.is_finite()
+        || chunk_bytes <= 0.0
         || !throughput_bytes_per_sec.is_finite()
         || !rtt_ms.is_finite()
         || throughput_bytes_per_sec <= 0.0
@@ -351,17 +351,36 @@ pub fn optimal_inflight_window(
     if !bdp_bytes.is_finite() {
         return max_w;
     }
-    let raw = (bdp_bytes / chunk_bytes as f64).ceil();
+    let raw = (bdp_bytes / chunk_bytes).ceil();
     if !raw.is_finite() {
         return max_w;
     }
-    if raw < min_w as f64 {
+    if raw <= min_w as f64 {
         min_w
-    } else if raw > max_w as f64 {
+    } else if raw >= max_w as f64 {
         max_w
     } else {
         raw as usize
     }
+}
+
+/// Optimal in-flight chunk window using Little's Law / Bandwidth-Delay Product:
+/// `W = ceil((throughput_Bps * rtt_sec) / chunk_bytes)`, clamped to `[min_w, max_w]`.
+/// Overflow of finite positive inputs saturates to `max_w` (not `min_w`).
+pub fn optimal_inflight_window(
+    throughput_bytes_per_sec: f64,
+    rtt_ms: f64,
+    chunk_bytes: usize,
+    min_window: usize,
+    max_window: usize,
+) -> usize {
+    optimal_inflight_window_f64(
+        throughput_bytes_per_sec,
+        rtt_ms,
+        chunk_bytes as f64,
+        min_window,
+        max_window,
+    )
 }
 
 /// 2-state constant-velocity Kalman filter `(position, velocity)` using the

@@ -71,6 +71,10 @@ public final class RingPhoneCapability implements Capability {
             throw new IllegalArgumentException("Unsupported ring operation: " + op);
         }
 
+        if (ringing && (activeRingtone == null || !activeRingtone.isPlaying())) {
+            ringing = false;
+        }
+
         return new Frame(
                 Protocol.VERSION,
                 Protocol.RESULT,

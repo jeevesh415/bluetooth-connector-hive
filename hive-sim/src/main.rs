@@ -24,11 +24,20 @@ fn main() -> std::io::Result<()> {
     let mut export_dir: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--export-dir" && i + 1 < args.len() {
-            export_dir = Some(PathBuf::from(&args[i + 1]));
+        if args[i] == "--export-dir" {
+            let Some(val) = args.get(i + 1) else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "missing value for --export-dir",
+                ));
+            };
+            export_dir = Some(PathBuf::from(val));
             i += 2;
         } else {
-            i += 1;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unknown argument: {}", args[i]),
+            ));
         }
     }
 
