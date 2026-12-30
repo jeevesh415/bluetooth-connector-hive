@@ -108,7 +108,7 @@ public final class PairingStore {
         }
         byte[] secret = incoming.secret;
         String existingSecret = existing.optString("secret", "");
-        if ((secret == null || secret.length != 32) && existingSecret.length() == 64) {
+        if (existingSecret.length() == 64) {
             secret = InternetCrypto.unhex(existingSecret);
         }
         return new Peer(

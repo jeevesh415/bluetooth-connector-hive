@@ -4,7 +4,7 @@ use crate::crypto::ct_eq_32;
 
 pub const MAX_FAILED_ATTEMPTS: u32 = 5;
 pub const LOCKOUT_SECONDS: u64 = 30;
-pub const MIN_CODE_LEN: usize = 4;
+pub const MIN_CODE_LEN: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -169,24 +169,24 @@ mod tests {
     fn unlock_lock_and_rotation_check_unicode_char_count() {
         let mut gate = ControllerGate::new(b"salt-1".to_vec());
         assert_eq!(gate.set_code("😀😀"), Err(AccessError::CodeTooShort(2)));
-        gate.set_code("8462").unwrap();
-        gate.unlock("8462", 10).unwrap();
+        gate.set_code("8462hive").unwrap();
+        gate.unlock("8462hive", 10).unwrap();
         assert!(gate.is_controller());
         gate.lock();
         assert_eq!(gate.role(), Role::Node);
-        gate.rotate_code(b"salt-2".to_vec(), "4920").unwrap();
+        gate.rotate_code(b"salt-2".to_vec(), "4920hive").unwrap();
         assert!(matches!(
-            gate.unlock("8462", 20),
+            gate.unlock("8462hive", 20),
             Err(AccessError::InvalidCode { remaining_attempts: 4 })
         ));
-        gate.unlock("4920", 21).unwrap();
+        gate.unlock("4920hive", 21).unwrap();
         assert!(gate.is_controller());
     }
 
     #[test]
     fn lockout_saturates_near_u64_max() {
         let mut gate = ControllerGate::new(b"lock-salt".to_vec());
-        gate.set_code("5073").unwrap();
+        gate.set_code("5073hive").unwrap();
         for _ in 0..(MAX_FAILED_ATTEMPTS - 1) {
             let _ = gate.unlock("0000", u64::MAX - 5);
         }

@@ -826,6 +826,10 @@ public final class ConnectionService extends Service {
                     }
                 }
                 irohEndpointId = started;
+                if (com.jeevesh415.blutoothconnector.hive.HiveMembership.isEnrolled(this)) {
+                    com.jeevesh415.blutoothconnector.internet.HiveNetBridge.hiveSetPublic(
+                            com.jeevesh415.blutoothconnector.hive.HiveMembership.publicKeyHex(this));
+                }
                 internetStatus = "Internet ready • iroh " + started;
                 startIrohSessionPump(manager);
             } else if (started != null) {
@@ -1023,6 +1027,15 @@ public final class ConnectionService extends Service {
                 handlePairInternet(session, frame);
                 return;
             }
+            if (Protocol.HIVE_CHALLENGE.equals(frame.type)
+                    || Protocol.HIVE_PROOF.equals(frame.type)
+                    || Protocol.HIVE_ENROLL.equals(frame.type)) {
+                if (!session.authenticated) {
+                    throw new SecurityException("Hive frames require an authenticated session");
+                }
+                handleHiveFrame(session, frame);
+                return;
+            }
 
             if (!session.authenticated) {
                 throw new SecurityException("Session is not authenticated");
@@ -1058,6 +1071,9 @@ public final class ConnectionService extends Service {
             }
 
             if (Protocol.RTC_CAMERA_START.equals(frame.type)) {
+                if (com.jeevesh415.blutoothconnector.hive.HiveMembership.isEnrolled(this) && !session.hiveProved) {
+                    throw new SecurityException("Controller proof of the hive code is required");
+                }
                 if (!RemoteControlAuthorization.isAuthorized(this, session.address())) {
                     throw new SecurityException("Peer is not authorized for remote camera access");
                 }
@@ -1070,6 +1086,9 @@ public final class ConnectionService extends Service {
             }
 
             if (Protocol.RTC_AUDIO_START.equals(frame.type)) {
+                if (com.jeevesh415.blutoothconnector.hive.HiveMembership.isEnrolled(this) && !session.hiveProved) {
+                    throw new SecurityException("Controller proof of the hive code is required");
+                }
                 if (!RemoteControlAuthorization.isAuthorized(this, session.address())) {
                     throw new SecurityException("Peer is not authorized for microphone sharing");
                 }
@@ -1085,6 +1104,9 @@ public final class ConnectionService extends Service {
                     || Protocol.RTC_PAUSE.equals(frame.type)
                     || Protocol.RTC_QUALITY.equals(frame.type)
                     || Protocol.RTC_STOP.equals(frame.type)) {
+                if (com.jeevesh415.blutoothconnector.hive.HiveMembership.isEnrolled(this) && !session.hiveProved) {
+                    throw new SecurityException("Controller proof of the hive code is required");
+                }
                 if ((Protocol.RTC_CONTROL.equals(frame.type)
                         || Protocol.RTC_CAMERA_SWITCH.equals(frame.type)
                         || Protocol.RTC_PAUSE.equals(frame.type)
@@ -1097,6 +1119,10 @@ public final class ConnectionService extends Service {
             }
 
             if (Protocol.COMMAND.equals(frame.type)) {
+                if (com.jeevesh415.blutoothconnector.hive.HiveMembership.isEnrolled(this)
+                        && !session.hiveProved) {
+                    throw new SecurityException("Controller proof of the hive code is required");
+                }
                 if (!runAsync(() -> handleCommand(session, frame))) {
                     throw new IllegalStateException("Service busy; command rejected");
                 }
@@ -1286,6 +1312,81 @@ public final class ConnectionService extends Service {
             session.authenticated = true;
             runAsync(() -> sendCapabilities(session));
             offerInternetPairing(session);
+            offerHiveChallenge(session);
+            offerHiveEnrollment(session);
+        }
+    }
+
+    private void offerHiveChallenge(DeviceSession session) {
+        if (!com.jeevesh415.blutoothconnector.hive.HiveMembership.isEnrolled(this)) return;
+        try {
+            byte[] nonce = com.jeevesh415.blutoothconnector.internet.InternetCrypto.randomBytes(16);
+            session.hiveNonceHex = com.jeevesh415.blutoothconnector.hive.HiveMembership.hex(nonce);
+            session.sendSequenced(
+                    Protocol.VERSION,
+                    Protocol.HIVE_CHALLENGE,
+                    System.currentTimeMillis(),
+                    new JSONObject().put("nonce", session.hiveNonceHex));
+        } catch (Exception ignored) {}
+    }
+
+    private void offerHiveEnrollment(DeviceSession session) {
+        if (!com.jeevesh415.blutoothconnector.hive.ControllerAccessGate.isControllerUnlocked(this)
+                || !com.jeevesh415.blutoothconnector.hive.HiveMembership.hasControllerCode()) {
+            return;
+        }
+        try {
+            String[] parts = com.jeevesh415.blutoothconnector.hive.HiveMembership.enrollPayload(this).split("\\|", -1);
+            if (parts.length < 4) return;
+            session.sendSequenced(
+                    Protocol.VERSION,
+                    Protocol.HIVE_ENROLL,
+                    System.currentTimeMillis(),
+                    new JSONObject()
+                            .put("salt", parts[0])
+                            .put("pub", parts[1])
+                            .put("topic", parts[2])
+                            .put("bootstrap", parts[3]));
+        } catch (Exception ignored) {}
+    }
+
+    private void handleHiveFrame(DeviceSession session, Frame frame) throws Exception {
+        if (Protocol.HIVE_ENROLL.equals(frame.type)) {
+            if (!session.authenticated) {
+                throw new SecurityException("Hive enrollment requires an authenticated session");
+            }
+            throw new SecurityException("Enroll this device by entering the hive code on the device itself");
+        }
+        if (Protocol.HIVE_CHALLENGE.equals(frame.type)) {
+            if (!com.jeevesh415.blutoothconnector.hive.ControllerAccessGate.isControllerUnlocked(this)) return;
+            String nonce = frame.payload.optString("nonce", "");
+            String nodeId = session.address() == null ? "" : session.address();
+            String controllerId = irohEndpointId == null ? "" : irohEndpointId;
+            String signature = com.jeevesh415.blutoothconnector.hive.HiveMembership.signProof(
+                    this, nonce, nodeId, controllerId);
+            if (signature == null || signature.isEmpty() || signature.startsWith("ERR:")) return;
+            session.sendSequenced(
+                    Protocol.VERSION,
+                    Protocol.HIVE_PROOF,
+                    System.currentTimeMillis(),
+                    new JSONObject()
+                            .put("sig", signature)
+                            .put("controller", controllerId)
+                            .put("node", nodeId));
+            return;
+        }
+        if (Protocol.HIVE_PROOF.equals(frame.type)) {
+            String nonce = session.hiveNonceHex == null ? "" : session.hiveNonceHex;
+            String signature = frame.payload.optString("sig", "");
+            String controllerId = frame.payload.optString("controller", "");
+            String nodeId = frame.payload.optString("node", session.address());
+            if (!com.jeevesh415.blutoothconnector.hive.HiveMembership.verifyProof(
+                    this, signature, nonce, nodeId, controllerId)) {
+                throw new SecurityException("Hive controller proof rejected");
+            }
+            session.hiveProved = true;
+            RemoteControlAuthorization.authorize(this, session.address());
+            BulkTransferAuthorization.authorize(this, session.address());
         }
     }
 

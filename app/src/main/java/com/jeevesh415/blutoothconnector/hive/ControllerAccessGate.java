@@ -22,7 +22,7 @@ import javax.crypto.spec.PBEKeySpec;
 public final class ControllerAccessGate {
     public static final int MAX_FAILED_ATTEMPTS = 5;
     public static final long LOCKOUT_MS = 30_000L;
-    public static final int MIN_CODE_LENGTH = 4;
+    public static final int MIN_CODE_LENGTH = 8;
 
     private static final int HASH_VERSION_V2 = 2;
     private static final int HASH_VERSION_V3 = 3;
@@ -67,7 +67,13 @@ public final class ControllerAccessGate {
 
     public static boolean isControllerUnlocked(Context context) {
         synchronized (LOCK) {
-            return prefs(context).getBoolean(KEY_UNLOCKED, false);
+            SharedPreferences p = prefs(context);
+            if (!p.getBoolean(KEY_UNLOCKED, false)) return false;
+            if (!HiveMembership.hasControllerCode()) {
+                p.edit().putBoolean(KEY_UNLOCKED, false).commit();
+                return false;
+            }
+            return true;
         }
     }
 
@@ -76,6 +82,8 @@ public final class ControllerAccessGate {
             if (!prefs(context).edit().putBoolean(KEY_UNLOCKED, false).commit()) {
                 throw new IllegalStateException("Could not persist controller lock state");
             }
+            HiveMembership.forgetCode();
+            HiveNetBridgeClear();
         }
     }
 
@@ -94,7 +102,17 @@ public final class ControllerAccessGate {
             if (configured && !p.getBoolean(KEY_UNLOCKED, false)) {
                 return new Result(false, "Unlock Controller mode with the current code before resetting.");
             }
-            return storeNewCodeLocked(p, code);
+            Result stored = storeNewCodeLocked(p, code);
+            if (stored.success) {
+                String hive = HiveMembership.isEnrolled(context)
+                        ? HiveMembership.joinWithCode(context, code)
+                        : HiveMembership.createHive(context, code);
+                if (hive != null && hive.startsWith("ERR:") && HiveNetBridgeLoaded()) {
+                    return new Result(false, hive.substring(4));
+                }
+                HiveMembership.rememberCode(code);
+            }
+            return stored;
         }
     }
 
@@ -114,7 +132,7 @@ public final class ControllerAccessGate {
             if (!saved) {
                 return new Result(false, "Could not persist access code.");
             }
-            return new Result(true, "Controller access code saved. Phone A mode unlocked.");
+            return new Result(true, "Hive access code saved. Controller mode unlocked.");
         } catch (Exception error) {
             return new Result(false, "Could not save access code: " + error.getMessage());
         }
@@ -136,7 +154,17 @@ public final class ControllerAccessGate {
             String saltB64 = p.getString(KEY_SALT, null);
             String hashB64 = p.getString(KEY_HASH, null);
             if (saltB64 == null || hashB64 == null) {
-                return new Result(false, "No controller access code configured yet.");
+                String joined = HiveMembership.joinWithCode(context, trimUnicode(rawCode));
+                if (joined != null && joined.startsWith("ok")) {
+                    Result stored = storeNewCodeLocked(p, trimUnicode(rawCode));
+                    if (stored.success) {
+                        return new Result(true, "Controller mode unlocked. Hive devices will appear automatically.");
+                    }
+                    return stored;
+                }
+                return new Result(false, joined != null && joined.startsWith("ERR:")
+                        ? joined.substring(4)
+                        : "No hive access code configured yet.");
             }
             String code = trimUnicode(rawCode);
             int version = p.getInt(KEY_HASH_VERSION, 1);
@@ -164,6 +192,12 @@ public final class ControllerAccessGate {
                     if (!editor.commit()) {
                         return new Result(false, "Could not persist unlocked state.");
                     }
+                    String joined = HiveMembership.joinWithCode(context, code);
+                    if (joined != null && joined.startsWith("ERR:") && HiveMembership.isEnrolled(context)) {
+                        p.edit().putBoolean(KEY_UNLOCKED, false).commit();
+                        return new Result(false, joined.substring(4));
+                    }
+                    HiveMembership.rememberCode(code);
                     return new Result(true, "Controller mode unlocked.");
                 }
                 int fails = p.getInt(KEY_FAILS, 0) + 1;
@@ -246,6 +280,14 @@ public final class ControllerAccessGate {
         digest.update((byte) (value >>> 16));
         digest.update((byte) (value >>> 8));
         digest.update((byte) value);
+    }
+
+    private static void HiveNetBridgeClear() {
+        com.jeevesh415.blutoothconnector.internet.HiveNetBridge.hiveClearController();
+    }
+
+    private static boolean HiveNetBridgeLoaded() {
+        return com.jeevesh415.blutoothconnector.internet.HiveNetBridge.isLoaded();
     }
 
     private static String trimUnicode(String raw) {

@@ -132,11 +132,103 @@ public final class DesktopViewerActivity extends Activity {
         }
         IrohSessionStream stream = new IrohSessionStream(sessionId);
         controlOut = new DataOutputStream(stream.output());
+        try {
+            handshake(stream);
+        } catch (Exception error) {
+            runOnUiThread(() -> status.setText("Desktop handshake failed: " + error.getMessage()));
+            stream.close();
+            return;
+        }
         new Thread(() -> drainReplies(stream), "desktop-viewer-replies").start();
         String started = HiveNetBridge.startScreen(endpointId);
         runOnUiThread(() -> status.setText(
                 started != null && started.startsWith("ERR:") ? started : "Live desktop"));
         sendCommand("desktop.screen", "start", null);
+    }
+
+    private void handshake(IrohSessionStream stream) throws Exception {
+        DataInputStream in = new DataInputStream(stream.input());
+        byte[] localKey = com.jeevesh415.blutoothconnector.security.SessionAuthenticator.publicKey(this);
+        byte[] localNonce = com.jeevesh415.blutoothconnector.security.SessionAuthenticator.newNonce(
+                new java.security.SecureRandom());
+        writeFrame(new JSONObject()
+                .put("v", 1)
+                .put("type", "HELLO")
+                .put("seq", 1)
+                .put("ts", System.currentTimeMillis())
+                .put("payload", new JSONObject()
+                        .put("identityKey", android.util.Base64.encodeToString(localKey, android.util.Base64.NO_WRAP))
+                        .put("authNonce", android.util.Base64.encodeToString(localNonce, android.util.Base64.NO_WRAP))
+                        .put("hiveId", "phone")));
+        byte[] remoteKey = null;
+        byte[] remoteNonce = null;
+        boolean authed = false;
+        boolean proved = !com.jeevesh415.blutoothconnector.hive.HiveMembership.isEnrolled(this);
+        for (int i = 0; i < 16 && !(authed && proved); i++) {
+            JSONObject frame = readFrame(in);
+            String type = frame.optString("type", "");
+            JSONObject payload = frame.optJSONObject("payload");
+            if (payload == null) payload = new JSONObject();
+            if ("HELLO".equals(type)) {
+                remoteKey = android.util.Base64.decode(payload.optString("identityKey", ""), android.util.Base64.NO_WRAP);
+                remoteNonce = android.util.Base64.decode(payload.optString("authNonce", ""), android.util.Base64.NO_WRAP);
+                byte[] transcript = com.jeevesh415.blutoothconnector.security.SessionAuthenticator.transcript(
+                        localKey, localNonce, remoteKey, remoteNonce);
+                byte[] signature = com.jeevesh415.blutoothconnector.security.SessionAuthenticator.sign(this, transcript);
+                writeFrame(new JSONObject()
+                        .put("v", 1).put("type", "AUTH").put("seq", 2).put("ts", System.currentTimeMillis())
+                        .put("payload", new JSONObject()
+                                .put("identityKey", android.util.Base64.encodeToString(localKey, android.util.Base64.NO_WRAP))
+                                .put("signature", android.util.Base64.encodeToString(signature, android.util.Base64.NO_WRAP))));
+            } else if ("AUTH".equals(type) && remoteKey != null && remoteNonce != null) {
+                byte[] transcript = com.jeevesh415.blutoothconnector.security.SessionAuthenticator.transcript(
+                        localKey, localNonce, remoteKey, remoteNonce);
+                byte[] signature = android.util.Base64.decode(payload.optString("signature", ""), android.util.Base64.NO_WRAP);
+                if (!com.jeevesh415.blutoothconnector.security.SessionAuthenticator.verify(remoteKey, transcript, signature)) {
+                    throw new SecurityException("computer AUTH failed");
+                }
+                writeFrame(new JSONObject()
+                        .put("v", 1).put("type", "AUTH_OK").put("seq", 3).put("ts", System.currentTimeMillis())
+                        .put("payload", new JSONObject().put("fingerprint",
+                                com.jeevesh415.blutoothconnector.security.SessionAuthenticator.publicKeyFingerprint(remoteKey))));
+            } else if ("AUTH_OK".equals(type) || "CAPABILITIES".equals(type) || "PAIR_INTERNET".equals(type)) {
+                authed = true;
+            } else if ("HIVE_CHALLENGE".equals(type)) {
+                String nonce = payload.optString("nonce", "");
+                String controller = com.jeevesh415.blutoothconnector.internet.HiveNetBridge.endpointId();
+                String signature = com.jeevesh415.blutoothconnector.hive.HiveMembership.signProof(
+                        this, nonce, endpointId, controller);
+                if (signature == null || signature.isEmpty() || signature.startsWith("ERR:")) {
+                    throw new SecurityException("hive proof unavailable");
+                }
+                writeFrame(new JSONObject()
+                        .put("v", 1).put("type", "HIVE_PROOF").put("seq", 4).put("ts", System.currentTimeMillis())
+                        .put("payload", new JSONObject()
+                                .put("sig", signature)
+                                .put("controller", controller)
+                                .put("node", endpointId)));
+                proved = true;
+                authed = true;
+            }
+        }
+        if (!authed) throw new IllegalStateException("computer did not finish authentication");
+    }
+
+    private JSONObject readFrame(DataInputStream in) throws Exception {
+        int len = in.readInt();
+        if (len <= 0 || len > 64 * 1024) throw new IllegalStateException("bad frame");
+        byte[] buf = new byte[len];
+        in.readFully(buf);
+        return new JSONObject(new String(buf, StandardCharsets.UTF_8));
+    }
+
+    private void writeFrame(JSONObject frame) throws Exception {
+        byte[] bytes = frame.toString().getBytes(StandardCharsets.UTF_8);
+        synchronized (controlOut) {
+            controlOut.writeInt(bytes.length);
+            controlOut.write(bytes);
+            controlOut.flush();
+        }
     }
 
     private void drainReplies(IrohSessionStream stream) {

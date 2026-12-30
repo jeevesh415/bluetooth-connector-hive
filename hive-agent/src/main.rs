@@ -20,6 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod phone;
+mod web;
 
 use hive_core::crypto::random_bytes_32;
 use hive_core::discovery::{DiscoveryBeacon, NodeKind, DISCOVERY_PORT, MAX_NAME_LEN};

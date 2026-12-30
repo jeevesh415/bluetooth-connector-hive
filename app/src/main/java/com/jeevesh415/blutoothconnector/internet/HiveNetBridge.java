@@ -115,4 +115,64 @@ public final class HiveNetBridge {
     private static native String nativeStartScreen(String peerId);
     private static native void nativeStopScreen();
     private static native byte[] nativeLatestScreen();
+    private static native String nativeHivePublicKey(String code, String saltHex);
+    private static native String nativeHiveSign(
+            String code, String saltHex, String nonceHex, String nodeId, String controllerId);
+    private static native int nativeHiveVerify(
+            String publicHex, String signatureHex, String nonceHex, String nodeId, String controllerId);
+    private static native String nativeHiveBootstrapTopic(String code);
+    private static native String nativeHiveDiscoveryTopic(String code, String saltHex);
+    private static native String nativeHivePublishPresence(
+            String topic, String endpointId, String name, String kind, String saltHex, String publicHex);
+    private static native String nativeHivePollPresence(String topic);
+    private static native String nativeHiveDiscoverySeed(String code, String saltHex);
+    private static native String nativeHiveBootstrapSeed(String code);
+
+    public static String hivePublicKey(String code, String saltHex) {
+        return LOADED ? nativeHivePublicKey(code, saltHex) : "ERR:native hive_net library missing";
+    }
+    public static String hiveSign(String code, String saltHex, String nonceHex, String nodeId, String controllerId) {
+        return LOADED ? nativeHiveSign(code, saltHex, nonceHex, nodeId, controllerId)
+                : "ERR:native hive_net library missing";
+    }
+    public static boolean hiveVerify(String publicHex, String signatureHex, String nonceHex,
+                                     String nodeId, String controllerId) {
+        return LOADED && nativeHiveVerify(publicHex, signatureHex, nonceHex, nodeId, controllerId) == 1;
+    }
+    public static String hiveBootstrapTopic(String code) {
+        return LOADED ? nativeHiveBootstrapTopic(code) : "ERR:native hive_net library missing";
+    }
+    public static String hiveDiscoveryTopic(String code, String saltHex) {
+        return LOADED ? nativeHiveDiscoveryTopic(code, saltHex) : "ERR:native hive_net library missing";
+    }
+    public static String hivePublishPresence(String seedHex, String endpointId, String name, String kind,
+                                             String saltHex, String publicHex) {
+        return LOADED ? nativeHivePublishPresence(seedHex, endpointId, name, kind, saltHex, publicHex)
+                : "ERR:native hive_net library missing";
+    }
+    public static String hivePollPresence(String seedHex) {
+        return LOADED ? nativeHivePollPresence(seedHex) : "ERR:native hive_net library missing";
+    }
+    public static String hiveDiscoverySeed(String code, String saltHex) {
+        return LOADED ? nativeHiveDiscoverySeed(code, saltHex) : "ERR:native hive_net library missing";
+    }
+    public static String hiveBootstrapSeed(String code) {
+        return LOADED ? nativeHiveBootstrapSeed(code) : "ERR:native hive_net library missing";
+    }
+    public static String hiveCacheController(String code, String saltHex) {
+        return LOADED ? nativeHiveCacheController(code, saltHex) : "ERR:native hive_net library missing";
+    }
+    public static String hiveSetPublic(String publicHex) {
+        return LOADED ? nativeHiveSetPublic(publicHex) : "ERR:native hive_net library missing";
+    }
+    public static String hiveProve(String peerId) {
+        return LOADED ? nativeHiveProve(peerId) : "ERR:native hive_net library missing";
+    }
+    public static void hiveClearController() {
+        if (LOADED) nativeHiveClearController();
+    }
+    private static native String nativeHiveCacheController(String code, String saltHex);
+    private static native String nativeHiveSetPublic(String publicHex);
+    private static native String nativeHiveProve(String peerId);
+    private static native void nativeHiveClearController();
 }

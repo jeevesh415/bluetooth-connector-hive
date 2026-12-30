@@ -50,7 +50,7 @@ public final class InternetPresence implements AutoCloseable {
             } catch (Exception error) {
                 notifyStatus("Internet reconnect: " + error.getMessage());
             }
-            try { Thread.sleep(4000); } catch (InterruptedException e) {
+            try { Thread.sleep(15000); } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return;
             }
@@ -58,15 +58,23 @@ public final class InternetPresence implements AutoCloseable {
     }
 
     private void tick() {
+        com.jeevesh415.blutoothconnector.hive.HiveMembership.publishSelf(context);
+        if (com.jeevesh415.blutoothconnector.hive.ControllerAccessGate.isControllerUnlocked(context)) {
+            com.jeevesh415.blutoothconnector.hive.HiveMembership.discover(context);
+        }
         List<PairingStore.Peer> paired = PairingStore.list(context);
         if (paired.isEmpty()) {
-            notifyStatus("Internet ready. Pair a device once to auto-connect later.");
+            notifyStatus("Internet ready. Enter the hive code to find enrolled devices.");
             return;
         }
         int connected = 0;
         for (PairingStore.Peer peer : paired) {
             if (peer.endpointId == null || peer.endpointId.isEmpty()) continue;
-            HiveNetBridge.allow(peer.endpointId);
+            if (com.jeevesh415.blutoothconnector.hive.ControllerAccessGate.isControllerUnlocked(context)) {
+                HiveNetBridge.hiveProve(peer.endpointId);
+            } else {
+                HiveNetBridge.allow(peer.endpointId);
+            }
             if (alreadyConnected(peer)) {
                 connected++;
                 continue;

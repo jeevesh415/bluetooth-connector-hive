@@ -5,6 +5,7 @@
 //! - Android NDK / JNI via [`jni_bridge`] (with pure-Java fallback in `HiveCoreBridge.java`)
 
 pub mod access;
+pub mod hive_auth;
 pub mod crypto;
 pub mod discovery;
 pub mod identity;

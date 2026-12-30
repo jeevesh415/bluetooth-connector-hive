@@ -30,8 +30,28 @@ pub struct PhonePlane {
     signing: SigningKey,
     public_spki: Vec<u8>,
     pairs: Arc<Mutex<HashMap<String, PairRecord>>>,
-    remote_active: Arc<AtomicBool>,
-    allow_control: Arc<AtomicBool>,
+    pub remote_active: Arc<AtomicBool>,
+    pub allow_control: Arc<AtomicBool>,
+    pub hive: Arc<Mutex<HiveRecord>>,
+    proof_limiter: Arc<Mutex<hive_core::hive_auth::AttemptLimiter>>,
+    hive_proved: Arc<AtomicBool>,
+    challenge_nonce: Arc<Mutex<String>>,
+}
+
+#[derive(Clone, Default)]
+pub struct HiveRecord {
+    pub salt_hex: String,
+    pub public_hex: String,
+    pub topic: String,
+    pub bootstrap: String,
+    pub seed_hex: String,
+    pub bootstrap_seed_hex: String,
+}
+
+impl HiveRecord {
+    pub fn enrolled(&self) -> bool {
+        self.salt_hex.len() >= 16 && self.public_hex.len() == 64
+    }
 }
 
 #[derive(Clone)]
@@ -41,6 +61,15 @@ struct PairRecord {
 }
 
 impl PhonePlane {
+    pub fn public_spki(&self) -> &[u8] {
+        &self.public_spki
+    }
+
+    pub fn sign_bytes(&self, bytes: &[u8]) -> Vec<u8> {
+        let sig: Signature = self.signing.sign(bytes);
+        sig.to_der().as_bytes().to_vec()
+    }
+
     pub fn start(node_name: String, bind_host: &str) -> Result<Arc<Self>, String> {
         let signing = load_or_create_identity()?;
         let public_spki = signing
@@ -58,6 +87,10 @@ impl PhonePlane {
             pairs: Arc::new(Mutex::new(load_pairs())),
             remote_active: Arc::new(AtomicBool::new(false)),
             allow_control: Arc::new(AtomicBool::new(true)),
+            hive: Arc::new(Mutex::new(load_hive())),
+            proof_limiter: Arc::new(Mutex::new(hive_core::hive_auth::AttemptLimiter::default())),
+            hive_proved: Arc::new(AtomicBool::new(false)),
+            challenge_nonce: Arc::new(Mutex::new(String::new())),
         });
         let lan = bind_host == "0.0.0.0" || std::env::var("HIVE_LAN").ok().as_deref() == Some("1");
         if lan {
@@ -66,12 +99,13 @@ impl PhonePlane {
         }
         spawn_iroh(Arc::clone(&plane));
         spawn_console(Arc::clone(&plane));
+        crate::web::start(Arc::clone(&plane));
         println!(
             "[hive-agent] internet-first iroh control, hive id {}",
             plane.hive_id
         );
-        println!("[hive-agent] Pair once from Phone A on the same LAN, or type the computer address.");
-        println!("[hive-agent] Type 'disconnect' to drop remote control, 'revoke' to forget pairings.");
+        println!("[hive-agent] Open http://127.0.0.1:47820 to control hive devices from this computer.");
+        println!("[hive-agent] Type 'disconnect' to drop remote control, 'leave' to leave the hive.");
         Ok(plane)
     }
 }
@@ -114,7 +148,7 @@ fn handle_phone_client(
         )
     };
     let _ = writer.flush();
-    run_json_session(&mut reader, &mut writer, plane)
+    run_json_session(&mut reader, &mut writer, plane, "")
 }
 
 fn overlay_handshake(
@@ -228,6 +262,7 @@ fn run_json_session(
     reader: &mut dyn Read,
     writer: &mut dyn Write,
     plane: Arc<PhonePlane>,
+    peer_id: &str,
 ) -> Result<(), String> {
     let local_nonce = random_bytes_32().map_err(|_| "rng")?;
     let hello = json_frame(
@@ -325,6 +360,112 @@ fn run_json_session(
                     ),
                 )?;
             }
+            if plane.hive.lock().ok().map(|h| h.enrolled()).unwrap_or(false) {
+                let nonce = random_bytes_32().map_err(|_| "rng")?;
+                let nonce_hex = hex(&nonce[..16]);
+                seq += 1;
+                write_json(
+                    writer,
+                    &json_frame("HIVE_CHALLENGE", seq, &format!("{{\"nonce\":\"{nonce_hex}\"}}")),
+                )?;
+                plane.hive_proved.store(false, Ordering::SeqCst);
+                if let Ok(mut pending) = plane.challenge_nonce.lock() {
+                    *pending = nonce_hex;
+                }
+            }
+        } else if typ == "HIVE_PROOF" {
+            let nonce = plane
+                .challenge_nonce
+                .lock()
+                .ok()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let signature = json_str(&frame, "sig").unwrap_or_default();
+            let controller = json_str(&frame, "controller").unwrap_or_default();
+            let node = json_str(&frame, "node").unwrap_or_else(|| peer_id.to_string());
+            let now = now_secs();
+            if let Ok(limiter) = plane.proof_limiter.lock() {
+                limiter.check(now)?;
+            }
+            let public_hex = plane
+                .hive
+                .lock()
+                .ok()
+                .map(|h| h.public_hex.clone())
+                .unwrap_or_default();
+            let ok = hive_core::hive_auth::unhex(&public_hex)
+                .ok()
+                .zip(hive_core::hive_auth::unhex(&signature).ok())
+                .zip(hive_core::hive_auth::unhex(&nonce).ok())
+                .map(|((pk, sig), n)| {
+                    hive_core::hive_auth::verify_challenge(&pk, &sig, &n, &node, &controller)
+                })
+                .unwrap_or(false);
+            if ok {
+                plane.hive_proved.store(true, Ordering::SeqCst);
+                if let Ok(mut limiter) = plane.proof_limiter.lock() {
+                    limiter.record_success();
+                }
+            } else if let Ok(mut limiter) = plane.proof_limiter.lock() {
+                limiter.record_failure(now);
+                return Err("hive proof rejected".into());
+            }
+        } else if typ == "HIVE_ENROLL" {
+            return Err("enroll this computer by entering the hive code on this computer".into());
+            #[allow(unreachable_code)]
+            let salt = json_str(&frame, "salt").unwrap_or_default();
+            let public_hex = json_str(&frame, "pub").unwrap_or_default();
+            let topic = json_str(&frame, "topic").unwrap_or_default();
+            let bootstrap = json_str(&frame, "bootstrap").unwrap_or_default();
+            if salt.len() >= 16 && public_hex.len() == 64 {
+                let record = HiveRecord {
+                    salt_hex: salt,
+                    public_hex,
+                    topic,
+                    bootstrap,
+                    seed_hex: String::new(),
+                    bootstrap_seed_hex: String::new(),
+                };
+                save_hive(&record);
+                if let Ok(mut slot) = plane.hive.lock() {
+                    *slot = record;
+                }
+                println!("[hive-agent] Enrolled into the hive. A controller with the code can control this computer.");
+            }
+        } else if typ == "HIVE_CHALLENGE" {
+            if let Some(code) = crate::web::controller_code() {
+                let nonce = json_str(&frame, "nonce").unwrap_or_default();
+                let salt = crate::web::controller_salt();
+                let node = if peer_id.is_empty() { remote_id.clone() } else { peer_id.to_string() };
+                let controller = plane.hive_id.clone();
+                if let (Ok(salt_bytes), Ok(nonce_bytes)) = (
+                    hive_core::hive_auth::unhex(&salt),
+                    hive_core::hive_auth::unhex(&nonce),
+                ) {
+                    if let Ok(sig) = hive_core::hive_auth::sign_challenge(
+                        &code,
+                        &salt_bytes,
+                        &nonce_bytes,
+                        &node,
+                        &controller,
+                    ) {
+                        seq += 1;
+                        write_json(
+                            writer,
+                            &json_frame(
+                                "HIVE_PROOF",
+                                seq,
+                                &format!(
+                                    "{{\"sig\":\"{}\",\"controller\":\"{}\",\"node\":\"{}\"}}",
+                                    hex(&sig),
+                                    controller,
+                                    node
+                                ),
+                            ),
+                        )?;
+                    }
+                }
+            }
         } else if typ == "PAIR_INTERNET" {
             if let (Some(id), Some(secret_b64)) =
                 (json_str(&frame, "hiveId"), json_str(&frame, "secret"))
@@ -350,8 +491,13 @@ fn run_json_session(
             seq += 1;
             write_json(writer, &json_frame("PONG", seq, "{\"t0\":0}"))?;
         } else if typ == "COMMAND" {
-            if !authenticated {
+            let proved = !peer_id.is_empty()
+                && iroh_net().map(|net| net.is_allowed(peer_id)).unwrap_or(false);
+            if !authenticated && !proved {
                 return Err("command before auth".into());
+            }
+            if plane.hive.lock().ok().map(|h| h.enrolled()).unwrap_or(false) && !proved {
+                return Err("hive controller proof required".into());
             }
             seq += 1;
             let result = handle_command(&frame, &plane);
@@ -402,7 +548,7 @@ fn handle_command(frame: &str, plane: &PhonePlane) -> String {
     }
 }
 
-fn desktop_input(frame: &str) -> Result<String, String> {
+pub fn desktop_input(frame: &str) -> Result<String, String> {
     let kind = json_str(frame, "type").unwrap_or_else(|| "tap".into());
     if kind == "text" {
         let text = json_str(frame, "text").unwrap_or_default();
@@ -471,7 +617,7 @@ fn desktop_download(frame: &str) -> Result<String, String> {
     Ok(format!("{{\"name\":\"{}\",\"ready\":true}}", escape(&name)))
 }
 
-fn desktop_list() -> Result<String, String> {
+pub fn desktop_list() -> Result<String, String> {
     let home = dirs_home();
     let mut items = Vec::new();
     if let Ok(rd) = fs::read_dir(&home) {
@@ -493,7 +639,7 @@ fn desktop_screenshot() -> Result<String, String> {
     Ok(format!("{{\"jpeg\":\"{}\"}}", b64(&jpeg)))
 }
 
-fn capture_jpeg() -> Result<Vec<u8>, String> {
+pub fn capture_jpeg() -> Result<Vec<u8>, String> {
     let monitors = xcap::Monitor::all().map_err(|e| e.to_string())?;
     let monitor = monitors.into_iter().next().ok_or("no monitor")?;
     let image = monitor.capture_image().map_err(|e| e.to_string())?;
@@ -556,6 +702,10 @@ fn spawn_internet(plane: Arc<PhonePlane>) {
 
 static IROH: Mutex<Option<Arc<hive_net::HiveNet>>> = Mutex::new(None);
 
+pub fn iroh_net() -> Option<Arc<hive_net::HiveNet>> {
+    IROH.lock().ok().and_then(|g| g.clone())
+}
+
 fn spawn_iroh(plane: Arc<PhonePlane>) {
     thread::spawn(move || {
         let key_path = dirs_home().join(".hive-agent-iroh.key");
@@ -576,6 +726,11 @@ fn spawn_iroh(plane: Arc<PhonePlane>) {
         if let Ok(mut slot) = IROH.lock() {
             *slot = Some(Arc::clone(&net));
         }
+        if let Ok(hive) = plane.hive.lock() {
+            if hive.enrolled() {
+                let _ = net.set_hive_public_key(&hive.public_hex);
+            }
+        }
         let code = format!("{:08}", rand_code());
         net.open_pairing();
         let offer = hive_net::PairingOffer {
@@ -585,6 +740,7 @@ fn spawn_iroh(plane: Arc<PhonePlane>) {
             kind: "desktop".into(),
         };
         let _ = hive_net::publish_pairing(&offer);
+        let pairing_until = Instant::now() + Duration::from_secs(600);
         println!("[hive-agent] INTERNET PAIRING CODE: {code}");
         println!("[hive-agent] iroh id {}", net.endpoint_id());
         println!("[hive-agent] Confirm pairing by typing 'yes' when a phone requests it.");
@@ -603,14 +759,35 @@ fn spawn_iroh(plane: Arc<PhonePlane>) {
             }
         });
         loop {
-            if last_publish.elapsed() > Duration::from_secs(45) {
-                let _ = hive_net::publish_pairing(&offer);
+            if last_publish.elapsed() > Duration::from_secs(1800) {
+                if Instant::now() < pairing_until {
+                    let _ = hive_net::publish_pairing(&offer);
+                }
+                if let Ok(hive) = plane.hive.lock() {
+                    if hive.enrolled() {
+                        let presence = hive_net::HivePresence {
+                            endpoint_id: net.endpoint_id(),
+                            name: plane.node_name.clone(),
+                            kind: "desktop".into(),
+                            salt_hex: hive.salt_hex.clone(),
+                            public_key_hex: hive.public_hex.clone(),
+                        };
+                        if !hive.seed_hex.is_empty() {
+                            let _ = hive_net::publish_presence(&hive.seed_hex, &presence);
+                        }
+                        if !hive.bootstrap_seed_hex.is_empty() {
+                            let _ = hive_net::publish_presence(&hive.bootstrap_seed_hex, &presence);
+                        }
+                    }
+                }
                 last_publish = Instant::now();
             }
             if let Some(peer) = net.poll_pair_request() {
                 println!("[hive-agent] Pair request from {peer}. Type yes or no.");
             }
-            if net.poll_screen_request().is_some() && plane.allow_control.load(Ordering::SeqCst) {
+            if net.poll_screen_request().is_some()
+                && plane.allow_control.load(Ordering::SeqCst)
+            {
                 plane.remote_active.store(true, Ordering::SeqCst);
                 if let Ok(jpeg) = capture_jpeg() {
                     let _ = net.push_screen_frame(&jpeg);
@@ -638,7 +815,7 @@ fn run_iroh_session(
         session_id,
     };
     println!("[hive-agent] internet session from {peer_id}");
-    run_json_session(&mut reader, &mut writer, plane)
+    run_json_session(&mut reader, &mut writer, plane, &peer_id)
 }
 
 struct IrohReader {
@@ -735,6 +912,15 @@ fn spawn_console(plane: Arc<PhonePlane>) {
                     plane.allow_control.store(true, Ordering::SeqCst);
                     println!("[hive-agent] Remote control allowed.");
                 }
+                "leave" => {
+                    save_hive(&HiveRecord::default());
+                    if let Ok(mut slot) = plane.hive.lock() {
+                        *slot = HiveRecord::default();
+                    }
+                    plane.allow_control.store(false, Ordering::SeqCst);
+                    plane.hive_proved.store(false, Ordering::SeqCst);
+                    println!("[hive-agent] Left the hive. This computer is no longer enrolled.");
+                }
                 "revoke" => {
                     if let Ok(mut g) = plane.pairs.lock() {
                         g.clear();
@@ -799,6 +985,37 @@ fn identity_path() -> PathBuf {
 }
 fn pairs_path() -> PathBuf {
     dirs_home().join(".hive-agent-pairs.txt")
+}
+fn hive_path() -> PathBuf {
+    dirs_home().join(".hive-agent-hive.txt")
+}
+fn load_hive() -> HiveRecord {
+    let txt = fs::read_to_string(hive_path()).unwrap_or_default();
+    let mut lines = txt.lines();
+    HiveRecord {
+        salt_hex: lines.next().unwrap_or("").to_string(),
+        public_hex: lines.next().unwrap_or("").to_string(),
+        topic: lines.next().unwrap_or("").to_string(),
+        bootstrap: lines.next().unwrap_or("").to_string(),
+        seed_hex: lines.next().unwrap_or("").to_string(),
+        bootstrap_seed_hex: lines.next().unwrap_or("").to_string(),
+    }
+}
+pub fn save_hive(record: &HiveRecord) {
+    let _ = fs::write(
+        hive_path(),
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            record.salt_hex, record.public_hex, record.topic, record.bootstrap,
+            record.seed_hex, record.bootstrap_seed_hex
+        ),
+    );
+}
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 fn dirs_home() -> PathBuf {
     std::env::var_os("HOME")
