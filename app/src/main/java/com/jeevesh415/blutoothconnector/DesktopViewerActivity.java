@@ -3,32 +3,51 @@ package com.jeevesh415.blutoothconnector;
 import android.app.Activity;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.RectF;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
 import android.view.MotionEvent;
+import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import com.jeevesh415.blutoothconnector.internet.HiveNetBridge;
+import com.jeevesh415.blutoothconnector.internet.IrohSessionStream;
 import com.jeevesh415.blutoothconnector.ui.HiveUi;
+
+import org.json.JSONObject;
+
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.nio.charset.StandardCharsets;
 
 /** Live desktop screen with touch-to-click and keyboard input over iroh. */
 public final class DesktopViewerActivity extends Activity {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private ImageView screen;
+    private TextView status;
     private String endpointId;
+    private long sessionId = -1L;
+    private DataOutputStream controlOut;
+    private volatile boolean streaming;
+    private Bitmap lastBitmap;
+
     private final Runnable refresh = new Runnable() {
         @Override public void run() {
+            if (!streaming) return;
             byte[] jpeg = HiveNetBridge.latestScreen();
             if (jpeg != null && jpeg.length > 0) {
                 Bitmap bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length);
-                if (bitmap != null) screen.setImageBitmap(bitmap);
+                if (bitmap != null) {
+                    lastBitmap = bitmap;
+                    screen.setImageBitmap(bitmap);
+                }
             }
-            handler.postDelayed(this, 250);
+            handler.postDelayed(this, 200);
         }
     };
 
@@ -39,32 +58,36 @@ public final class DesktopViewerActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(HiveUi.BG);
         TextView title = new TextView(this);
-        title.setText("Desktop control • tap to click");
+        title.setText("Desktop control");
         title.setTextColor(HiveUi.TEXT);
         title.setGravity(Gravity.CENTER);
-        title.setPadding(16, 24, 16, 12);
+        title.setPadding(16, 24, 16, 8);
         root.addView(title);
+        status = new TextView(this);
+        status.setText("Connecting…");
+        status.setTextColor(HiveUi.MUTED);
+        status.setGravity(Gravity.CENTER);
+        root.addView(status);
         screen = new ImageView(this);
         screen.setAdjustViewBounds(true);
-        screen.setOnTouchListener((v, event) -> {
-            if (event.getAction() == MotionEvent.ACTION_UP && endpointId != null) {
-                float x = event.getX() / Math.max(1, v.getWidth());
-                float y = event.getY() / Math.max(1, v.getHeight());
-                String json = "{\"capability\":\"remote.control\",\"operation\":\"input\",\"type\":\"tap\",\"x\":"
-                        + x + ",\"y\":" + y + "}";
-                new Thread(() -> HiveNetBridge.sendControl(endpointId, json.getBytes())).start();
-            }
-            return true;
-        });
+        screen.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        screen.setOnTouchListener(this::onScreenTouch);
         root.addView(screen, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        LinearLayout keysRow = new LinearLayout(this);
+        keysRow.setOrientation(LinearLayout.HORIZONTAL);
+        keysRow.addView(actionButton("Enter", () -> sendKey("enter")));
+        keysRow.addView(actionButton("Backspace", () -> sendKey("backspace")));
+        keysRow.addView(actionButton("Right click", () -> sendClick(0.5f, 0.5f, "right")));
+        keysRow.addView(actionButton("Scroll", () -> sendScroll(0, -3)));
+        root.addView(keysRow);
+
         EditText keys = new EditText(this);
         keys.setHint("Type on the computer, then press done");
         keys.setOnEditorActionListener((v, actionId, event) -> {
             String text = keys.getText() == null ? "" : keys.getText().toString();
-            if (!text.isEmpty() && endpointId != null) {
-                String json = "{\"capability\":\"remote.control\",\"operation\":\"input\",\"type\":\"text\",\"text\":\""
-                        + text.replace("\"", "") + "\"}";
-                new Thread(() -> HiveNetBridge.sendControl(endpointId, json.getBytes())).start();
+            if (!text.isEmpty()) {
+                sendText(text);
                 keys.setText("");
             }
             return true;
@@ -72,11 +95,158 @@ public final class DesktopViewerActivity extends Activity {
         root.addView(keys);
         setContentView(root);
         HiveUi.styleSystemBars(this, HiveUi.BG);
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        streaming = true;
+        new Thread(this::startSession, "desktop-viewer-start").start();
         handler.post(refresh);
     }
 
-    @Override protected void onDestroy() {
+    @Override protected void onPause() {
+        streaming = false;
         handler.removeCallbacks(refresh);
+        HiveNetBridge.stopScreen();
+        super.onPause();
+    }
+
+    @Override protected void onDestroy() {
+        streaming = false;
+        handler.removeCallbacks(refresh);
+        HiveNetBridge.stopScreen();
+        if (sessionId > 0) HiveNetBridge.sessionClose(sessionId);
         super.onDestroy();
+    }
+
+    private void startSession() {
+        if (endpointId == null || endpointId.isEmpty()) {
+            runOnUiThread(() -> status.setText("Missing computer id."));
+            return;
+        }
+        HiveNetBridge.allow(endpointId);
+        sessionId = HiveNetBridge.connectControl(endpointId);
+        if (sessionId <= 0) {
+            runOnUiThread(() -> status.setText("Could not open the computer session."));
+            return;
+        }
+        IrohSessionStream stream = new IrohSessionStream(sessionId);
+        controlOut = new DataOutputStream(stream.output());
+        new Thread(() -> drainReplies(stream), "desktop-viewer-replies").start();
+        String started = HiveNetBridge.startScreen(endpointId);
+        runOnUiThread(() -> status.setText(
+                started != null && started.startsWith("ERR:") ? started : "Live desktop"));
+        sendCommand("desktop.screen", "start", null);
+    }
+
+    private void drainReplies(IrohSessionStream stream) {
+        try {
+            DataInputStream in = new DataInputStream(stream.input());
+            while (streaming) {
+                int len = in.readInt();
+                if (len <= 0 || len > 64 * 1024) break;
+                byte[] buf = new byte[len];
+                in.readFully(buf);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private boolean onScreenTouch(android.view.View v, MotionEvent event) {
+        if (event.getAction() == MotionEvent.ACTION_UP) {
+            float[] mapped = mapToImage(event.getX(), event.getY());
+            if (mapped != null) sendClick(mapped[0], mapped[1], "left");
+        }
+        return true;
+    }
+
+    private float[] mapToImage(float x, float y) {
+        if (lastBitmap == null || screen.getWidth() <= 0 || screen.getHeight() <= 0) return null;
+        RectF bounds = new RectF(0, 0, lastBitmap.getWidth(), lastBitmap.getHeight());
+        screen.getImageMatrix().mapRect(bounds);
+        if (bounds.width() <= 1 || bounds.height() <= 1) {
+            float viewW = screen.getWidth();
+            float viewH = screen.getHeight();
+            float scale = Math.min(viewW / lastBitmap.getWidth(), viewH / lastBitmap.getHeight());
+            float drawW = lastBitmap.getWidth() * scale;
+            float drawH = lastBitmap.getHeight() * scale;
+            float left = (viewW - drawW) / 2f;
+            float top = (viewH - drawH) / 2f;
+            bounds.set(left, top, left + drawW, top + drawH);
+        }
+        if (!bounds.contains(x, y)) return null;
+        return new float[] {
+                (x - bounds.left) / bounds.width(),
+                (y - bounds.top) / bounds.height()
+        };
+    }
+
+    private Button actionButton(String label, Runnable action) {
+        Button button = new Button(this);
+        button.setText(label);
+        button.setOnClickListener(v -> action.run());
+        return button;
+    }
+
+    private void sendClick(float x, float y, String button) {
+        try {
+            sendCommand("remote.control", "input", new JSONObject()
+                    .put("type", "tap")
+                    .put("button", button)
+                    .put("x", x)
+                    .put("y", y));
+        } catch (Exception ignored) {}
+    }
+
+    private void sendScroll(int dx, int dy) {
+        try {
+            sendCommand("remote.control", "input", new JSONObject()
+                    .put("type", "scroll")
+                    .put("dx", dx)
+                    .put("dy", dy));
+        } catch (Exception ignored) {}
+    }
+
+    private void sendKey(String key) {
+        try {
+            sendCommand("remote.control", "input", new JSONObject()
+                    .put("type", "key")
+                    .put("key", key));
+        } catch (Exception ignored) {}
+    }
+
+    private void sendText(String text) {
+        try {
+            sendCommand("remote.control", "input", new JSONObject()
+                    .put("type", "text")
+                    .put("text", text));
+        } catch (Exception ignored) {}
+    }
+
+    private void sendCommand(String capability, String operation, JSONObject arguments) {
+        DataOutputStream out = controlOut;
+        if (out == null) return;
+        new Thread(() -> {
+            try {
+                JSONObject payload = new JSONObject()
+                        .put("capability", capability)
+                        .put("operation", operation)
+                        .put("requestId", Long.toString(System.nanoTime()));
+                if (arguments != null) payload.put("arguments", arguments);
+                JSONObject frame = new JSONObject()
+                        .put("v", 1)
+                        .put("type", "COMMAND")
+                        .put("seq", System.nanoTime())
+                        .put("ts", System.currentTimeMillis())
+                        .put("payload", payload);
+                byte[] bytes = frame.toString().getBytes(StandardCharsets.UTF_8);
+                synchronized (out) {
+                    out.writeInt(bytes.length);
+                    out.write(bytes);
+                    out.flush();
+                }
+            } catch (Exception error) {
+                runOnUiThread(() -> status.setText("Control failed: " + error.getMessage()));
+            }
+        }, "desktop-viewer-cmd").start();
     }
 }

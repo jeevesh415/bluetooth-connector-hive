@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -59,15 +59,15 @@ impl PhonePlane {
             remote_active: Arc::new(AtomicBool::new(false)),
             allow_control: Arc::new(AtomicBool::new(true)),
         });
-        let json_bind = format!("{bind_host}:{JSON_CONTROL_PORT}");
-        let overlay_bind = format!("{bind_host}:{OVERLAY_PORT}");
-        spawn_listener(Arc::clone(&plane), json_bind, false);
-        spawn_listener(Arc::clone(&plane), overlay_bind, true);
-        spawn_internet(Arc::clone(&plane));
+        let lan = bind_host == "0.0.0.0" || std::env::var("HIVE_LAN").ok().as_deref() == Some("1");
+        if lan {
+            let json_bind = format!("{bind_host}:{JSON_CONTROL_PORT}");
+            spawn_listener(Arc::clone(&plane), json_bind, false);
+        }
         spawn_iroh(Arc::clone(&plane));
         spawn_console(Arc::clone(&plane));
         println!(
-            "[hive-agent] phone JSON on {JSON_CONTROL_PORT}, internet overlay on {OVERLAY_PORT}, hive id {}",
+            "[hive-agent] internet-first iroh control, hive id {}",
             plane.hive_id
         );
         println!("[hive-agent] Pair once from Phone A on the same LAN, or type the computer address.");
@@ -384,7 +384,8 @@ fn handle_command(frame: &str, plane: &PhonePlane) -> String {
         )),
         ("remote.control", "input") => desktop_input(frame),
         ("files.manage", "list") | ("device.files", "list") => desktop_list(),
-        ("desktop.screen", "snapshot") | ("remote.control", "screen") => desktop_screenshot(),
+        ("files.manage", "download") | ("device.files", "download") => desktop_download(frame),
+        ("desktop.screen", "snapshot") | ("remote.control", "screen") | ("desktop.screen", "start") => desktop_screenshot(),
         _ => Ok("{\"ok\":true}".into()),
     };
     match outcome {
@@ -408,20 +409,50 @@ fn desktop_input(frame: &str) -> Result<String, String> {
         run_input_text(&text)?;
         return Ok("{\"ok\":true}".into());
     }
+    if kind == "key" {
+        run_key(&json_str(frame, "key").unwrap_or_default())?;
+        return Ok("{\"ok\":true}".into());
+    }
+    if kind == "scroll" {
+        let dy = json_f64(frame, "dy").unwrap_or(-3.0) as i32;
+        run_scroll(dy)?;
+        return Ok("{\"ok\":true}".into());
+    }
     let x = json_f64(frame, "x").unwrap_or(0.5);
     let y = json_f64(frame, "y").unwrap_or(0.5);
-    run_click(x, y)?;
+    let button = json_str(frame, "button").unwrap_or_else(|| "left".into());
+    run_click(x, y, &button)?;
     Ok("{\"ok\":true}".into())
 }
 
-fn run_click(x: f64, y: f64) -> Result<(), String> {
+fn run_click(x: f64, y: f64, button: &str) -> Result<(), String> {
     use enigo::{Button, Coordinate, Direction, Enigo, Mouse, Settings};
     let mut enigo = Enigo::new(&Settings::default()).map_err(|e| e.to_string())?;
     let (w, h) = enigo.main_display().map_err(|e| e.to_string())?;
     let px = (x.clamp(0.0, 1.0) * w as f64) as i32;
     let py = (y.clamp(0.0, 1.0) * h as f64) as i32;
     enigo.move_mouse(px, py, Coordinate::Abs).map_err(|e| e.to_string())?;
-    enigo.button(Button::Left, Direction::Click).map_err(|e| e.to_string())?;
+    let btn = if button == "right" { Button::Right } else { Button::Left };
+    enigo.button(btn, Direction::Click).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn run_key(key: &str) -> Result<(), String> {
+    use enigo::{Direction, Enigo, Key, Keyboard, Settings};
+    let mut enigo = Enigo::new(&Settings::default()).map_err(|e| e.to_string())?;
+    let mapped = match key {
+        "enter" => Key::Return,
+        "backspace" => Key::Backspace,
+        _ => return Err(format!("unsupported key {key}")),
+    };
+    enigo.key(mapped, Direction::Click).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn run_scroll(dy: i32) -> Result<(), String> {
+    use enigo::{Axis, Enigo, Mouse, Settings};
+    let mut enigo = Enigo::new(&Settings::default()).map_err(|e| e.to_string())?;
+    enigo.scroll(dy, Axis::Vertical).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -430,6 +461,14 @@ fn run_input_text(text: &str) -> Result<(), String> {
     let mut enigo = Enigo::new(&Settings::default()).map_err(|e| e.to_string())?;
     enigo.text(text).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+fn desktop_download(frame: &str) -> Result<String, String> {
+    let name = json_str(frame, "name").unwrap_or_default();
+    if name.is_empty() || name.contains("..") || name.contains('/') || name.contains('\\') {
+        return Err("invalid file name".into());
+    }
+    Ok(format!("{{\"name\":\"{}\",\"ready\":true}}", escape(&name)))
 }
 
 fn desktop_list() -> Result<String, String> {
@@ -520,55 +559,131 @@ static IROH: Mutex<Option<Arc<hive_net::HiveNet>>> = Mutex::new(None);
 fn spawn_iroh(plane: Arc<PhonePlane>) {
     thread::spawn(move || {
         let key_path = dirs_home().join(".hive-agent-iroh.key");
-        let net = match hive_net::HiveNet::start(&key_path) {
+        let inbox = dirs_home().join("HiveInbox");
+        let _ = fs::create_dir_all(&inbox);
+        let net = match hive_net::HiveNet::start_with_dirs(&key_path, &inbox, &dirs_home()) {
             Ok(net) => Arc::new(net),
             Err(err) => {
                 eprintln!("[hive-agent] internet transport failed: {err}");
                 return;
             }
         };
+        if let Ok(pairs) = plane.pairs.lock() {
+            for peer in pairs.keys() {
+                net.allow_peer(peer);
+            }
+        }
         if let Ok(mut slot) = IROH.lock() {
             *slot = Some(Arc::clone(&net));
         }
         let code = format!("{:08}", rand_code());
         net.open_pairing();
-        let _ = hive_net::publish_pairing(&hive_net::PairingOffer {
+        let offer = hive_net::PairingOffer {
             code: code.clone(),
             endpoint_id: net.endpoint_id(),
             name: plane.node_name.clone(),
-        });
+            kind: "desktop".into(),
+        };
+        let _ = hive_net::publish_pairing(&offer);
         println!("[hive-agent] INTERNET PAIRING CODE: {code}");
         println!("[hive-agent] iroh id {}", net.endpoint_id());
         println!("[hive-agent] Confirm pairing by typing 'yes' when a phone requests it.");
+        let mut last_publish = Instant::now();
+        let session_net = Arc::clone(&net);
+        let session_plane = Arc::clone(&plane);
+        thread::spawn(move || loop {
+            if let Some(incoming) = session_net.poll_incoming_session() {
+                let net = Arc::clone(&session_net);
+                let plane = Arc::clone(&session_plane);
+                thread::spawn(move || {
+                    let _ = run_iroh_session(net, incoming.id, incoming.peer_id, plane);
+                });
+            } else {
+                thread::sleep(Duration::from_millis(80));
+            }
+        });
         loop {
+            if last_publish.elapsed() > Duration::from_secs(45) {
+                let _ = hive_net::publish_pairing(&offer);
+                last_publish = Instant::now();
+            }
             if let Some(peer) = net.poll_pair_request() {
                 println!("[hive-agent] Pair request from {peer}. Type yes or no.");
             }
-            if let Some(incoming) = net.poll_incoming() {
-                if plane.allow_control.load(Ordering::SeqCst) {
-                    plane.remote_active.store(true, Ordering::SeqCst);
-                    println!("\n*** REMOTE CONTROL ACTIVE from {} ***\n", incoming.peer_id);
-                    let text = String::from_utf8_lossy(&incoming.payload);
-                    if text.contains("\"operation\":\"input\"") {
-                        let _ = desktop_input(&text);
-                    }
+            if net.poll_screen_request().is_some() && plane.allow_control.load(Ordering::SeqCst) {
+                plane.remote_active.store(true, Ordering::SeqCst);
+                if let Ok(jpeg) = capture_jpeg() {
+                    let _ = net.push_screen_frame(&jpeg);
                 }
             }
-            if plane.remote_active.load(Ordering::SeqCst) {
-                if let Some(peer) = net.poll_pair_request() {
-                    let _ = peer;
-                }
-                if let Ok(pairs) = plane.pairs.lock() {
-                    if let Some((peer, _)) = pairs.iter().next() {
-                        if let Ok(jpeg) = capture_jpeg() {
-                            let _ = net.send_screen_frame(peer, &jpeg);
-                        }
-                    }
-                }
-            }
-            thread::sleep(Duration::from_millis(300));
+            thread::sleep(Duration::from_millis(200));
         }
     });
+}
+
+fn run_iroh_session(
+    net: Arc<hive_net::HiveNet>,
+    session_id: u64,
+    peer_id: String,
+    plane: Arc<PhonePlane>,
+) -> Result<(), String> {
+    let mut reader = IrohReader {
+        net: Arc::clone(&net),
+        session_id,
+        buf: Vec::new(),
+        pos: 0,
+    };
+    let mut writer = IrohWriter {
+        net,
+        session_id,
+    };
+    println!("[hive-agent] internet session from {peer_id}");
+    run_json_session(&mut reader, &mut writer, plane)
+}
+
+struct IrohReader {
+    net: Arc<hive_net::HiveNet>,
+    session_id: u64,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+struct IrohWriter {
+    net: Arc<hive_net::HiveNet>,
+    session_id: u64,
+}
+
+impl Read for IrohReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.pos >= self.buf.len() {
+            match self.net.session_read(self.session_id, 64 * 1024) {
+                Ok(chunk) if chunk.is_empty() => continue,
+                Ok(chunk) => {
+                    self.buf = chunk;
+                    self.pos = 0;
+                }
+                Err(err) => {
+                    return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, err));
+                }
+            }
+        }
+        let n = (self.buf.len() - self.pos).min(out.len());
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+impl Write for IrohWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.net
+            .session_write(self.session_id, buf)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn rand_code() -> u32 {
@@ -597,13 +712,14 @@ fn spawn_console(plane: Arc<PhonePlane>) {
                                     net.allow_peer(&peer);
                                     if let Ok(mut pairs) = plane.pairs.lock() {
                                         pairs.insert(peer.clone(), PairRecord {
-                                            name: peer,
+                                            name: peer.clone(),
                                             secret: [0u8; 32],
                                         });
                                         save_pairs(&pairs);
                                     }
                                     println!("[hive-agent] Pairing confirmed.");
                                 } else {
+                                    net.confirm_pair(&peer, false);
                                     println!("[hive-agent] Pairing denied.");
                                 }
                             }

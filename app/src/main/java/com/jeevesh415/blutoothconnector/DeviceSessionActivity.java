@@ -675,7 +675,9 @@ public final class DeviceSessionActivity extends Activity {
         String endpointId = null;
         for (com.jeevesh415.blutoothconnector.internet.PairingStore.Peer peer
                 : com.jeevesh415.blutoothconnector.internet.PairingStore.list(this)) {
-            if (session.remoteHiveId != null && session.remoteHiveId.equals(peer.hiveId)) {
+            if (!peer.desktop()) continue;
+            if ((session.remoteHiveId != null && session.remoteHiveId.equals(peer.hiveId))
+                    || (session.address() != null && session.address().equals("iroh:" + peer.endpointId))) {
                 endpointId = peer.endpointId;
             }
         }
@@ -878,7 +880,7 @@ public final class DeviceSessionActivity extends Activity {
                         }
                         new android.app.AlertDialog.Builder(this)
                                 .setTitle("Remote Transfers (" + arr.length() + ")")
-                                .setItems(labels, (dialog, which) -> deleteRemoteFilePrompt(session, names[which]))
+                                .setItems(labels, (dialog, which) -> downloadOrDeleteRemoteFile(session, names[which]))
                                 .setNegativeButton("Close", null)
                                 .show();
                         status.setText("Showing " + arr.length() + " remote files.");
@@ -886,6 +888,49 @@ public final class DeviceSessionActivity extends Activity {
         } catch (Exception e) {
             status.setText("Browse failed.");
         }
+    }
+
+    private void downloadOrDeleteRemoteFile(DeviceSession session, String name) {
+        if (name == null || name.isEmpty() || isFinishing() || isDestroyed()) return;
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(name)
+                .setItems(new String[] {"Download to this phone", "Delete on remote"}, (d, which) -> {
+                    if (which == 0) downloadRemoteFile(session, name);
+                    else deleteRemoteFilePrompt(session, name);
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void downloadRemoteFile(DeviceSession session, String name) {
+        String endpointId = null;
+        if (session.address() != null && session.address().startsWith("iroh:")) {
+            endpointId = session.address().substring(5);
+        } else {
+            for (com.jeevesh415.blutoothconnector.internet.PairingStore.Peer peer
+                    : com.jeevesh415.blutoothconnector.internet.PairingStore.list(this)) {
+                if (session.remoteHiveId != null && session.remoteHiveId.equals(peer.hiveId)) {
+                    endpointId = peer.endpointId;
+                }
+            }
+        }
+        if (endpointId == null || endpointId.isEmpty()) {
+            status.setText("No internet path for download.");
+            return;
+        }
+        final String peerId = endpointId;
+        status.setText("Downloading " + name + "…");
+        new Thread(() -> {
+            java.io.File inbox = new java.io.File(getFilesDir(), "transfers");
+            //noinspection ResultOfMethodCallIgnored
+            inbox.mkdirs();
+            java.io.File dest = new java.io.File(inbox, name);
+            String result = com.jeevesh415.blutoothconnector.internet.HiveNetBridge.requestFile(peerId, name, dest);
+            runOnUiThread(() -> status.setText(
+                    result != null && result.startsWith("ERR:")
+                            ? result
+                            : ("Saved " + dest.getAbsolutePath())));
+        }, "hive-download").start();
     }
 
     private void deleteRemoteFilePrompt(DeviceSession session, String name) {

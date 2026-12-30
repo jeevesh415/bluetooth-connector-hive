@@ -187,6 +187,10 @@ public final class TcpBulkEndpoint implements AutoCloseable {
             int magic = in.readInt();
             bufferedIn.reset();
 
+            if (magic == 0x48525631) {
+                receiveRange(in, out, directory, sessionToken);
+                return;
+            }
             if (magic != 0x42434C32) {
                 throw new java.io.IOException(
                         "Unsupported bulk protocol; BCL2/v3 multipath is required");
@@ -203,6 +207,88 @@ public final class TcpBulkEndpoint implements AutoCloseable {
             }
         } finally {
             java.util.Arrays.fill(sessionToken, (byte) 0);
+        }
+    }
+
+    private void receiveRange(
+            DataInputStream in,
+            DataOutputStream out,
+            File directory,
+            byte[] sessionToken) throws Exception {
+        int tokenLen = in.readInt();
+        if (tokenLen != sessionToken.length) throw new java.io.IOException("bad range token");
+        byte[] presented = new byte[tokenLen];
+        in.readFully(presented);
+        if (!java.security.MessageDigest.isEqual(presented, sessionToken)) {
+            throw new SecurityException("range token mismatch");
+        }
+        String name = in.readUTF();
+        if (name.contains("..") || name.contains("/") || name.contains("\\")) {
+            throw new SecurityException("invalid range name");
+        }
+        long size = in.readLong();
+        long offset = in.readLong();
+        long length = in.readLong();
+        if (size < 0 || offset < 0 || length < 0 || offset + length > size) {
+            throw new java.io.IOException("invalid range");
+        }
+        File part = new File(directory, name + ".part");
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(part, "rw")) {
+            raf.setLength(size);
+            raf.seek(offset);
+            byte[] buf = new byte[64 * 1024];
+            long remaining = length;
+            while (remaining > 0) {
+                int n = in.read(buf, 0, (int) Math.min(buf.length, remaining));
+                if (n < 0) throw new java.io.IOException("range truncated");
+                raf.write(buf, 0, n);
+                remaining -= n;
+            }
+        }
+        File dest = new File(directory, name);
+        if (part.length() >= size) {
+            //noinspection ResultOfMethodCallIgnored
+            part.renameTo(dest);
+        }
+        out.writeUTF("ok");
+        out.flush();
+        if (listener != null && dest.isFile()) listener.onTransferComplete(dest);
+    }
+
+    public static void sendRange(
+            String host,
+            int port,
+            byte[] token,
+            File file,
+            String name,
+            long offset,
+            long length) throws Exception {
+        try (java.net.Socket socket = new java.net.Socket()) {
+            socket.connect(new java.net.InetSocketAddress(host, port), 5000);
+            socket.setTcpNoDelay(true);
+            DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+            DataInputStream in = new DataInputStream(socket.getInputStream());
+            out.writeInt(0x48525631);
+            out.writeInt(token.length);
+            out.write(token);
+            out.writeUTF(name);
+            out.writeLong(file.length());
+            out.writeLong(offset);
+            out.writeLong(length);
+            try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(file, "r")) {
+                raf.seek(offset);
+                byte[] buf = new byte[64 * 1024];
+                long remaining = length;
+                while (remaining > 0) {
+                    int n = raf.read(buf, 0, (int) Math.min(buf.length, remaining));
+                    if (n < 0) throw new java.io.IOException("source truncated");
+                    out.write(buf, 0, n);
+                    remaining -= n;
+                }
+            }
+            out.flush();
+            String ack = in.readUTF();
+            if (!"ok".equals(ack)) throw new java.io.IOException("range rejected");
         }
     }
 

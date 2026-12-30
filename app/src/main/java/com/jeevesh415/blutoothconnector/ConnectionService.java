@@ -811,31 +811,13 @@ public final class ConnectionService extends Service {
     }
 
     private void ensureInternetPrimary() {
-        try {
-            if (!isTcpListening()) {
-                startTcpReceiver(com.jeevesh415.blutoothconnector.transport.TcpControlTransport.DEFAULT_PORT);
-            }
-        } catch (Exception error) {
-            lastTcpError = formatError(error);
-        }
         MultiDeviceManager manager = peers;
         if (manager == null) return;
-        if (overlayListener == null) {
-            overlayListener = new com.jeevesh415.blutoothconnector.internet.OverlayListener(this, manager);
-            try { overlayListener.start(); } catch (Exception error) {
-                lastTcpError = formatError(error);
-            }
-        }
-        if (internetPresence == null) {
-            internetPresence = new com.jeevesh415.blutoothconnector.internet.InternetPresence(
-                    this,
-                    manager,
-                    status -> internetStatus = status);
-            internetPresence.start();
-        }
         try {
+            com.jeevesh415.blutoothconnector.internet.HiveNetBridge.installContext(this);
             java.io.File secret = new java.io.File(getFilesDir(), "hive-iroh.key");
-            String started = com.jeevesh415.blutoothconnector.internet.HiveNetBridge.start(secret);
+            java.io.File inbox = hiveInboxDir();
+            String started = com.jeevesh415.blutoothconnector.internet.HiveNetBridge.start(secret, inbox);
             if (started != null && !started.startsWith("ERR:")) {
                 for (com.jeevesh415.blutoothconnector.internet.PairingStore.Peer peer
                         : com.jeevesh415.blutoothconnector.internet.PairingStore.list(this)) {
@@ -844,12 +826,76 @@ public final class ConnectionService extends Service {
                     }
                 }
                 internetStatus = "Internet ready • iroh " + started;
+                startIrohSessionPump(manager);
             } else if (started != null) {
                 internetStatus = started;
             }
         } catch (Exception error) {
             lastServiceError = formatError(error);
         }
+        if (internetPresence == null) {
+            internetPresence = new com.jeevesh415.blutoothconnector.internet.InternetPresence(
+                    this,
+                    manager,
+                    status -> internetStatus = status);
+            internetPresence.start();
+        }
+    }
+
+    private java.io.File hiveInboxDir() {
+        java.io.File inbox = new java.io.File(getFilesDir(), "transfers");
+        //noinspection ResultOfMethodCallIgnored
+        inbox.mkdirs();
+        return inbox;
+    }
+
+    public java.io.File inboxDir() {
+        return hiveInboxDir();
+    }
+
+    private void startIrohSessionPump(MultiDeviceManager manager) {
+        commandExecutor.execute(() -> {
+            while (!destroyed) {
+                try {
+                    String incoming = com.jeevesh415.blutoothconnector.internet.HiveNetBridge.pollIncomingSession();
+                    if (incoming != null && !incoming.isEmpty()) {
+                        String[] parts = incoming.split("\\|", 2);
+                        long sessionId = Long.parseLong(parts[0]);
+                        String peerId = parts.length > 1 ? parts[1] : "";
+                        String name = peerId;
+                        String kind = "phone";
+                        for (com.jeevesh415.blutoothconnector.internet.PairingStore.Peer peer
+                                : com.jeevesh415.blutoothconnector.internet.PairingStore.list(this)) {
+                            if (peerId.equals(peer.endpointId)) {
+                                name = peer.name;
+                                kind = peer.kind;
+                                break;
+                            }
+                        }
+                        com.jeevesh415.blutoothconnector.internet.IrohSessionStream stream =
+                                new com.jeevesh415.blutoothconnector.internet.IrohSessionStream(sessionId);
+                        if ("desktop".equals(kind)) {
+                            stream.close();
+                        } else {
+                            manager.attachIrohSession("iroh:" + peerId, name, stream.input(), stream.output(), true);
+                        }
+                    } else {
+                        Thread.sleep(150);
+                    }
+                } catch (Exception ignored) {
+                    try { Thread.sleep(300); } catch (InterruptedException e) { return; }
+                }
+            }
+        });
+    }
+
+    public void connectInternetPeer(com.jeevesh415.blutoothconnector.internet.PairingStore.Peer peer) {
+        if (peer == null || peer.endpointId == null || peer.endpointId.isEmpty()) return;
+        MultiDeviceManager manager = peers;
+        if (manager == null) return;
+        com.jeevesh415.blutoothconnector.internet.HiveNetBridge.allow(peer.endpointId);
+        if (peer.desktop()) return;
+        manager.connectIroh(peer.endpointId, peer.name);
     }
 
     public String internetStatus() {
@@ -1705,11 +1751,6 @@ public final class ConnectionService extends Service {
             final int wakePort = intent.getIntExtra(EXTRA_WAKE_PORT, 0);
             runAsync(() -> {
                 ensureReceiverListening();
-                if (!isTcpListening()) {
-                    try {
-                        startTcpReceiver(TcpControlTransport.DEFAULT_PORT);
-                    } catch (Exception ignored) {}
-                }
                 if (wakeHost != null && !wakeHost.isEmpty()
                         && wakePort >= 1 && wakePort <= 65535
                         && TcpControlTransport.isValidHost(wakeHost)) {

@@ -21,18 +21,29 @@ public final class PairingStore {
         public final String lastHost;
         public final int lastPort;
         public final String endpointId;
+        public final String kind;
 
         public Peer(String hiveId, String name, byte[] secret, String lastHost, int lastPort) {
-            this(hiveId, name, secret, lastHost, lastPort, "");
+            this(hiveId, name, secret, lastHost, lastPort, "", "phone");
         }
 
         public Peer(String hiveId, String name, byte[] secret, String lastHost, int lastPort, String endpointId) {
+            this(hiveId, name, secret, lastHost, lastPort, endpointId, "phone");
+        }
+
+        public Peer(String hiveId, String name, byte[] secret, String lastHost, int lastPort,
+                    String endpointId, String kind) {
             this.hiveId = hiveId;
             this.name = name;
             this.secret = secret;
             this.lastHost = lastHost;
             this.lastPort = lastPort;
             this.endpointId = endpointId == null ? "" : endpointId;
+            this.kind = kind == null || kind.isEmpty() ? "phone" : kind;
+        }
+
+        public boolean desktop() {
+            return "desktop".equals(kind);
         }
     }
 
@@ -54,7 +65,8 @@ public final class PairingStore {
                         InternetCrypto.unhex(secretHex),
                         item.optString("host", ""),
                         item.optInt("port", OverlayListener.PORT),
-                        item.optString("endpointId", "")));
+                        item.optString("endpointId", ""),
+                        item.optString("kind", "phone")));
             }
         } catch (Exception ignored) {}
         return out;
@@ -109,7 +121,8 @@ public final class PairingStore {
                 .put("secret", InternetCrypto.hex(peer.secret))
                 .put("host", peer.lastHost == null ? "" : peer.lastHost)
                 .put("port", peer.lastPort)
-                .put("endpointId", peer.endpointId);
+                .put("endpointId", peer.endpointId)
+                .put("kind", peer.kind);
     }
 
     private static SharedPreferences prefs(Context context) {

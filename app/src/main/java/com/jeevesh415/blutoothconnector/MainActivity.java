@@ -2084,8 +2084,12 @@ public final class MainActivity extends Activity {
             desktopSnapshot = new ArrayList<>(discoveredDesktops);
         }
 
+        java.util.List<com.jeevesh415.blutoothconnector.internet.PairingStore.Peer> internetPeers =
+                com.jeevesh415.blutoothconnector.internet.PairingStore.list(this);
+
         if (!hasActive && unpairedOrIdleBonded.isEmpty()
-                && nearbyDevices.isEmpty() && desktopSnapshot.isEmpty()) {
+                && nearbyDevices.isEmpty() && desktopSnapshot.isEmpty()
+                && internetPeers.isEmpty()) {
             hiveDevicesContainer.addView(HiveUi.emptyDevicesCard(
                     this,
                     "No devices connected",
@@ -2107,8 +2111,7 @@ public final class MainActivity extends Activity {
                     android.graphics.Color.parseColor("#34D399"),
                     v -> {
                         if (!requireControllerAccess()) return;
-                        startActivity(new Intent(this, DeviceSessionActivity.class)
-                                .putExtra("peer_address", session.address()));
+                        openSessionControls(session);
                     });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
             lp.bottomMargin = dp(8);
@@ -2196,6 +2199,76 @@ public final class MainActivity extends Activity {
             lp.bottomMargin = dp(8);
             hiveDevicesContainer.addView(row, lp);
         }
+
+        for (com.jeevesh415.blutoothconnector.internet.PairingStore.Peer peer : internetPeers) {
+            if (peer.endpointId == null || peer.endpointId.isEmpty()) continue;
+            DeviceSession live = localPeers == null ? null : localPeers.session("iroh:" + peer.endpointId);
+            if (live != null) continue;
+            boolean desktop = peer.desktop();
+            LinearLayout row = HiveUi.deviceCard(
+                    this,
+                    desktop ? R.drawable.ic_screen : R.drawable.ic_globe,
+                    HiveUi.CYAN,
+                    peer.name,
+                    desktop ? "Computer  •  Tap to control" : "Internet  •  Tap to connect",
+                    HiveUi.MUTED,
+                    v -> openInternetPeer(peer));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+            lp.bottomMargin = dp(8);
+            hiveDevicesContainer.addView(row, lp);
+        }
+    }
+
+    private void openSessionControls(DeviceSession session) {
+        if (session == null) return;
+        for (com.jeevesh415.blutoothconnector.internet.PairingStore.Peer peer
+                : com.jeevesh415.blutoothconnector.internet.PairingStore.list(this)) {
+            if (peer.desktop() && (("iroh:" + peer.endpointId).equals(session.address())
+                    || (session.remoteHiveId != null && session.remoteHiveId.equals(peer.hiveId)))) {
+                startActivity(new Intent(this, DesktopViewerActivity.class)
+                        .putExtra("endpoint_id", peer.endpointId));
+                return;
+            }
+        }
+        startActivity(new Intent(this, DeviceSessionActivity.class)
+                .putExtra("peer_address", session.address()));
+    }
+
+    private void openInternetPeer(com.jeevesh415.blutoothconnector.internet.PairingStore.Peer peer) {
+        if (!requireControllerAccess()) return;
+        if (service == null) {
+            ensureConnectionService();
+            updateStatus("Connection service starting; try again.");
+            return;
+        }
+        new Thread(() -> {
+            try {
+                service.connectInternetPeer(peer);
+                if (peer.desktop()) {
+                    runOnUiThread(() -> startActivity(new Intent(this, DesktopViewerActivity.class)
+                            .putExtra("endpoint_id", peer.endpointId)));
+                    return;
+                }
+                DeviceSession session = null;
+                for (int i = 0; i < 40 && session == null; i++) {
+                    MultiDeviceManager local = peers;
+                    session = local == null ? null : local.session("iroh:" + peer.endpointId);
+                    if (session == null) Thread.sleep(150);
+                }
+                DeviceSession ready = session;
+                runOnUiThread(() -> {
+                    refreshHiveDevices();
+                    if (ready != null) {
+                        startActivity(new Intent(this, DeviceSessionActivity.class)
+                                .putExtra("peer_address", ready.address()));
+                    } else {
+                        updateStatus("Connecting to " + peer.name + " over the internet…");
+                    }
+                });
+            } catch (Exception error) {
+                runOnUiThread(() -> updateStatus("Internet connect failed: " + safeError(error)));
+            }
+        }, "hive-iroh-open").start();
     }
 
     @Override protected void onStart() {
@@ -2250,17 +2323,26 @@ public final class MainActivity extends Activity {
     }
 
     private void showMyPairingCode() {
-        String code = String.format(java.util.Locale.US, "%08d",
-                Math.abs(com.jeevesh415.blutoothconnector.hive.DeviceIdentity.getHiveId(this).hashCode()) % 100_000_000);
+        byte[] raw = com.jeevesh415.blutoothconnector.internet.InternetCrypto.randomBytes(4);
+        int value = ((raw[0] & 0xff) << 24) | ((raw[1] & 0xff) << 16) | ((raw[2] & 0xff) << 8) | (raw[3] & 0xff);
+        String code = String.format(java.util.Locale.US, "%08d", Math.floorMod(value, 100_000_000));
         com.jeevesh415.blutoothconnector.internet.HiveNetBridge.openPairing();
-        String published = com.jeevesh415.blutoothconnector.internet.HiveNetBridge.publishPairing(
-                code, android.os.Build.MODEL);
         new android.app.AlertDialog.Builder(this)
                 .setTitle("Pairing code")
                 .setMessage("Show this code on the other device:\n\n" + code
-                        + "\n\nConfirm the request on this phone when it appears.\n" + published)
+                        + "\n\nConfirm the request on this phone when it appears.")
                 .setPositiveButton("OK", null)
                 .show();
+        new Thread(() -> {
+            for (int i = 0; i < 20; i++) {
+                String published = com.jeevesh415.blutoothconnector.internet.HiveNetBridge.publishPairing(
+                        code, android.os.Build.MODEL);
+                if (published != null && published.startsWith("ERR:") && i == 0) {
+                    runOnUiThread(() -> updateStatus(published));
+                }
+                try { Thread.sleep(30_000); } catch (InterruptedException e) { return; }
+            }
+        }, "hive-pair-publish").start();
         pollPairingConfirmation();
     }
 
@@ -2278,9 +2360,10 @@ public final class MainActivity extends Activity {
                             runOnUiThread(() -> updateStatus(resolved == null ? "Pairing failed" : resolved));
                             return;
                         }
-                        String[] parts = resolved.split("\\|", 2);
+                        String[] parts = resolved.split("\\|", 3);
                         String endpointId = parts[0];
                         String name = parts.length > 1 ? parts[1] : endpointId;
+                        String resolvedKind = parts.length > 2 ? parts[2] : "phone";
                         String result = com.jeevesh415.blutoothconnector.internet.HiveNetBridge.requestPair(
                                 endpointId, android.os.Build.MODEL);
                         if (result != null && result.startsWith("ERR:")) {
@@ -2288,13 +2371,19 @@ public final class MainActivity extends Activity {
                             return;
                         }
                         com.jeevesh415.blutoothconnector.internet.HiveNetBridge.allow(endpointId);
-                        com.jeevesh415.blutoothconnector.internet.PairingStore.put(
-                                this,
+                        String kind = "desktop".equals(resolvedKind) ? "desktop" : "phone";
+                        com.jeevesh415.blutoothconnector.internet.PairingStore.Peer peer =
                                 new com.jeevesh415.blutoothconnector.internet.PairingStore.Peer(
                                         endpointId, name,
                                         com.jeevesh415.blutoothconnector.internet.InternetCrypto.randomBytes(32),
-                                        "", 0, endpointId));
-                        runOnUiThread(() -> updateStatus("Paired with " + name + " over the internet."));
+                                        "", 0, endpointId, kind);
+                        com.jeevesh415.blutoothconnector.internet.PairingStore.put(this, peer);
+                        if (service != null) service.connectInternetPeer(peer);
+                        runOnUiThread(() -> {
+                            refreshHiveDevices();
+                            updateStatus("Paired with " + name + " over the internet.");
+                            openInternetPeer(peer);
+                        });
                     }, "hive-pair").start();
                 })
                 .setNegativeButton("Cancel", null)
@@ -2318,6 +2407,7 @@ public final class MainActivity extends Activity {
                                                 com.jeevesh415.blutoothconnector.internet.InternetCrypto.randomBytes(32),
                                                 "", 0, peer));
                                 updateStatus("Pairing confirmed.");
+                                refreshHiveDevices();
                             })
                             .setNegativeButton("Deny", (d, w) ->
                                     com.jeevesh415.blutoothconnector.internet.HiveNetBridge.confirmPair(peer, false))

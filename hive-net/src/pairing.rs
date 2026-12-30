@@ -5,6 +5,7 @@ pub struct PairingOffer {
     pub code: String,
     pub endpoint_id: String,
     pub name: String,
+    pub kind: String,
 }
 
 pub fn pairing_topic(code: &str) -> String {
@@ -16,9 +17,10 @@ pub fn pairing_topic(code: &str) -> String {
 pub fn publish_pairing(offer: &PairingOffer) -> Result<(), String> {
     let topic = pairing_topic(&offer.code);
     let body = format!(
-        "{{\"id\":\"{}\",\"name\":\"{}\"}}",
+        "{{\"id\":\"{}\",\"name\":\"{}\",\"kind\":\"{}\"}}",
         offer.endpoint_id,
-        offer.name.replace('"', "")
+        offer.name.replace('\\', "\\\\").replace('"', "\\\""),
+        if offer.kind.is_empty() { "phone" } else { offer.kind.as_str() }
     );
     ureq::post(&format!("https://ntfy.sh/{topic}"))
         .timeout(std::time::Duration::from_secs(8))
@@ -29,7 +31,7 @@ pub fn publish_pairing(offer: &PairingOffer) -> Result<(), String> {
 
 pub fn resolve_pairing(code: &str) -> Result<PairingOffer, String> {
     let topic = pairing_topic(code);
-    let url = format!("https://ntfy.sh/{topic}/json?poll=1&since=10m");
+    let url = format!("https://ntfy.sh/{topic}/json?poll=1&since=12h");
     let text = ureq::get(&url)
         .timeout(std::time::Duration::from_secs(8))
         .call()
@@ -45,10 +47,12 @@ pub fn resolve_pairing(code: &str) -> Result<PairingOffer, String> {
         if let Some(message) = extract_raw_message(line) {
             if let Some(id) = extract(&message, "id") {
                 let name = extract(&message, "name").unwrap_or_else(|| "Hive device".into());
+                let kind = extract(&message, "kind").unwrap_or_else(|| "phone".into());
                 return Ok(PairingOffer {
                     code: code.trim().to_ascii_uppercase(),
                     endpoint_id: id,
                     name,
+                    kind,
                 });
             }
         }

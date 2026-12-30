@@ -6,6 +6,8 @@ permissions:
 on:
   push:
     branches: [ main ]
+  pull_request:
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
@@ -32,8 +34,8 @@ jobs:
       - name: Install Linux capture/input libraries
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libxkbcommon-dev
-      - name: Build hive-agent and hive-rendezvous
-        run: cargo build --release -p hive-agent -p hive-rendezvous --target ${{ matrix.target }}
+      - name: Build hive-agent
+        run: cargo build --release -p hive-agent --target ${{ matrix.target }}
       - name: Stage artifact
         shell: bash
         run: |
@@ -41,16 +43,14 @@ jobs:
           mkdir -p dist
           if [[ "${{ runner.os }}" == "Windows" ]]; then
             cp "target/${{ matrix.target }}/release/hive-agent.exe" "dist/${{ matrix.artifact }}"
-            cp "target/${{ matrix.target }}/release/hive-rendezvous.exe" "dist/hive-rendezvous-windows-x86_64.exe"
           else
             cp "target/${{ matrix.target }}/release/hive-agent" "dist/${{ matrix.artifact }}"
-            cp "target/${{ matrix.target }}/release/hive-rendezvous" "dist/hive-rendezvous-${{ matrix.artifact#hive-agent- }}"
           fi
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
           path: dist/*
-      - name: Publish to latest release
+      - name: Publish desktop binaries onto the existing latest release
         if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -60,5 +60,5 @@ jobs:
           if gh release view latest >/dev/null 2>&1; then
             gh release upload latest dist/* --clobber
           else
-            gh release create latest dist/* --title "Latest Hive release" --notes "Desktop hive-agent binaries and Android APK are published from main."
+            echo "latest release is created by the Android APK workflow; desktop assets will upload on the next main build."
           fi

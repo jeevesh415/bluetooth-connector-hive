@@ -1,5 +1,7 @@
 package com.jeevesh415.blutoothconnector.internet;
 
+import android.content.Context;
+
 import java.io.File;
 
 /** Java facade over the iroh internet transport in libhive_net.so. */
@@ -21,9 +23,13 @@ public final class HiveNetBridge {
 
     public static boolean isLoaded() { return LOADED; }
 
-    public static String start(File secretFile) {
+    public static void installContext(Context context) {
+        if (LOADED && context != null) nativeInstallContext(context.getApplicationContext());
+    }
+
+    public static String start(File secretFile, File inboxDir) {
         if (!LOADED) return "ERR:native hive_net library missing";
-        return nativeStart(secretFile.getAbsolutePath());
+        return nativeStart(secretFile.getAbsolutePath(), inboxDir.getAbsolutePath());
     }
 
     public static void allow(String peerId) { if (LOADED) nativeAllow(peerId); }
@@ -41,17 +47,50 @@ public final class HiveNetBridge {
     public static String requestPair(String peerId, String name) {
         return LOADED ? nativeRequestPair(peerId, name) : "ERR:native hive_net library missing";
     }
-    public static byte[] sendControl(String peerId, byte[] payload) {
-        return LOADED ? nativeSendControl(peerId, payload) : "ERR:native missing".getBytes();
+
+    public static long connectControl(String peerId) {
+        return LOADED ? nativeConnectControl(peerId) : -1L;
     }
-    public static String sendFile(String peerId, String name, byte[] payload) {
-        return LOADED ? nativeSendFile(peerId, name, payload) : "ERR:native hive_net library missing";
+    public static String pollIncomingSession() {
+        return LOADED ? nativePollIncomingSession() : "";
     }
+    public static byte[] sessionRead(long sessionId, int max) {
+        return LOADED ? nativeSessionRead(sessionId, max) : new byte[0];
+    }
+    public static boolean sessionWrite(long sessionId, byte[] payload) {
+        return LOADED && nativeSessionWrite(sessionId, payload);
+    }
+    public static void sessionClose(long sessionId) {
+        if (LOADED) nativeSessionClose(sessionId);
+    }
+
+    public static String sendFilePath(String peerId, File file, String name) {
+        return sendFileRange(peerId, file, name, 0L, -1L);
+    }
+    public static String sendFileRange(String peerId, File file, String name, long offset, long length) {
+        return LOADED
+                ? nativeSendFilePath(peerId, file.getAbsolutePath(), name, offset, length)
+                : "ERR:native hive_net library missing";
+    }
+    public static String requestFile(String peerId, String name, File dest) {
+        return LOADED
+                ? nativeRequestFile(peerId, name, dest.getAbsolutePath())
+                : "ERR:native hive_net library missing";
+    }
+    public static String fileProgress() {
+        return LOADED ? nativeFileProgress() : "";
+    }
+
+    public static String startScreen(String peerId) {
+        return LOADED ? nativeStartScreen(peerId) : "ERR:native hive_net library missing";
+    }
+    public static void stopScreen() { if (LOADED) nativeStopScreen(); }
     public static byte[] latestScreen() {
         return LOADED ? nativeLatestScreen() : new byte[0];
     }
 
-    private static native String nativeStart(String secretPath);
+    private static native void nativeInstallContext(Context context);
+    private static native String nativeStart(String secretPath, String inboxPath);
     private static native void nativeAllow(String peerId);
     private static native void nativeOpenPairing();
     private static native String nativePollPairRequest();
@@ -59,7 +98,16 @@ public final class HiveNetBridge {
     private static native String nativeResolvePairing(String code);
     private static native String nativePublishPairing(String code, String name);
     private static native String nativeRequestPair(String peerId, String name);
-    private static native byte[] nativeSendControl(String peerId, byte[] payload);
-    private static native String nativeSendFile(String peerId, String name, byte[] payload);
+    private static native long nativeConnectControl(String peerId);
+    private static native String nativePollIncomingSession();
+    private static native byte[] nativeSessionRead(long sessionId, int max);
+    private static native boolean nativeSessionWrite(long sessionId, byte[] payload);
+    private static native void nativeSessionClose(long sessionId);
+    private static native String nativeSendFilePath(
+            String peerId, String path, String name, long offset, long length);
+    private static native String nativeRequestFile(String peerId, String name, String dest);
+    private static native String nativeFileProgress();
+    private static native String nativeStartScreen(String peerId);
+    private static native void nativeStopScreen();
     private static native byte[] nativeLatestScreen();
 }
