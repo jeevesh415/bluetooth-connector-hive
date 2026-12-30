@@ -299,8 +299,15 @@ public final class RemoteInputAccessibilityService extends AccessibilityService 
 
     @SuppressWarnings("deprecation")
     private float[] toPixels(float x, float y) {
-        if (x > 1f || y > 1f) return new float[] {x, y};
-        android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
+        if (x < 0f || y < 0f || x > 1f || y > 1f) return new float[] {x, y};
+        DisplayManager dm = getSystemService(DisplayManager.class);
+        android.view.Display display = dm == null ? null : dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+        android.util.DisplayMetrics metrics = new android.util.DisplayMetrics();
+        if (display != null) {
+            display.getRealMetrics(metrics);
+        } else {
+            metrics = getResources().getDisplayMetrics();
+        }
         return new float[] {x * metrics.widthPixels, y * metrics.heightPixels};
     }
 

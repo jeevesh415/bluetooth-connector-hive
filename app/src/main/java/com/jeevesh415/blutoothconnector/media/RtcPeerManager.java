@@ -194,7 +194,7 @@ public final class RtcPeerManager implements AutoCloseable {
                                     int fps) {
         if (closed.get()) throw new IllegalStateException("RTC manager closed");
         if (session == null) throw new IllegalArgumentException("session");
-        stopAndNotifyPeer(session);
+        stopAndNotifyPeer(session, false);
         try {
             send(session, Protocol.RTC_CAMERA_START,
                     new JSONObject()
@@ -252,7 +252,7 @@ public final class RtcPeerManager implements AutoCloseable {
     public void requestRemoteAudio(DeviceSession session) {
         if (closed.get()) throw new IllegalStateException("RTC manager closed");
         if (session == null) throw new IllegalArgumentException("session");
-        stopAndNotifyPeer(session);
+        stopAndNotifyPeer(session, false);
         send(session, Protocol.RTC_AUDIO_START, new JSONObject());
     }
 
@@ -624,7 +624,7 @@ public final class RtcPeerManager implements AutoCloseable {
         notifyState(peer, "stopped");
     }
 
-    private void stopAndNotifyPeer(DeviceSession session) {
+    private void stopAndNotifyPeer(DeviceSession session, boolean emitStopped) {
         if (session == null) return;
         String peer = session.address();
         PeerState state = peers.get(peer);
@@ -637,7 +637,9 @@ public final class RtcPeerManager implements AutoCloseable {
             }
         }
         stop(peer);
-        notifyState(peer, "stopped");
+        if (emitStopped) {
+            notifyState(peer, "stopped");
+        }
     }
 
     public void stop(String peerAddress) {

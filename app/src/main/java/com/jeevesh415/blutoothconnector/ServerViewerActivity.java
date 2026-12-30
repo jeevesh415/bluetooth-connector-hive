@@ -144,14 +144,20 @@ public final class ServerViewerActivity extends Activity {
         byte[] localKey = com.jeevesh415.blutoothconnector.security.SessionAuthenticator.publicKey(this);
         byte[] localNonce = com.jeevesh415.blutoothconnector.security.SessionAuthenticator.newNonce(
                 new java.security.SecureRandom());
+        java.security.KeyPair localEph = com.jeevesh415.blutoothconnector.security.SessionAuthenticator.generateEphemeralKeyPair();
+        byte[] localEphPub = localEph.getPublic().getEncoded();
         writeFrame(new JSONObject()
                 .put("v", 1).put("type", "HELLO").put("seq", 1).put("ts", System.currentTimeMillis())
                 .put("payload", new JSONObject()
                         .put("identityKey", android.util.Base64.encodeToString(localKey, android.util.Base64.NO_WRAP))
                         .put("authNonce", android.util.Base64.encodeToString(localNonce, android.util.Base64.NO_WRAP))
-                        .put("hiveId", "phone")));
+                        .put("ephKey", android.util.Base64.encodeToString(localEphPub, android.util.Base64.NO_WRAP))
+                        .put("hiveId", com.jeevesh415.blutoothconnector.hive.DeviceIdentity.getHiveId(this))));
         byte[] remoteKey = null;
         byte[] remoteNonce = null;
+        byte[] remoteEph = null;
+        boolean remoteAuthVerified = false;
+        boolean hiveProofSent = false;
         boolean authed = false;
         for (int i = 0; i < 16 && !authed; i++) {
             JSONObject frame = readFrame(in);
@@ -161,8 +167,22 @@ public final class ServerViewerActivity extends Activity {
             if ("HELLO".equals(type)) {
                 remoteKey = android.util.Base64.decode(payload.optString("identityKey", ""), android.util.Base64.NO_WRAP);
                 remoteNonce = android.util.Base64.decode(payload.optString("authNonce", ""), android.util.Base64.NO_WRAP);
-                byte[] transcript = com.jeevesh415.blutoothconnector.security.SessionAuthenticator.transcript(
-                        localKey, localNonce, remoteKey, remoteNonce);
+                String encodedEph = payload.optString("ephKey", "");
+                remoteEph = encodedEph.isEmpty()
+                        ? null
+                        : android.util.Base64.decode(encodedEph, android.util.Base64.NO_WRAP);
+                if (com.jeevesh415.blutoothconnector.security.SessionAuthenticator.parseAndValidateP256PublicKey(remoteKey) == null) {
+                    throw new SecurityException("invalid server identity key");
+                }
+                if (remoteEph != null
+                        && com.jeevesh415.blutoothconnector.security.SessionAuthenticator.parseAndValidateP256PublicKey(remoteEph) == null) {
+                    throw new SecurityException("invalid server ephemeral key");
+                }
+                byte[] transcript = remoteEph != null
+                        ? com.jeevesh415.blutoothconnector.security.SessionAuthenticator.transcript(
+                                localKey, localNonce, localEphPub, remoteKey, remoteNonce, remoteEph)
+                        : com.jeevesh415.blutoothconnector.security.SessionAuthenticator.transcript(
+                                localKey, localNonce, remoteKey, remoteNonce);
                 byte[] signature = com.jeevesh415.blutoothconnector.security.SessionAuthenticator.sign(this, transcript);
                 writeFrame(new JSONObject()
                         .put("v", 1).put("type", "AUTH").put("seq", 2).put("ts", System.currentTimeMillis())
@@ -170,17 +190,24 @@ public final class ServerViewerActivity extends Activity {
                                 .put("identityKey", android.util.Base64.encodeToString(localKey, android.util.Base64.NO_WRAP))
                                 .put("signature", android.util.Base64.encodeToString(signature, android.util.Base64.NO_WRAP))));
             } else if ("AUTH".equals(type) && remoteKey != null && remoteNonce != null) {
-                byte[] transcript = com.jeevesh415.blutoothconnector.security.SessionAuthenticator.transcript(
-                        localKey, localNonce, remoteKey, remoteNonce);
+                byte[] transcript = remoteEph != null
+                        ? com.jeevesh415.blutoothconnector.security.SessionAuthenticator.transcript(
+                                localKey, localNonce, localEphPub, remoteKey, remoteNonce, remoteEph)
+                        : com.jeevesh415.blutoothconnector.security.SessionAuthenticator.transcript(
+                                localKey, localNonce, remoteKey, remoteNonce);
                 byte[] signature = android.util.Base64.decode(payload.optString("signature", ""), android.util.Base64.NO_WRAP);
                 if (!com.jeevesh415.blutoothconnector.security.SessionAuthenticator.verify(remoteKey, transcript, signature)) {
                     throw new SecurityException("server AUTH failed");
                 }
+                remoteAuthVerified = true;
                 writeFrame(new JSONObject()
                         .put("v", 1).put("type", "AUTH_OK").put("seq", 3).put("ts", System.currentTimeMillis())
                         .put("payload", new JSONObject().put("fingerprint",
                                 com.jeevesh415.blutoothconnector.security.SessionAuthenticator.publicKeyFingerprint(remoteKey))));
             } else if ("HIVE_CHALLENGE".equals(type)) {
+                if (!remoteAuthVerified) {
+                    throw new SecurityException("server sent HIVE_CHALLENGE before AUTH");
+                }
                 String nonce = payload.optString("nonce", "");
                 String controller = HiveNetBridge.endpointId();
                 String signature = com.jeevesh415.blutoothconnector.hive.HiveMembership.signProof(
@@ -194,22 +221,31 @@ public final class ServerViewerActivity extends Activity {
                                 .put("sig", signature)
                                 .put("controller", controller)
                                 .put("node", endpointId)));
+                hiveProofSent = true;
                 authed = true;
-            } else if ("AUTH_OK".equals(type) || "CAPABILITIES".equals(type)) {
-                authed = true;
+            } else if (("AUTH_OK".equals(type) || "CAPABILITIES".equals(type)) && remoteAuthVerified) {
+                if (!com.jeevesh415.blutoothconnector.hive.HiveMembership.isEnrolled(this) || hiveProofSent) {
+                    authed = true;
+                }
             }
         }
-        if (!authed) throw new IllegalStateException("server did not finish authentication");
+        if (!remoteAuthVerified || !authed) {
+            throw new IllegalStateException("server did not finish authentication");
+        }
         new Thread(() -> drain(stream), "server-viewer-replies").start();
     }
 
     private void drain(IrohSessionStream stream) {
         try {
             DataInputStream in = new DataInputStream(stream.input());
-            while (open) {
+            while (open && !isFinishing() && !isDestroyed()) {
                 JSONObject frame = readFrame(in);
                 String text = frame.toString();
-                runOnUiThread(() -> output.append(text + "\n"));
+                runOnUiThread(() -> {
+                    if (open && !isFinishing() && !isDestroyed()) {
+                        output.append(text + "\n");
+                    }
+                });
             }
         } catch (Exception ignored) {}
     }

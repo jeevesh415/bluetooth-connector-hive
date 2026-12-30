@@ -17,6 +17,8 @@ public class MediaShareStateTest {
         assertFalse(MediaShareState.isTerminal("camera:back"));
         assertFalse(MediaShareState.isTerminal("audio:live"));
         assertFalse(MediaShareState.isTerminal("peer:CONNECTED"));
+        assertFalse(MediaShareState.isTerminal("control:closed"));
+        assertFalse(MediaShareState.isTerminal("channel:stopped"));
         assertFalse(MediaShareState.isTerminal(null));
     }
 }

@@ -915,7 +915,11 @@ public final class ConnectionService extends Service {
         }
         ensureServiceStarted();
         syncForegroundServiceType();
-        hiveScreen.start(resultCode, projectionData);
+        if (!hiveScreen.start(resultCode, projectionData)) {
+            synchronized (lifecycleLock) {
+                activeScreenPeers.remove("hive-controller");
+            }
+        }
         syncForegroundServiceTypeSafe();
     }
 
@@ -1049,6 +1053,9 @@ public final class ConnectionService extends Service {
                 return;
             }
             if (Protocol.PAIR_INTERNET.equals(frame.type)) {
+                if (!session.authenticated) {
+                    throw new SecurityException("Internet pairing requires an authenticated session");
+                }
                 handlePairInternet(session, frame);
                 return;
             }
@@ -1195,11 +1202,12 @@ public final class ConnectionService extends Service {
         }
 
         String identityKey = SessionAuthenticator.identityPeerKey(remoteKey);
-        byte[] pinned = SessionAuthenticator.pinnedPeer(this, identityKey);
-        if (pinned == null) {
-            pinned = SessionAuthenticator.pinnedPeer(this, session.address());
+        byte[] pinnedById = SessionAuthenticator.pinnedPeer(this, identityKey);
+        if (pinnedById != null && !MessageDigest.isEqual(pinnedById, remoteKey)) {
+            throw new SecurityException("Peer application identity changed");
         }
-        if (pinned != null && !MessageDigest.isEqual(pinned, remoteKey)) {
+        byte[] pinnedByAddr = SessionAuthenticator.pinnedPeer(this, session.address());
+        if (pinnedByAddr != null && !MessageDigest.isEqual(pinnedByAddr, remoteKey)) {
             throw new SecurityException("Peer application identity changed");
         }
 
@@ -1208,12 +1216,6 @@ public final class ConnectionService extends Service {
         session.remoteEphemeralKey = remoteEphKey;
         String hiveId = frame.payload.optString("hiveId", "");
         if (!hiveId.isEmpty()) session.remoteHiveId = hiveId;
-        if (session.isIpSession()) {
-            MultiDeviceManager manager = peers;
-            if (manager != null) {
-                manager.rekeySession(session, identityKey);
-            }
-        }
         sendAuth(session);
     }
 
@@ -1333,12 +1335,17 @@ public final class ConnectionService extends Service {
                 && session.remoteAuthVerified
                 && session.authOkReceived) {
             if (!session.irohTransport) session.connection.requireEncryptedRx();
+            if (session.isIpSession() && session.remoteIdentityKey != null) {
+                MultiDeviceManager manager = peers;
+                if (manager != null) {
+                    manager.rekeySession(session, SessionAuthenticator.identityPeerKey(session.remoteIdentityKey));
+                }
+            }
             session.clearEphemeralKeys();
             session.authenticated = true;
             runAsync(() -> sendCapabilities(session));
             offerInternetPairing(session);
             offerHiveChallenge(session);
-            offerHiveEnrollment(session);
         }
     }
 
@@ -1402,6 +1409,10 @@ public final class ConnectionService extends Service {
         }
         if (Protocol.HIVE_PROOF.equals(frame.type)) {
             String nonce = session.hiveNonceHex == null ? "" : session.hiveNonceHex;
+            session.hiveNonceHex = null;
+            if (nonce.isEmpty()) {
+                throw new SecurityException("Unexpected hive proof without active challenge");
+            }
             String signature = frame.payload.optString("sig", "");
             String controllerId = frame.payload.optString("controller", "");
             String nodeId = frame.payload.optString("node", session.address());
@@ -1509,6 +1520,9 @@ public final class ConnectionService extends Service {
     private void syncAwarePeerKey(DeviceSession session, Frame frame) {
         WifiAwarePathManager localAware = wifiAware;
         if (localAware == null) return;
+        if (com.jeevesh415.blutoothconnector.hive.HiveMembership.isEnrolled(this) && !session.hiveProved) {
+            return;
+        }
         if (!BulkTransferAuthorization.isAuthorized(this, session.address())) {
             return;
         }

@@ -27,7 +27,7 @@ public final class ScreenShareConsentActivity extends Activity {
                     .setAction(ConnectionService.ACTION_HIVE_SCREEN)
                     .putExtra("resultCode", resultCode)
                     .putExtra("projection", data);
-            startService(start);
+            startForegroundService(start);
         }
         finish();
     }

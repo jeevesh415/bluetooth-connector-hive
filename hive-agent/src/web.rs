@@ -369,19 +369,8 @@ fn list_devices(plane: &PhonePlane) -> Result<String, String> {
     Ok(json)
 }
 
-fn enroll_peer(plane: &PhonePlane, pair_code: &str) -> Result<String, String> {
-    let offer = hive_net::resolve_pairing(pair_code)?;
-    let net = iroh_net().ok_or("internet transport is not ready")?;
-    net.allow_peer(&offer.endpoint_id);
-    net.request_pair(&offer.endpoint_id, &plane.node_name)?;
-    let hive = plane.hive.lock().ok().map(|h| h.clone()).unwrap_or_default();
-    let session = net.connect_control(&offer.endpoint_id)?;
-    let enroll = format!(
-        "{{\"v\":1,\"type\":\"HIVE_ENROLL\",\"seq\":2,\"ts\":1,\"payload\":{{\"salt\":\"{}\",\"pub\":\"{}\",\"topic\":\"{}\",\"bootstrap\":\"{}\"}}}}",
-        hive.salt_hex, hive.public_hex, hive.topic, hive.bootstrap
-    );
-    let _ = write_session(&net, session, &enroll);
-    Ok(format!("enrollment requested for {}", offer.name))
+fn enroll_peer(_plane: &PhonePlane, _pair_code: &str) -> Result<String, String> {
+    Err("enroll each device by entering the hive code directly on that device".into())
 }
 
 fn screen_jpeg(peer_id: &str, plane: &PhonePlane) -> Result<Vec<u8>, String> {
@@ -455,14 +444,28 @@ fn run_terminal(body: &str, plane: &PhonePlane) -> Result<String, String> {
     }
     net.terminal_write(line.as_bytes())?;
     let mut out = String::new();
-    for _ in 0..20 {
-        if let Some(chunk) = net.terminal_read() {
+    let mut idle_ticks = 0u32;
+    for _ in 0..30 {
+        let mut got_any = false;
+        while let Some(chunk) = net.terminal_read() {
+            got_any = true;
             out.push_str(&String::from_utf8_lossy(&chunk));
-            if out.contains('\n') && out.len() > 2 {
+            if out.len() >= 64 * 1024 {
                 break;
             }
         }
-        thread::sleep(Duration::from_millis(100));
+        if out.len() >= 64 * 1024 {
+            break;
+        }
+        if got_any {
+            idle_ticks = 0;
+        } else if !out.is_empty() {
+            idle_ticks += 1;
+            if idle_ticks >= 4 {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(80));
     }
     let _ = plane;
     Ok(out)
@@ -512,35 +515,55 @@ fn prove_and_ready(net: &hive_net::HiveNet, peer_id: &str, plane: &PhonePlane) -
             b64_local(&signature)
         );
         write_session(net, session, &auth)?;
-    }
-    if let Some(code) = controller_code() {
-        for _ in 0..8 {
+        let mut remote_auth_verified = false;
+        let mut challenge_sent = false;
+        for _ in 0..12 {
             let frame = read_session(net, session).unwrap_or_default();
-            if frame.contains("HIVE_CHALLENGE") {
-                let nonce = json_field(&frame, "nonce");
-                let salt = hive_core::hive_auth::unhex(&controller_salt())?;
-                let nonce_bytes = hive_core::hive_auth::unhex(&nonce)?;
-                let controller = net.endpoint_id();
-                let sig = hive_core::hive_auth::sign_challenge(
-                    &code,
-                    &salt,
-                    &nonce_bytes,
-                    peer_id,
-                    &controller,
-                )?;
-                let proof = format!(
-                    "{{\"v\":1,\"type\":\"HIVE_PROOF\",\"seq\":5,\"ts\":1,\"payload\":{{\"sig\":\"{}\",\"controller\":\"{}\",\"node\":\"{}\"}}}}",
-                    hive_core::hive_auth::hex(&sig),
-                    controller,
-                    peer_id
+            if frame.contains("\"AUTH\"") && !frame.contains("AUTH_OK") {
+                let remote_sig = b64_decode_local(&json_field(&frame, "signature")).unwrap_or_default();
+                verify_p256_der(&remote_key, &transcript, &remote_sig)?;
+                remote_auth_verified = true;
+                let ok = format!(
+                    "{{\"v\":1,\"type\":\"AUTH_OK\",\"seq\":3,\"ts\":1,\"payload\":{{\"fingerprint\":\"{}\"}}}}",
+                    android_fingerprint(plane.public_spki())
                 );
-                write_session(net, session, &proof)?;
-                break;
-            }
-            if frame.contains("AUTH_OK") || frame.contains("CAPABILITIES") {
-                continue;
+                write_session(net, session, &ok)?;
+            } else if frame.contains("HIVE_CHALLENGE") {
+                if !remote_auth_verified {
+                    return Err("peer sent HIVE_CHALLENGE before AUTH".into());
+                }
+                if let Some(code) = controller_code() {
+                    let nonce = json_field(&frame, "nonce");
+                    let salt = hive_core::hive_auth::unhex(&controller_salt())?;
+                    let nonce_bytes = hive_core::hive_auth::unhex(&nonce)?;
+                    let controller = net.endpoint_id();
+                    let sig = hive_core::hive_auth::sign_challenge(
+                        &code,
+                        &salt,
+                        &nonce_bytes,
+                        peer_id,
+                        &controller,
+                    )?;
+                    let proof = format!(
+                        "{{\"v\":1,\"type\":\"HIVE_PROOF\",\"seq\":5,\"ts\":1,\"payload\":{{\"sig\":\"{}\",\"controller\":\"{}\",\"node\":\"{}\"}}}}",
+                        hive_core::hive_auth::hex(&sig),
+                        controller,
+                        peer_id
+                    );
+                    write_session(net, session, &proof)?;
+                    challenge_sent = true;
+                    break;
+                }
+            } else if frame.contains("AUTH_OK") || frame.contains("CAPABILITIES") {
+                if remote_auth_verified && controller_code().is_none() {
+                    break;
+                }
             }
         }
+        if !remote_auth_verified {
+            return Err("peer did not verify AUTH".into());
+        }
+        let _ = challenge_sent;
     }
     Ok(session)
 }
@@ -604,11 +627,17 @@ fn request_is_local(req: &str) -> bool {
         let lower = line.to_ascii_lowercase();
         if let Some(host) = lower.strip_prefix("host:") {
             let host = host.trim();
-            host_ok = host.starts_with("127.0.0.1:") || host.starts_with("localhost:");
+            host_ok = host == "127.0.0.1:47820" || host == "localhost:47820";
         }
         if let Some(origin) = lower.strip_prefix("origin:") {
             let origin = origin.trim();
             if origin != "http://127.0.0.1:47820" && origin != "http://localhost:47820" {
+                return false;
+            }
+        }
+        if let Some(site) = lower.strip_prefix("sec-fetch-site:") {
+            let site = site.trim();
+            if site == "cross-site" {
                 return false;
             }
         }

@@ -14,12 +14,14 @@ public final class MediaShareState {
                 || "stopped".equals(normalized)) {
             return true;
         }
-        return normalized.endsWith(":closed")
-                || normalized.endsWith(":failed")
-                || normalized.endsWith(":stopped")
-                || "peer:closed".equals(normalized)
+        return "peer:closed".equals(normalized)
                 || "peer:failed".equals(normalized)
+                || "peer:disconnected".equals(normalized)
                 || "ice:failed".equals(normalized)
-                || "mediaprojection:stopped".equals(normalized);
+                || "ice:closed".equals(normalized)
+                || "mediaprojection:stopped".equals(normalized)
+                || "screen:stopped".equals(normalized)
+                || "camera:stopped".equals(normalized)
+                || "audio:stopped".equals(normalized);
     }
 }

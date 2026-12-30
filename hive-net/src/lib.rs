@@ -47,7 +47,7 @@ struct Inner {
     proof_grants: Mutex<HashSet<String>>,
     hive_public: Mutex<Option<[u8; 32]>>,
     controller_seed: Mutex<Option<[u8; 32]>>,
-    proof_limiter: Mutex<hive_core::hive_auth::AttemptLimiter>,
+    proof_limiter: Mutex<HashMap<String, hive_core::hive_auth::AttemptLimiter>>,
     pairing_open: AtomicBool,
     pending_pair: Mutex<Option<String>>,
     pair_denied: Mutex<HashSet<String>>,
@@ -124,7 +124,7 @@ impl HiveNet {
             proof_grants: Mutex::new(HashSet::new()),
             hive_public: Mutex::new(None),
             controller_seed: Mutex::new(None),
-            proof_limiter: Mutex::new(hive_core::hive_auth::AttemptLimiter::default()),
+            proof_limiter: Mutex::new(HashMap::new()),
             pairing_open: AtomicBool::new(false),
             pending_pair: Mutex::new(None),
             pair_denied: Mutex::new(HashSet::new()),
@@ -220,6 +220,14 @@ impl HiveNet {
             .map(|grants| grants.contains(peer_id))
             .unwrap_or(false);
         paired || proved
+    }
+
+    pub fn is_hive_proved(&self, peer_id: &str) -> bool {
+        self.inner
+            .proof_grants
+            .lock()
+            .map(|grants| grants.contains(peer_id))
+            .unwrap_or(false)
     }
 
     pub fn set_hive_public_key(&self, public_hex: &str) -> Result<(), String> {
@@ -699,18 +707,27 @@ impl HiveNet {
                         handle_proof(inner, conn, peer_id).await;
                         return;
                     }
+                    let enrolled = inner
+                        .hive_public
+                        .lock()
+                        .map(|slot| slot.is_some())
+                        .unwrap_or(true);
+                    let proved = inner
+                        .proof_grants
+                        .lock()
+                        .map(|set| set.contains(&peer_id))
+                        .unwrap_or(false);
                     let paired = inner
                         .allowed
                         .lock()
                         .map(|set| set.contains(&peer_id))
-                        .unwrap_or(false)
-                        || inner
-                            .proof_grants
-                            .lock()
-                            .map(|set| set.contains(&peer_id))
-                            .unwrap_or(false);
-                    if !paired {
-                        conn.close(1u8.into(), b"unpaired");
+                        .unwrap_or(false);
+                    let authorized = if enrolled { proved } else { paired || proved };
+                    if !authorized {
+                        conn.close(
+                            1u8.into(),
+                            if enrolled { b"hive-proof-required" } else { b"unpaired" },
+                        );
                         return;
                     }
                     if alpn == CONTROL_ALPN {
@@ -756,7 +773,18 @@ async fn handle_proof(inner: Arc<Inner>, conn: Connection, peer_id: String) {
     let locked_out = inner
         .proof_limiter
         .lock()
-        .map(|limiter| limiter.check(now).is_err())
+        .map(|mut limiters| {
+            if limiters.len() >= 256 && !limiters.contains_key(&peer_id) {
+                limiters.retain(|_, limiter| limiter.check(now).is_err());
+            }
+            if limiters.len() >= 256 && !limiters.contains_key(&peer_id) {
+                return true;
+            }
+            limiters
+                .get(&peer_id)
+                .map(|limiter| limiter.check(now).is_err())
+                .unwrap_or(false)
+        })
         .unwrap_or(true);
     if locked_out {
         let _ = write_frame(&mut send, b"no").await;
@@ -767,10 +795,12 @@ async fn handle_proof(inner: Arc<Inner>, conn: Connection, peer_id: String) {
         let _ = write_frame(&mut send, b"no").await;
         return;
     };
+    let Ok(rand) = hive_core::crypto::random_bytes_32() else {
+        let _ = write_frame(&mut send, b"no").await;
+        return;
+    };
     let mut nonce = [0u8; 16];
-    if let Ok(rand) = hive_core::crypto::random_bytes_32() {
-        nonce.copy_from_slice(&rand[..16]);
-    }
+    nonce.copy_from_slice(&rand[..16]);
     if write_frame(&mut send, &nonce).await.is_err() {
         return;
     }
@@ -790,15 +820,21 @@ async fn handle_proof(inner: Arc<Inner>, conn: Connection, peer_id: String) {
     );
     if ok {
         if let Ok(mut grants) = inner.proof_grants.lock() {
-            grants.insert(peer_id);
+            grants.insert(peer_id.clone());
         }
-        if let Ok(mut limiter) = inner.proof_limiter.lock() {
-            limiter.record_success();
+        if let Ok(mut limiters) = inner.proof_limiter.lock() {
+            if let Some(limiter) = limiters.get_mut(&peer_id) {
+                limiter.record_success();
+            }
+            limiters.remove(&peer_id);
         }
         let _ = write_frame(&mut send, b"yes").await;
     } else {
-        if let Ok(mut limiter) = inner.proof_limiter.lock() {
-            limiter.record_failure(now);
+        if let Ok(mut limiters) = inner.proof_limiter.lock() {
+            limiters
+                .entry(peer_id)
+                .or_default()
+                .record_failure(now);
         }
         let _ = write_frame(&mut send, b"no").await;
     }
@@ -834,11 +870,18 @@ async fn handle_screen(inner: Arc<Inner>, conn: Connection, peer_id: String) {
             return;
         }
         let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        {
+            let Ok(mut slot) = inner.screen_request.lock() else {
+                return;
+            };
+            if slot.as_deref().is_some_and(|active| active != peer_id) {
+                conn.close(1u8.into(), b"screen-busy");
+                return;
+            }
+            *slot = Some(peer_id.clone());
+        }
         if let Ok(mut slot) = inner.screen_out.lock() {
             *slot = Some(tx);
-        }
-        if let Ok(mut slot) = inner.screen_request.lock() {
-            *slot = Some(peer_id);
         }
         while let Some(jpeg) = rx.recv().await {
             if write_frame(&mut send, &jpeg).await.is_err() {
@@ -846,10 +889,12 @@ async fn handle_screen(inner: Arc<Inner>, conn: Connection, peer_id: String) {
             }
         }
         if let Ok(mut slot) = inner.screen_request.lock() {
-            *slot = None;
-        }
-        if let Ok(mut slot) = inner.screen_out.lock() {
-            *slot = None;
+            if slot.as_deref() == Some(peer_id.as_str()) {
+                *slot = None;
+                if let Ok(mut out) = inner.screen_out.lock() {
+                    *out = None;
+                }
+            }
         }
         let _ = send.finish();
     }
@@ -861,6 +906,21 @@ async fn handle_terminal(inner: Arc<Inner>, conn: Connection, peer_id: String) {
         conn.close(1u8.into(), b"terminal disabled");
         return;
     }
+    let enrolled = inner
+        .hive_public
+        .lock()
+        .map(|slot| slot.is_some())
+        .unwrap_or(true);
+    if enrolled
+        && !inner
+            .proof_grants
+            .lock()
+            .map(|grants| grants.contains(&peer_id))
+            .unwrap_or(false)
+    {
+        conn.close(1u8.into(), b"hive-proof-required");
+        return;
+    }
     let Ok((mut send, mut recv)) = conn.accept_bi().await else {
         return;
     };
@@ -870,14 +930,21 @@ async fn handle_terminal(inner: Arc<Inner>, conn: Connection, peer_id: String) {
     }
     let (to_shell, shell_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (from_shell, mut shell_out) = mpsc::unbounded_channel::<Vec<u8>>();
+    {
+        let Ok(mut slot) = inner.terminal_request.lock() else {
+            return;
+        };
+        if slot.as_deref().is_some_and(|active| active != peer_id) {
+            conn.close(1u8.into(), b"terminal-busy");
+            return;
+        }
+        *slot = Some(peer_id.clone());
+    }
     if let Ok(mut slot) = inner.terminal_in.lock() {
         *slot = Some(shell_rx);
     }
     if let Ok(mut slot) = inner.terminal_out.lock() {
         *slot = Some(from_shell);
-    }
-    if let Ok(mut slot) = inner.terminal_request.lock() {
-        *slot = Some(peer_id);
     }
     loop {
         tokio::select! {
@@ -894,7 +961,9 @@ async fn handle_terminal(inner: Arc<Inner>, conn: Connection, peer_id: String) {
         }
     }
     if let Ok(mut slot) = inner.terminal_request.lock() {
-        *slot = None;
+        if slot.as_deref() == Some(peer_id.as_str()) {
+            *slot = None;
+        }
     }
 }
 

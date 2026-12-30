@@ -33,9 +33,7 @@ pub struct PhonePlane {
     pub remote_active: Arc<AtomicBool>,
     pub allow_control: Arc<AtomicBool>,
     pub hive: Arc<Mutex<HiveRecord>>,
-    proof_limiter: Arc<Mutex<hive_core::hive_auth::AttemptLimiter>>,
-    hive_proved: Arc<AtomicBool>,
-    challenge_nonce: Arc<Mutex<String>>,
+    proof_limiter: Arc<Mutex<HashMap<String, hive_core::hive_auth::AttemptLimiter>>>,
 }
 
 #[derive(Clone, Default)]
@@ -88,9 +86,7 @@ impl PhonePlane {
             remote_active: Arc::new(AtomicBool::new(false)),
             allow_control: Arc::new(AtomicBool::new(true)),
             hive: Arc::new(Mutex::new(load_hive())),
-            proof_limiter: Arc::new(Mutex::new(hive_core::hive_auth::AttemptLimiter::default())),
-            hive_proved: Arc::new(AtomicBool::new(false)),
-            challenge_nonce: Arc::new(Mutex::new(String::new())),
+            proof_limiter: Arc::new(Mutex::new(HashMap::new())),
         });
         let lan = bind_host == "0.0.0.0" || std::env::var("HIVE_LAN").ok().as_deref() == Some("1");
         if lan {
@@ -241,8 +237,8 @@ impl Read for OverlayReader {
 impl Write for OverlayWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let cipher = Aes256Gcm::new_from_slice(&self.key).unwrap();
-        let mut iv = [0u8; 12];
-        getrandom_12(&mut iv);
+        let iv = getrandom_12()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
         let nonce = Nonce::from_slice(&iv);
         let ct = cipher
             .encrypt(nonce, buf)
@@ -281,8 +277,16 @@ fn run_json_session(
     let mut seq = 1u64;
     let mut remote_key: Option<Vec<u8>> = None;
     let mut remote_nonce: Option<Vec<u8>> = None;
+    let mut remote_auth_verified = false;
     let mut authenticated = false;
+    let mut hive_proved = false;
+    let mut challenge_nonce = String::new();
     let mut remote_id = String::new();
+    let limiter_key = if peer_id.is_empty() {
+        "direct".to_string()
+    } else {
+        peer_id.to_string()
+    };
 
     loop {
         let frame = read_json(reader)?;
@@ -329,6 +333,7 @@ fn run_json_session(
                 remote_nonce.as_ref().ok_or("nonce")?,
             )?;
             verify_p256(&presented, &transcript, &signature)?;
+            remote_auth_verified = true;
             seq += 1;
             write_json(
                 writer,
@@ -342,6 +347,9 @@ fn run_json_session(
                 ),
             )?;
         } else if typ == "AUTH_OK" {
+            if !remote_auth_verified {
+                return Err("AUTH_OK before peer AUTH verification".into());
+            }
             authenticated = true;
             seq += 1;
             write_json(writer, &capabilities_frame(seq, &plane))?;
@@ -368,23 +376,37 @@ fn run_json_session(
                     writer,
                     &json_frame("HIVE_CHALLENGE", seq, &format!("{{\"nonce\":\"{nonce_hex}\"}}")),
                 )?;
-                plane.hive_proved.store(false, Ordering::SeqCst);
-                if let Ok(mut pending) = plane.challenge_nonce.lock() {
-                    *pending = nonce_hex;
-                }
+                hive_proved = false;
+                challenge_nonce = nonce_hex;
             }
         } else if typ == "HIVE_PROOF" {
-            let nonce = plane
-                .challenge_nonce
-                .lock()
-                .ok()
-                .map(|g| g.clone())
-                .unwrap_or_default();
+            if !authenticated {
+                return Err("hive proof before auth".into());
+            }
+            let nonce = std::mem::take(&mut challenge_nonce);
+            if nonce.is_empty() {
+                return Err("unexpected hive proof without active challenge".into());
+            }
             let signature = json_str(&frame, "sig").unwrap_or_default();
             let controller = json_str(&frame, "controller").unwrap_or_default();
+            let expected_controller = if !peer_id.is_empty() {
+                peer_id
+            } else {
+                controller.as_str()
+            };
             let node = json_str(&frame, "node").unwrap_or_else(|| peer_id.to_string());
             let now = now_secs();
-            if let Ok(limiter) = plane.proof_limiter.lock() {
+            let mut limiters = plane
+                .proof_limiter
+                .lock()
+                .map_err(|_| "proof limiter unavailable".to_string())?;
+            if limiters.len() >= 256 && !limiters.contains_key(&limiter_key) {
+                limiters.retain(|_, limiter| limiter.check(now).is_err());
+            }
+            if limiters.len() >= 256 && !limiters.contains_key(&limiter_key) {
+                return Err("too many failed proof attempts".into());
+            }
+            if let Some(limiter) = limiters.get(&limiter_key) {
                 limiter.check(now)?;
             }
             let public_hex = plane
@@ -393,45 +415,34 @@ fn run_json_session(
                 .ok()
                 .map(|h| h.public_hex.clone())
                 .unwrap_or_default();
-            let ok = hive_core::hive_auth::unhex(&public_hex)
-                .ok()
-                .zip(hive_core::hive_auth::unhex(&signature).ok())
-                .zip(hive_core::hive_auth::unhex(&nonce).ok())
-                .map(|((pk, sig), n)| {
-                    hive_core::hive_auth::verify_challenge(&pk, &sig, &n, &node, &controller)
-                })
-                .unwrap_or(false);
+            let identity_bound = controller == expected_controller
+                && (peer_id.is_empty()
+                    || node == plane.hive_id
+                    || node == iroh_net().map(|n| n.endpoint_id()).unwrap_or_default());
+            let ok = identity_bound
+                && hive_core::hive_auth::unhex(&public_hex)
+                    .ok()
+                    .zip(hive_core::hive_auth::unhex(&signature).ok())
+                    .zip(hive_core::hive_auth::unhex(&nonce).ok())
+                    .map(|((pk, sig), n)| {
+                        hive_core::hive_auth::verify_challenge(&pk, &sig, &n, &node, &controller)
+                    })
+                    .unwrap_or(false);
             if ok {
-                plane.hive_proved.store(true, Ordering::SeqCst);
-                if let Ok(mut limiter) = plane.proof_limiter.lock() {
+                hive_proved = true;
+                if let Some(limiter) = limiters.get_mut(&limiter_key) {
                     limiter.record_success();
                 }
-            } else if let Ok(mut limiter) = plane.proof_limiter.lock() {
-                limiter.record_failure(now);
+                limiters.remove(&limiter_key);
+            } else {
+                limiters
+                    .entry(limiter_key.clone())
+                    .or_default()
+                    .record_failure(now);
                 return Err("hive proof rejected".into());
             }
         } else if typ == "HIVE_ENROLL" {
             return Err("enroll this computer by entering the hive code on this computer".into());
-            #[allow(unreachable_code)]
-            let salt = json_str(&frame, "salt").unwrap_or_default();
-            let public_hex = json_str(&frame, "pub").unwrap_or_default();
-            let topic = json_str(&frame, "topic").unwrap_or_default();
-            let bootstrap = json_str(&frame, "bootstrap").unwrap_or_default();
-            if salt.len() >= 16 && public_hex.len() == 64 {
-                let record = HiveRecord {
-                    salt_hex: salt,
-                    public_hex,
-                    topic,
-                    bootstrap,
-                    seed_hex: String::new(),
-                    bootstrap_seed_hex: String::new(),
-                };
-                save_hive(&record);
-                if let Ok(mut slot) = plane.hive.lock() {
-                    *slot = record;
-                }
-                println!("[hive-agent] Enrolled into the hive. A controller with the code can control this computer.");
-            }
         } else if typ == "HIVE_CHALLENGE" {
             if let Some(code) = crate::web::controller_code() {
                 let nonce = json_str(&frame, "nonce").unwrap_or_default();
@@ -467,6 +478,9 @@ fn run_json_session(
                 }
             }
         } else if typ == "PAIR_INTERNET" {
+            if !authenticated {
+                return Err("pairing before auth".into());
+            }
             if let (Some(id), Some(secret_b64)) =
                 (json_str(&frame, "hiveId"), json_str(&frame, "secret"))
             {
@@ -491,12 +505,13 @@ fn run_json_session(
             seq += 1;
             write_json(writer, &json_frame("PONG", seq, "{\"t0\":0}"))?;
         } else if typ == "COMMAND" {
-            let proved = !peer_id.is_empty()
-                && iroh_net().map(|net| net.is_allowed(peer_id)).unwrap_or(false);
-            if !authenticated && !proved {
+            if !authenticated {
                 return Err("command before auth".into());
             }
-            if plane.hive.lock().ok().map(|h| h.enrolled()).unwrap_or(false) && !proved {
+            let enrolled = plane.hive.lock().ok().map(|h| h.enrolled()).unwrap_or(false);
+            let iroh_proved = !peer_id.is_empty()
+                && iroh_net().map(|net| net.is_hive_proved(peer_id)).unwrap_or(false);
+            if enrolled && !hive_proved && !iroh_proved {
                 return Err("hive controller proof required".into());
             }
             seq += 1;
@@ -544,26 +559,37 @@ fn handle_command(frame: &str, plane: &PhonePlane) -> String {
 }
 
 pub fn desktop_input(frame: &str) -> Result<String, String> {
-    let kind = json_str(frame, "type").unwrap_or_else(|| "tap".into());
+    let args = input_args_slice(frame);
+    let kind = json_str(args, "type").unwrap_or_else(|| "tap".into());
     if kind == "text" {
-        let text = json_str(frame, "text").unwrap_or_default();
+        let text = json_str(args, "text").unwrap_or_default();
         run_input_text(&text)?;
         return Ok("{\"ok\":true}".into());
     }
     if kind == "key" {
-        run_key(&json_str(frame, "key").unwrap_or_default())?;
+        run_key(&json_str(args, "key").unwrap_or_default())?;
         return Ok("{\"ok\":true}".into());
     }
     if kind == "scroll" {
-        let dy = json_f64(frame, "dy").unwrap_or(-3.0) as i32;
+        let dy = json_f64(args, "dy").unwrap_or(-3.0) as i32;
         run_scroll(dy)?;
         return Ok("{\"ok\":true}".into());
     }
-    let x = json_f64(frame, "x").unwrap_or(0.5);
-    let y = json_f64(frame, "y").unwrap_or(0.5);
-    let button = json_str(frame, "button").unwrap_or_else(|| "left".into());
+    let x = json_f64(args, "x").unwrap_or(0.5);
+    let y = json_f64(args, "y").unwrap_or(0.5);
+    let button = json_str(args, "button").unwrap_or_else(|| "left".into());
     run_click(x, y, &button)?;
     Ok("{\"ok\":true}".into())
+}
+
+fn input_args_slice(frame: &str) -> &str {
+    if let Some(args) = json_object_slice(frame, "arguments") {
+        return args;
+    }
+    if let Some(payload) = json_object_slice(frame, "payload") {
+        return payload;
+    }
+    frame
 }
 
 fn run_click(x: f64, y: f64, button: &str) -> Result<(), String> {
@@ -605,7 +631,8 @@ fn run_input_text(text: &str) -> Result<(), String> {
 }
 
 fn desktop_download(frame: &str) -> Result<String, String> {
-    let name = json_str(frame, "name").unwrap_or_default();
+    let args = input_args_slice(frame);
+    let name = json_str(args, "name").unwrap_or_default();
     if name.is_empty() || name.contains("..") || name.contains('/') || name.contains('\\') {
         return Err("invalid file name".into());
     }
@@ -654,8 +681,7 @@ fn pump_terminal(net: &hive_net::HiveNet) {
         Err(_) => return,
     };
     let mut stdin = child.stdin.take();
-    let mut stdout = child.stdout.take();
-    if let Some(mut out) = stdout.take() {
+    if let Some(mut out) = child.stdout.take() {
         thread::spawn(move || {
             let mut buf = [0u8; 1024];
             while let Ok(n) = out.read(&mut buf) {
@@ -668,17 +694,36 @@ fn pump_terminal(net: &hive_net::HiveNet) {
             }
         });
     }
+    if let Some(mut err) = child.stderr.take() {
+        thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = err.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if let Some(net) = iroh_net() {
+                    let _ = net.terminal_write(&buf[..n]);
+                }
+            }
+        });
+    }
     while net.poll_terminal_request().is_some() {
+        if let Ok(Some(_status)) = child.try_wait() {
+            break;
+        }
         if let Some(chunk) = net.terminal_read() {
             if let Some(stdin) = stdin.as_mut() {
-                let _ = stdin.write_all(&chunk);
-                let _ = stdin.flush();
+                if stdin.write_all(&chunk).is_err() || stdin.flush().is_err() {
+                    break;
+                }
             }
         } else {
             thread::sleep(Duration::from_millis(40));
         }
     }
+    drop(stdin);
     let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn desktop_screenshot() -> Result<String, String> {
@@ -1034,7 +1079,9 @@ fn spawn_console(plane: Arc<PhonePlane>) {
                         *slot = HiveRecord::default();
                     }
                     plane.allow_control.store(false, Ordering::SeqCst);
-                    plane.hive_proved.store(false, Ordering::SeqCst);
+                    if let Some(net) = iroh_net() {
+                        net.revoke_proof_grants();
+                    }
                     println!("[hive-agent] Left the hive. This computer is no longer enrolled.");
                 }
                 "revoke" => {
@@ -1053,8 +1100,7 @@ fn spawn_console(plane: Arc<PhonePlane>) {
 
 fn encrypt_record(key: &[u8; 32], plain: &[u8]) -> Result<Vec<u8>, String> {
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| e.to_string())?;
-    let mut iv = [0u8; 12];
-    getrandom_12(&mut iv);
+    let iv = getrandom_12()?;
     let ct = cipher
         .encrypt(Nonce::from_slice(&iv), plain)
         .map_err(|e| e.to_string())?;
@@ -1065,7 +1111,7 @@ fn encrypt_record(key: &[u8; 32], plain: &[u8]) -> Result<Vec<u8>, String> {
 
 fn ntfy_post(topic: &str, body: &str) -> Result<(), String> {
     let _ = (topic, body);
-    Ok(())
+    Err("ntfy fallback is disabled; discovery uses pkarr".into())
 }
 
 fn rendezvous_register(addr: &str, hive_id: &str) -> Result<(), String> {
@@ -1258,18 +1304,88 @@ fn read_plain(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-fn json_str(json: &str, key: &str) -> Option<String> {
+fn json_object_slice<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     let pat = format!("\"{key}\"");
-    let idx = json.find(&pat)?;
-    let rest = &json[idx + pat.len()..];
-    let colon = rest.find(':')?;
-    let rest = rest[colon + 1..].trim_start();
-    if !rest.starts_with('"') {
+    let mut search = 0usize;
+    while let Some(rel) = json[search..].find(&pat) {
+        let idx = search + rel;
+        let rest = &json[idx + pat.len()..];
+        let Some(colon) = rest.find(':') else {
+            return None;
+        };
+        let after_colon = rest[colon + 1..].trim_start();
+        if !after_colon.starts_with('{') {
+            search = idx + pat.len();
+            continue;
+        }
+        let start = json.len() - after_colon.len();
+        let bytes = json.as_bytes();
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut escaped = false;
+        for i in start..bytes.len() {
+            let b = bytes[i];
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(&json[start..=i]);
+                    }
+                }
+                _ => {}
+            }
+        }
         return None;
     }
-    let rest = &rest[1..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
+    None
+}
+
+fn json_str(json: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let mut search = 0usize;
+    while let Some(rel) = json[search..].find(&pat) {
+        let idx = search + rel;
+        let rest = &json[idx + pat.len()..];
+        let Some(colon) = rest.find(':') else {
+            return None;
+        };
+        let trimmed = rest[colon + 1..].trim_start();
+        if !trimmed.starts_with('"') {
+            search = idx + pat.len();
+            continue;
+        }
+        let mut out = String::new();
+        let mut chars = trimmed[1..].chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => match chars.next()? {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => out.push(other),
+                },
+                '"' => return Some(out),
+                other => out.push(other),
+            }
+        }
+        return None;
+    }
+    None
 }
 fn json_f64(json: &str, key: &str) -> Option<f64> {
     let pat = format!("\"{key}\"");
@@ -1360,10 +1476,11 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
 fn escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
-fn getrandom_12(out: &mut [u8; 12]) {
-    if let Ok(n) = random_bytes_32() {
-        out.copy_from_slice(&n[..12]);
-    }
+fn getrandom_12() -> Result<[u8; 12], String> {
+    let n = random_bytes_32().map_err(|_| "rng failed".to_string())?;
+    let mut out = [0u8; 12];
+    out.copy_from_slice(&n[..12]);
+    Ok(out)
 }
 fn local_ipv4() -> Option<String> {
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
@@ -1373,3 +1490,29 @@ fn local_ipv4() -> Option<String> {
 
 use p256::pkcs8::DecodePrivateKey;
 use p256::pkcs8::EncodePrivateKey;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_args_slice_reads_nested_command_type_and_escapes() {
+        let frame = r#"{"v":1,"type":"COMMAND","seq":9,"payload":{"capability":"remote.control","operation":"input","arguments":{"type":"text","text":"a\"b\\c\n"}}}"#;
+        let args = input_args_slice(frame);
+        assert_eq!(json_str(args, "type").as_deref(), Some("text"));
+        assert_eq!(json_str(args, "text").as_deref(), Some("a\"b\\c\n"));
+    }
+
+    #[test]
+    fn getrandom_12_returns_nonzero_iv() {
+        let a = getrandom_12().unwrap();
+        let b = getrandom_12().unwrap();
+        assert_ne!(a, [0u8; 12]);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn ntfy_post_reports_disabled_explicitly() {
+        assert!(ntfy_post("topic", "body").is_err());
+    }
+}

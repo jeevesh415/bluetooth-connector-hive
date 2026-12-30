@@ -2281,9 +2281,11 @@ public final class MainActivity extends Activity {
                         .putExtra("kind", peer.kind));
                 return;
             }
-            if (peer.server() && peer.endpointId.equals(session.remoteHiveId)) {
+            if (peer.server() && (("iroh:" + peer.endpointId).equals(session.address())
+                    || peer.endpointId.equals(session.remoteHiveId))) {
                 startActivity(new Intent(this, ServerViewerActivity.class)
-                        .putExtra("endpoint_id", peer.endpointId));
+                        .putExtra("endpoint_id", peer.endpointId)
+                        .putExtra("name", peer.name));
                 return;
             }
         }

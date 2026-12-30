@@ -9,7 +9,7 @@
 //! Default: 0.0.0.0:47824
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -69,7 +69,7 @@ fn handle_client(stream: TcpStream, state: Arc<Mutex<State>>) -> std::io::Result
         .unwrap_or_else(|_| "unknown".into());
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
-    let n = reader.read_line(&mut line)?;
+    let n = (&mut reader).take((MAX_LINE + 1) as u64).read_line(&mut line)?;
     if n == 0 || line.len() > MAX_LINE {
         return Ok(());
     }
@@ -264,5 +264,17 @@ mod tests {
         b.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let n = b.read(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"ping-from-a");
+    }
+
+    #[test]
+    fn oversized_line_is_rejected_without_unbounded_read() {
+        let (addr, _) = start();
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let oversized = vec![b'A'; MAX_LINE + 4096];
+        let _ = s.write_all(&oversized);
+        let mut resp = Vec::new();
+        let n = s.read(&mut resp).unwrap_or(0);
+        assert_eq!(n, 0);
     }
 }

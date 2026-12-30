@@ -1,5 +1,9 @@
 package com.jeevesh415.blutoothconnector.media;
 
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
@@ -22,8 +26,12 @@ import java.nio.ByteBuffer;
 
 /** Publishes JPEG frames to a proved hive controller after MediaProjection consent. */
 public final class HiveScreenPublisher {
+    private static final String CONSENT_CHANNEL_ID = "hive_screen_consent";
+    private static final int CONSENT_NOTIFICATION_ID = 4789;
+
     private final Context context;
     private MediaProjection projection;
+    private MediaProjection.Callback projectionCallback;
     private VirtualDisplay display;
     private ImageReader reader;
     private HandlerThread thread;
@@ -34,13 +42,14 @@ public final class HiveScreenPublisher {
         this.context = context.getApplicationContext();
     }
 
-    public synchronized void start(int resultCode, Intent data) {
+    public synchronized boolean start(int resultCode, Intent data) {
         stopCapture();
+        cancelConsentNotification();
         MediaProjectionManager manager =
                 (MediaProjectionManager) context.getSystemService(Context.MEDIA_PROJECTION_SERVICE);
-        if (manager == null || data == null) return;
+        if (manager == null || data == null) return false;
         projection = manager.getMediaProjection(resultCode, data);
-        if (projection == null) return;
+        if (projection == null) return false;
         DisplayMetrics metrics = new DisplayMetrics();
         WindowManager wm = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
         if (wm != null) wm.getDefaultDisplay().getRealMetrics(metrics);
@@ -50,6 +59,14 @@ public final class HiveScreenPublisher {
         thread = new HandlerThread("hive-screen");
         thread.start();
         Handler handler = new Handler(thread.getLooper());
+        // Android 14+ (targetSdk >= 34) requires registering a callback before createVirtualDisplay.
+        projectionCallback = new MediaProjection.Callback() {
+            @Override
+            public void onStop() {
+                stop();
+            }
+        };
+        projection.registerCallback(projectionCallback, handler);
         display = projection.createVirtualDisplay(
                 "hive-screen",
                 width,
@@ -62,6 +79,7 @@ public final class HiveScreenPublisher {
         running = true;
         promptShown = false;
         new Thread(this::loop, "hive-screen-push").start();
+        return true;
     }
 
     public boolean active() {
@@ -69,19 +87,65 @@ public final class HiveScreenPublisher {
     }
 
     public void requestConsentIfNeeded() {
-        if (running || promptShown) return;
         String request = HiveNetBridge.pollScreenRequest();
-        if (request == null || request.isEmpty()) return;
+        if (request == null || request.isEmpty()) {
+            if (!running) promptShown = false;
+            return;
+        }
+        if (running || promptShown) return;
         promptShown = true;
         Intent intent = new Intent(context, com.jeevesh415.blutoothconnector.ScreenShareConsentActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        context.startActivity(intent);
+        postConsentNotification(intent);
+        try {
+            context.startActivity(intent);
+        } catch (RuntimeException ignored) {
+            // Android 10-17 may block background activity launches; notification lets user approve in one tap.
+        }
+    }
+
+    public void clearPromptState() {
+        promptShown = false;
+        cancelConsentNotification();
     }
 
     public synchronized void stop() {
         running = false;
         promptShown = false;
+        cancelConsentNotification();
         stopCapture();
+    }
+
+    private void postConsentNotification(Intent consentIntent) {
+        try {
+            NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            NotificationChannel channel = new NotificationChannel(
+                    CONSENT_CHANNEL_ID,
+                    "Screen share request",
+                    NotificationManager.IMPORTANCE_HIGH);
+            nm.createNotificationChannel(channel);
+            PendingIntent pending = PendingIntent.getActivity(
+                    context,
+                    CONSENT_NOTIFICATION_ID,
+                    consentIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            Notification notification = new Notification.Builder(context, CONSENT_CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.ic_dialog_info)
+                    .setContentTitle("Screen share requested")
+                    .setContentText("Tap to approve sharing this screen with your proved hive controller.")
+                    .setContentIntent(pending)
+                    .setAutoCancel(true)
+                    .build();
+            nm.notify(CONSENT_NOTIFICATION_ID, notification);
+        } catch (RuntimeException ignored) {}
+    }
+
+    private void cancelConsentNotification() {
+        try {
+            NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.cancel(CONSENT_NOTIFICATION_ID);
+        } catch (RuntimeException ignored) {}
     }
 
     private void loop() {
@@ -126,11 +190,19 @@ public final class HiveScreenPublisher {
     private void stopCapture() {
         if (display != null) display.release();
         if (reader != null) reader.close();
-        if (projection != null) projection.stop();
+        if (projection != null) {
+            if (projectionCallback != null) {
+                try {
+                    projection.unregisterCallback(projectionCallback);
+                } catch (RuntimeException ignored) {}
+            }
+            projection.stop();
+        }
         if (thread != null) thread.quitSafely();
         display = null;
         reader = null;
         projection = null;
+        projectionCallback = null;
         thread = null;
     }
 }
