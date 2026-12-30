@@ -187,6 +187,16 @@ public final class MultiDeviceManager implements AutoCloseable {
         return tcpTransport.listeningPort();
     }
 
+    public void attachInternetSocket(
+            java.net.Socket socket,
+            java.io.InputStream input,
+            java.io.OutputStream output,
+            String displayName) {
+        if (socket == null || input == null || output == null) return;
+        String label = displayName == null || displayName.isEmpty() ? "internet-peer" : displayName;
+        attachTcp("ip:internet-" + label, label, socket, false, input, output);
+    }
+
     public void connectTcp(String host, int port) {
         if (closed) return;
         String safeHost = host == null ? "" : host.trim();
@@ -556,7 +566,10 @@ public final class MultiDeviceManager implements AutoCloseable {
                             .put("role", "peer")
                             .put("bluetooth", bluetoothCapabilities.toJson())
                             .put("maxPeers", MAX_CLASSIC_PEERS)
-                            .put("device", safeName(device));
+                            .put("device", safeName(device))
+                            .put("hiveId", bulkContext == null
+                                    ? ""
+                                    : com.jeevesh415.blutoothconnector.hive.DeviceIdentity.getHiveId(bulkContext));
 
                     if (bulkContext != null && session.localEphemeralKeyPair != null) {
                         hello.put("identityKey", SessionAuthenticator.publicKeyBase64(bulkContext));
@@ -588,6 +601,18 @@ public final class MultiDeviceManager implements AutoCloseable {
 
     private void attachTcp(String peerKey, String displayName,
                            java.net.Socket socket, boolean incoming) {
+        try {
+            attachTcp(peerKey, displayName, socket, incoming,
+                    socket.getInputStream(), socket.getOutputStream());
+        } catch (Exception error) {
+            closeQuietly(socket);
+            notifyConnectError(null, error);
+        }
+    }
+
+    private void attachTcp(String peerKey, String displayName,
+                           java.net.Socket socket, boolean incoming,
+                           java.io.InputStream input, java.io.OutputStream output) {
         if (!incoming) {
             connecting.remove(peerKey);
         }
@@ -624,8 +649,8 @@ public final class MultiDeviceManager implements AutoCloseable {
 
             try {
                 connHolder[0] = new FramedConnection(
-                        socket.getInputStream(),
-                        socket.getOutputStream(),
+                        input,
+                        output,
                         new FramedConnection.Listener() {
                             @Override public void onFrame(Frame frame) {
                                 DeviceSession current = sessionHolder[0];
@@ -703,7 +728,10 @@ public final class MultiDeviceManager implements AutoCloseable {
                             .put("role", "peer")
                             .put("transport", "tcp-ip")
                             .put("maxPeers", MAX_CLASSIC_PEERS)
-                            .put("device", localName);
+                            .put("device", localName)
+                            .put("hiveId", bulkContext == null
+                                    ? ""
+                                    : com.jeevesh415.blutoothconnector.hive.DeviceIdentity.getHiveId(bulkContext));
 
                     if (bulkContext != null && session.localEphemeralKeyPair != null) {
                         hello.put("identityKey", SessionAuthenticator.publicKeyBase64(bulkContext));

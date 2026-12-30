@@ -182,7 +182,7 @@ public final class DeviceSessionActivity extends Activity {
 
         root.addView(HiveUi.sectionHeader(this, "REMOTE CONTROL"));
         root.addView(HiveUi.tileRow3(this,
-                HiveUi.appIconTile(this, R.drawable.ic_screen, "Screen", HiveUi.BLUE, true, v -> openViewer()),
+                HiveUi.appIconTile(this, R.drawable.ic_screen, "Screen", HiveUi.BLUE, true, v -> openDesktopOrViewer()),
                 HiveUi.appIconTile(this, R.drawable.ic_cast, "Share", HiveUi.INDIGO, false, v -> startScreenStream()),
                 HiveUi.appIconTile(this, R.drawable.ic_stop, "Stop", HiveUi.ROSE, false, v -> stopStream()),
                 104));
@@ -667,6 +667,35 @@ public final class DeviceSessionActivity extends Activity {
         } catch (Exception e) {
             status.setText("Sensors failed: " + e.getMessage());
         }
+    }
+
+    private void openDesktopOrViewer() {
+        DeviceSession session = selectedSession();
+        if (session == null) { status.setText("No connected device."); return; }
+        if (session.isIpSession()) {
+            try {
+                clientFor(session)
+                        .execute(session.nextSequence(), "desktop.screen", "snapshot", null)
+                        .whenComplete((frame, error) -> runOnUiThread(() -> {
+                            if (error != null) {
+                                openViewer();
+                                return;
+                            }
+                            String jpeg = frame == null ? "" : frame.payload.optJSONObject("result") == null
+                                    ? ""
+                                    : frame.payload.optJSONObject("result").optString("jpeg", "");
+                            if (jpeg.isEmpty()) {
+                                status.setText("Desktop screenshot requested. Use Text/Files for more control.");
+                            } else {
+                                status.setText("Desktop screenshot received (" + jpeg.length() + " chars).");
+                            }
+                        }));
+            } catch (Exception error) {
+                openViewer();
+            }
+            return;
+        }
+        openViewer();
     }
 
     private void sendRemoteText() {

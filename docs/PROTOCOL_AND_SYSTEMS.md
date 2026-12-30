@@ -62,6 +62,18 @@ Android's secure RFCOMM API provides an authenticated/encrypted Bluetooth link w
 
 The remaining trust decision is user/device pairing. There is no unattended public-key enrollment in the current protocol.
 
+## Internet-first overlay
+
+When the internet is available, previously paired devices prefer the internet path:
+
+1. After the first authenticated session, both sides store a 256-bit pairing secret (`PAIR_INTERNET`).
+2. Each device publishes encrypted presence and listens for overlay sessions on port `47826`.
+3. Overlay handshake magic is `HINET1`. Both sides prove knowledge of the pairing secret, then AES-256-GCM wraps the existing JSON control frames.
+4. If a direct candidate fails, both sides can meet at a self-hosted `hive-rendezvous` relay (`REGISTER` / `LOOKUP` / `RELAY`). The relay forwards opaque bytes only.
+5. Bluetooth, Wi-Fi Direct, Wi-Fi Aware, and LAN stay available as fallback and as extra multipath capacity.
+
+The owner must deploy `hive-rendezvous` (or another reachable relay) for reliable connections across different NATs/CGNAT. No paid account is required.
+
 ## Measurements
 
 Required benchmarks on real Android devices:

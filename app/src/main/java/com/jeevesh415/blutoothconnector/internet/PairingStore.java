@@ -1,0 +1,110 @@
+package com.jeevesh415.blutoothconnector.internet;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/** Persistent one-time pairings used for automatic internet reconnect. */
+public final class PairingStore {
+    private static final String PREFS = "hive_internet_pairings";
+    private static final String KEY = "peers";
+
+    public static final class Peer {
+        public final String hiveId;
+        public final String name;
+        public final byte[] secret;
+        public final String lastHost;
+        public final int lastPort;
+
+        public Peer(String hiveId, String name, byte[] secret, String lastHost, int lastPort) {
+            this.hiveId = hiveId;
+            this.name = name;
+            this.secret = secret;
+            this.lastHost = lastHost;
+            this.lastPort = lastPort;
+        }
+    }
+
+    private PairingStore() {}
+
+    public static synchronized List<Peer> list(Context context) {
+        ArrayList<Peer> out = new ArrayList<>();
+        try {
+            JSONArray arr = new JSONArray(prefs(context).getString(KEY, "[]"));
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject item = arr.optJSONObject(i);
+                if (item == null) continue;
+                String id = item.optString("id", "");
+                String secretHex = item.optString("secret", "");
+                if (id.isEmpty() || secretHex.length() != 64) continue;
+                out.add(new Peer(
+                        id,
+                        item.optString("name", id),
+                        InternetCrypto.unhex(secretHex),
+                        item.optString("host", ""),
+                        item.optInt("port", OverlayListener.PORT)));
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    public static synchronized void put(Context context, Peer peer) {
+        if (context == null || peer == null || peer.hiveId == null || peer.secret == null) return;
+        try {
+            JSONArray next = new JSONArray();
+            boolean replaced = false;
+            JSONArray arr = new JSONArray(prefs(context).getString(KEY, "[]"));
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject item = arr.optJSONObject(i);
+                if (item == null) continue;
+                if (peer.hiveId.equals(item.optString("id"))) {
+                    next.put(toJson(peer));
+                    replaced = true;
+                } else {
+                    next.put(item);
+                }
+            }
+            if (!replaced) next.put(toJson(peer));
+            prefs(context).edit().putString(KEY, next.toString()).commit();
+        } catch (Exception ignored) {}
+    }
+
+    public static synchronized void remove(Context context, String hiveId) {
+        if (context == null || hiveId == null) return;
+        try {
+            JSONArray next = new JSONArray();
+            JSONArray arr = new JSONArray(prefs(context).getString(KEY, "[]"));
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject item = arr.optJSONObject(i);
+                if (item != null && !hiveId.equals(item.optString("id"))) next.put(item);
+            }
+            prefs(context).edit().putString(KEY, next.toString()).commit();
+        } catch (Exception ignored) {}
+    }
+
+    public static String rendezvous(Context context) {
+        return prefs(context).getString("rendezvous", "");
+    }
+
+    public static void setRendezvous(Context context, String value) {
+        prefs(context).edit().putString("rendezvous", value == null ? "" : value.trim()).commit();
+    }
+
+    private static JSONObject toJson(Peer peer) throws Exception {
+        return new JSONObject()
+                .put("id", peer.hiveId)
+                .put("name", peer.name)
+                .put("secret", InternetCrypto.hex(peer.secret))
+                .put("host", peer.lastHost == null ? "" : peer.lastHost)
+                .put("port", peer.lastPort);
+    }
+
+    private static SharedPreferences prefs(Context context) {
+        return context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+}

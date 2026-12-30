@@ -19,6 +19,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod phone;
+
 use hive_core::crypto::random_bytes_32;
 use hive_core::discovery::{DiscoveryBeacon, NodeKind, DISCOVERY_PORT, MAX_NAME_LEN};
 use hive_core::protocol::{
@@ -452,7 +454,7 @@ fn main() -> io::Result<()> {
         .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
     let listener = TcpListener::bind(&cfg.bind_addr)?;
     let local_addr = listener.local_addr()?;
-    let tcp_port = local_addr.port();
+    let _tcp_port = local_addr.port();
     let is_loopback = matches!(local_addr.ip(), IpAddr::V4(v4) if v4.is_loopback())
         || matches!(local_addr.ip(), IpAddr::V6(v6) if v6.is_loopback());
     if cfg.enable_beacon && is_loopback && !cfg.allow_loopback_beacon {
@@ -473,7 +475,12 @@ fn main() -> io::Result<()> {
     );
 
     if cfg.enable_beacon {
-        spawn_beacon_broadcaster(tcp_port, cfg.node_name);
+        spawn_beacon_broadcaster(hive_core::internet::JSON_CONTROL_PORT, cfg.node_name.clone());
+    }
+
+    let bind_host = if is_loopback { "127.0.0.1" } else { "0.0.0.0" };
+    if let Err(err) = phone::PhonePlane::start(cfg.node_name.clone(), bind_host) {
+        eprintln!("[hive-agent] phone/internet plane failed: {err}");
     }
 
     for incoming in listener.incoming() {

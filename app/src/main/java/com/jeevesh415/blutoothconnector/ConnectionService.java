@@ -108,6 +108,9 @@ public final class ConnectionService extends Service {
     private volatile BluetoothL2capBulkTransport bluetoothBulk;
     private volatile WifiDirectPathManager wifiDirect;
     private volatile WifiAwarePathManager wifiAware;
+    private volatile com.jeevesh415.blutoothconnector.internet.InternetPresence internetPresence;
+    private volatile com.jeevesh415.blutoothconnector.internet.OverlayListener overlayListener;
+    private volatile String internetStatus = "Internet starting…";
     private volatile RtcPeerManager rtc;
     private volatile boolean destroyed;
     private ConnectivityManager connectivityManager;
@@ -803,7 +806,37 @@ public final class ConnectionService extends Service {
         if (hasBluetoothConnectPermission()) {
             runAsync(this::ensureReceiverListening);
         }
+        commandExecutor.execute(this::ensureInternetPrimary);
         registerNetworkTopologyMonitor();
+    }
+
+    private void ensureInternetPrimary() {
+        try {
+            if (!isTcpListening()) {
+                startTcpReceiver(com.jeevesh415.blutoothconnector.transport.TcpControlTransport.DEFAULT_PORT);
+            }
+        } catch (Exception error) {
+            lastTcpError = formatError(error);
+        }
+        MultiDeviceManager manager = peers;
+        if (manager == null) return;
+        if (overlayListener == null) {
+            overlayListener = new com.jeevesh415.blutoothconnector.internet.OverlayListener(this, manager);
+            try { overlayListener.start(); } catch (Exception error) {
+                lastTcpError = formatError(error);
+            }
+        }
+        if (internetPresence == null) {
+            internetPresence = new com.jeevesh415.blutoothconnector.internet.InternetPresence(
+                    this,
+                    manager,
+                    status -> internetStatus = status);
+            internetPresence.start();
+        }
+    }
+
+    public String internetStatus() {
+        return internetStatus;
     }
 
     @SuppressWarnings("MissingPermission")
@@ -920,6 +953,10 @@ public final class ConnectionService extends Service {
             }
             if (Protocol.AUTH_OK.equals(frame.type)) {
                 handleAuthOk(session, frame);
+                return;
+            }
+            if (Protocol.PAIR_INTERNET.equals(frame.type)) {
+                handlePairInternet(session, frame);
                 return;
             }
 
@@ -1054,6 +1091,8 @@ public final class ConnectionService extends Service {
         session.remoteIdentityKey = remoteKey;
         session.remoteAuthNonce = remoteNonce;
         session.remoteEphemeralKey = remoteEphKey;
+        String hiveId = frame.payload.optString("hiveId", "");
+        if (!hiveId.isEmpty()) session.remoteHiveId = hiveId;
         if (session.isIpSession()) {
             MultiDeviceManager manager = peers;
             if (manager != null) {
@@ -1182,7 +1221,64 @@ public final class ConnectionService extends Service {
             session.clearEphemeralKeys();
             session.authenticated = true;
             runAsync(() -> sendCapabilities(session));
+            offerInternetPairing(session);
         }
+    }
+
+    private void offerInternetPairing(DeviceSession session) {
+        try {
+            String peerId = session.remoteHiveId;
+            if (peerId == null || peerId.isEmpty()) {
+                peerId = session.address();
+            }
+            com.jeevesh415.blutoothconnector.internet.PairingStore.Peer existing = null;
+            for (com.jeevesh415.blutoothconnector.internet.PairingStore.Peer peer
+                    : com.jeevesh415.blutoothconnector.internet.PairingStore.list(this)) {
+                if (peerId.equals(peer.hiveId)) {
+                    existing = peer;
+                    break;
+                }
+            }
+            byte[] secret = existing != null
+                    ? existing.secret
+                    : com.jeevesh415.blutoothconnector.internet.InternetCrypto.randomBytes(32);
+            com.jeevesh415.blutoothconnector.internet.PairingStore.put(
+                    this,
+                    new com.jeevesh415.blutoothconnector.internet.PairingStore.Peer(
+                            peerId,
+                            session.displayName() == null ? peerId : session.displayName(),
+                            secret,
+                            session.tcpHost,
+                            session.tcpPort > 0 ? session.tcpPort : 47823));
+            session.sendSequenced(
+                    Protocol.VERSION,
+                    Protocol.PAIR_INTERNET,
+                    System.currentTimeMillis(),
+                    new JSONObject()
+                            .put("hiveId", com.jeevesh415.blutoothconnector.hive.DeviceIdentity.getHiveId(this))
+                            .put("secret", android.util.Base64.encodeToString(secret, android.util.Base64.NO_WRAP)));
+        } catch (Exception ignored) {}
+    }
+
+    private void handlePairInternet(DeviceSession session, Frame frame) throws Exception {
+        String peerId = frame.payload.optString("hiveId", session.remoteHiveId);
+        String encoded = frame.payload.optString("secret", "");
+        if (peerId == null || peerId.isEmpty() || encoded.isEmpty()) {
+            throw new SecurityException("Internet pairing payload missing");
+        }
+        byte[] secret = android.util.Base64.decode(encoded, android.util.Base64.DEFAULT);
+        if (secret.length != 32) {
+            throw new SecurityException("Internet pairing secret invalid");
+        }
+        session.remoteHiveId = peerId;
+        com.jeevesh415.blutoothconnector.internet.PairingStore.put(
+                this,
+                new com.jeevesh415.blutoothconnector.internet.PairingStore.Peer(
+                        peerId,
+                        session.displayName() == null ? peerId : session.displayName(),
+                        secret,
+                        session.tcpHost,
+                        session.tcpPort > 0 ? session.tcpPort : 47823));
     }
 
     private void syncAwarePeerKey(DeviceSession session, Frame frame) {
@@ -1649,6 +1745,8 @@ public final class ConnectionService extends Service {
         MultiDeviceManager localPeers;
         TcpBulkEndpoint localBulk;
         BluetoothL2capBulkTransport localBtBulk;
+        if (internetPresence != null) internetPresence.close();
+        if (overlayListener != null) overlayListener.close();
 
         synchronized (this) {
             destroyed = true;

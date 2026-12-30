@@ -543,8 +543,8 @@ public final class MainActivity extends Activity {
 
         LinearLayout remoteRow = HiveUi.tileRow2(
                 this,
-                HiveUi.pillChip(this, R.drawable.ic_globe, "IP / Tailscale",
-                        HiveUi.GREEN, v -> showRemoteIpDialog()),
+                HiveUi.pillChip(this, R.drawable.ic_globe, "Internet",
+                        HiveUi.GREEN, v -> showInternetDialog()),
                 HiveUi.pillChip(this, R.drawable.ic_relay, "TURN Relay",
                         HiveUi.VIOLET, v -> showTurnRelayDialog()),
                 50);
@@ -2235,6 +2235,35 @@ public final class MainActivity extends Activity {
         } catch (Exception error) {
             updateStatus("Auto-connect skipped: " + safeError(error));
         }
+    }
+
+    private void showInternetDialog() {
+        if (isFinishing() || isDestroyed()) return;
+        String status = service == null ? "Connection service starting…" : service.internetStatus();
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Internet is the primary path")
+                .setMessage(status + "\n\nAfter the first pairing, devices reconnect over the internet automatically. Bluetooth and local Wi-Fi stay available as fallback.")
+                .setPositiveButton("Set relay", (d, w) -> showRendezvousDialog())
+                .setNeutralButton("Manual IP", (d, w) -> showRemoteIpDialog())
+                .setNegativeButton("Close", null)
+                .show();
+    }
+
+    private void showRendezvousDialog() {
+        android.widget.EditText input = new android.widget.EditText(this);
+        input.setHint("relay.example:47824");
+        input.setText(com.jeevesh415.blutoothconnector.internet.PairingStore.rendezvous(this));
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Internet relay")
+                .setMessage("Needed when both devices are behind NAT/CGNAT. Deploy hive-rendezvous, then paste host:port.")
+                .setView(input)
+                .setPositiveButton("Save", (d, w) -> {
+                    com.jeevesh415.blutoothconnector.internet.PairingStore.setRendezvous(
+                            this, input.getText() == null ? "" : input.getText().toString());
+                    updateStatus("Internet relay saved.");
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     private void showRemoteIpDialog() {

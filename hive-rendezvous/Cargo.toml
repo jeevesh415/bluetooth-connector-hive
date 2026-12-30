@@ -1,0 +1,9 @@
+[package]
+name = "hive-rendezvous"
+version = "0.1.0"
+edition = "2021"
+description = "Self-hostable Hive internet presence and NAT relay."
+license = "MIT"
+
+[dependencies]
+hive-core = { path = "../hive-core" }
