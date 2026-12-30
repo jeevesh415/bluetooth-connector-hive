@@ -59,6 +59,15 @@ struct PairRecord {
 }
 
 impl PhonePlane {
+    pub fn public_spki(&self) -> &[u8] {
+        &self.public_spki
+    }
+
+    pub fn sign_bytes(&self, bytes: &[u8]) -> Vec<u8> {
+        let sig: Signature = self.signing.sign(bytes);
+        sig.to_der().as_bytes().to_vec()
+    }
+
     pub fn start(node_name: String, bind_host: &str) -> Result<Arc<Self>, String> {
         let signing = load_or_create_identity()?;
         let public_spki = signing
@@ -478,13 +487,12 @@ fn run_json_session(
             seq += 1;
             write_json(writer, &json_frame("PONG", seq, "{\"t0\":0}"))?;
         } else if typ == "COMMAND" {
-            if !authenticated {
+            let proved = !peer_id.is_empty()
+                && iroh_net().map(|net| net.is_allowed(peer_id)).unwrap_or(false);
+            if !authenticated && !proved {
                 return Err("command before auth".into());
             }
-            if plane.hive.lock().ok().map(|h| h.enrolled()).unwrap_or(false)
-                && !peer_id.is_empty()
-                && !iroh_net().map(|net| net.is_allowed(peer_id)).unwrap_or(false)
-            {
+            if plane.hive.lock().ok().map(|h| h.enrolled()).unwrap_or(false) && !proved {
                 return Err("hive controller proof required".into());
             }
             seq += 1;

@@ -85,8 +85,11 @@ pub fn discovery_key(verifier: &[u8; 32]) -> [u8; 32] {
 pub fn challenge_message(nonce: &[u8], node_id: &str, controller_id: &str) -> Vec<u8> {
     let mut msg = Vec::new();
     msg.extend_from_slice(b"hive-proof-v1");
+    msg.extend_from_slice(&(nonce.len() as u32).to_be_bytes());
     msg.extend_from_slice(nonce);
+    msg.extend_from_slice(&(node_id.len() as u32).to_be_bytes());
     msg.extend_from_slice(node_id.as_bytes());
+    msg.extend_from_slice(&(controller_id.len() as u32).to_be_bytes());
     msg.extend_from_slice(controller_id.as_bytes());
     msg
 }
@@ -157,8 +160,8 @@ pub fn hex(bytes: &[u8]) -> String {
 
 pub fn unhex(text: &str) -> Result<Vec<u8>, String> {
     let clean = text.trim();
-    if clean.len() % 2 != 0 {
-        return Err("odd hex".into());
+    if clean.len() % 2 != 0 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("bad hex".into());
     }
     (0..clean.len())
         .step_by(2)

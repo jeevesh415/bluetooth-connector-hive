@@ -1071,6 +1071,9 @@ public final class ConnectionService extends Service {
             }
 
             if (Protocol.RTC_CAMERA_START.equals(frame.type)) {
+                if (com.jeevesh415.blutoothconnector.hive.HiveMembership.isEnrolled(this) && !session.hiveProved) {
+                    throw new SecurityException("Controller proof of the hive code is required");
+                }
                 if (!RemoteControlAuthorization.isAuthorized(this, session.address())) {
                     throw new SecurityException("Peer is not authorized for remote camera access");
                 }
@@ -1083,6 +1086,9 @@ public final class ConnectionService extends Service {
             }
 
             if (Protocol.RTC_AUDIO_START.equals(frame.type)) {
+                if (com.jeevesh415.blutoothconnector.hive.HiveMembership.isEnrolled(this) && !session.hiveProved) {
+                    throw new SecurityException("Controller proof of the hive code is required");
+                }
                 if (!RemoteControlAuthorization.isAuthorized(this, session.address())) {
                     throw new SecurityException("Peer is not authorized for microphone sharing");
                 }
@@ -1098,6 +1104,9 @@ public final class ConnectionService extends Service {
                     || Protocol.RTC_PAUSE.equals(frame.type)
                     || Protocol.RTC_QUALITY.equals(frame.type)
                     || Protocol.RTC_STOP.equals(frame.type)) {
+                if (com.jeevesh415.blutoothconnector.hive.HiveMembership.isEnrolled(this) && !session.hiveProved) {
+                    throw new SecurityException("Controller proof of the hive code is required");
+                }
                 if ((Protocol.RTC_CONTROL.equals(frame.type)
                         || Protocol.RTC_CAMERA_SWITCH.equals(frame.type)
                         || Protocol.RTC_PAUSE.equals(frame.type)

@@ -172,7 +172,7 @@ fn route(method: &str, path: &str, body: &str, plane: &PhonePlane) -> (&'static 
             return ("403 Forbidden", "text/plain", b"unlock first".to_vec());
         }
         let id = query(path, "id");
-        return match screen_jpeg(&id) {
+        return match screen_jpeg(&id, plane) {
             Ok(jpeg) => ("200 OK", "image/jpeg", jpeg),
             Err(err) => ("500 Internal Server Error", "text/plain", err.into_bytes()),
         };
@@ -181,14 +181,14 @@ fn route(method: &str, path: &str, body: &str, plane: &PhonePlane) -> (&'static 
         if controller_code().is_none() {
             return json_result(Err("unlock first".into()));
         }
-        return json_result(send_input(body));
+        return json_result(send_input(body, plane));
     }
     if method == "GET" && path.starts_with("/api/files") {
         if controller_code().is_none() {
             return json_result(Err("unlock first".into()));
         }
         let id = query(path, "id");
-        return json_result(list_files(&id));
+        return json_result(list_files(&id, plane));
     }
     ("404 Not Found", "text/plain", b"not found".to_vec())
 }
@@ -342,9 +342,9 @@ fn enroll_peer(plane: &PhonePlane, pair_code: &str) -> Result<String, String> {
     Ok(format!("enrollment requested for {}", offer.name))
 }
 
-fn screen_jpeg(peer_id: &str) -> Result<Vec<u8>, String> {
+fn screen_jpeg(peer_id: &str, plane: &PhonePlane) -> Result<Vec<u8>, String> {
     let net = iroh_net().ok_or("internet transport is not ready")?;
-    let _ = prove_and_ready(&net, peer_id);
+    let _ = prove_and_ready(&net, peer_id, plane);
     net.start_screen_stream(peer_id)?;
     for _ in 0..25 {
         if let Some(frame) = net.latest_screen_frame() {
@@ -357,10 +357,10 @@ fn screen_jpeg(peer_id: &str) -> Result<Vec<u8>, String> {
     Err("no screen frame yet".into())
 }
 
-fn send_input(body: &str) -> Result<String, String> {
+fn send_input(body: &str, plane: &PhonePlane) -> Result<String, String> {
     let id = json_field(body, "id");
     let net = iroh_net().ok_or("internet transport is not ready")?;
-    let session = prove_and_ready(&net, &id)?;
+    let session = prove_and_ready(&net, &id, plane)?;
     let kind = json_field(body, "type");
     let payload = if kind == "text" {
         format!(
@@ -379,9 +379,9 @@ fn send_input(body: &str) -> Result<String, String> {
     Ok("sent".into())
 }
 
-fn list_files(peer_id: &str) -> Result<String, String> {
+fn list_files(peer_id: &str, plane: &PhonePlane) -> Result<String, String> {
     let net = iroh_net().ok_or("internet transport is not ready")?;
-    let session = prove_and_ready(&net, peer_id)?;
+    let session = prove_and_ready(&net, peer_id, plane)?;
     write_session(
         &net,
         session,
@@ -397,11 +397,30 @@ fn list_files(peer_id: &str) -> Result<String, String> {
     Err("remote file list timed out".into())
 }
 
-fn prove_and_ready(net: &hive_net::HiveNet, peer_id: &str) -> Result<u64, String> {
+fn prove_and_ready(net: &hive_net::HiveNet, peer_id: &str, plane: &PhonePlane) -> Result<u64, String> {
     net.prove_peer(peer_id)?;
     let session = net.connect_control(peer_id)?;
     let hello = read_session(net, session)?;
-    let _ = hello;
+    let remote_key = b64_decode_local(&json_field(&hello, "identityKey")).unwrap_or_default();
+    let remote_nonce = b64_decode_local(&json_field(&hello, "authNonce")).unwrap_or_default();
+    let local_nonce = hive_core::crypto::random_bytes_32().map_err(|_| "rng")?;
+    let local_hello = format!(
+        "{{\"v\":1,\"type\":\"HELLO\",\"seq\":1,\"ts\":1,\"payload\":{{\"identityKey\":\"{}\",\"authNonce\":\"{}\",\"hiveId\":\"{}\"}}}}",
+        b64_local(plane.public_spki()),
+        b64_local(&local_nonce),
+        plane.hive_id
+    );
+    write_session(net, session, &local_hello)?;
+    if !remote_key.is_empty() && !remote_nonce.is_empty() {
+        let transcript = auth_transcript(plane.public_spki(), &local_nonce, &remote_key, &remote_nonce);
+        let signature = plane.sign_bytes(&transcript);
+        let auth = format!(
+            "{{\"v\":1,\"type\":\"AUTH\",\"seq\":2,\"ts\":1,\"payload\":{{\"identityKey\":\"{}\",\"signature\":\"{}\"}}}}",
+            b64_local(plane.public_spki()),
+            b64_local(&signature)
+        );
+        write_session(net, session, &auth)?;
+    }
     if let Some(code) = controller_code() {
         for _ in 0..8 {
             let frame = read_session(net, session).unwrap_or_default();
@@ -514,6 +533,64 @@ fn open_browser() {
     } else {
         std::process::Command::new("xdg-open").arg(url).spawn()
     };
+}
+
+fn b64_local(bytes: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = ((chunk[0] as u32) << 16)
+            | ((chunk.get(1).copied().unwrap_or(0) as u32) << 8)
+            | chunk.get(2).copied().unwrap_or(0) as u32;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn b64_decode_local(text: &str) -> Result<Vec<u8>, String> {
+    fn val(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = text.bytes().filter(|b| *b != b'=' && !b.is_ascii_whitespace()).collect();
+    let mut out = Vec::new();
+    for chunk in clean.chunks(4) {
+        let mut n = 0u32;
+        for (i, b) in chunk.iter().enumerate() {
+            n |= (val(*b).ok_or("bad base64")? as u32) << (18 - 6 * i);
+        }
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 { out.push((n >> 8) as u8); }
+        if chunk.len() > 3 { out.push(n as u8); }
+    }
+    Ok(out)
+}
+
+fn auth_transcript(local_key: &[u8], local_nonce: &[u8], remote_key: &[u8], remote_nonce: &[u8]) -> Vec<u8> {
+    let (k1, n1, k2, n2) = if local_key < remote_key {
+        (local_key, local_nonce, remote_key, remote_nonce)
+    } else {
+        (remote_key, remote_nonce, local_key, local_nonce)
+    };
+    let mut out = Vec::new();
+    out.extend_from_slice(&(10u16).to_be_bytes());
+    out.extend_from_slice(b"BCL-AUTH-1");
+    for (key, nonce) in [(k1, n1), (k2, n2)] {
+        out.extend_from_slice(&(key.len() as u32).to_be_bytes());
+        out.extend_from_slice(key);
+        out.extend_from_slice(&(nonce.len() as u32).to_be_bytes());
+        out.extend_from_slice(nonce);
+    }
+    out
 }
 
 fn escape(text: &str) -> String {

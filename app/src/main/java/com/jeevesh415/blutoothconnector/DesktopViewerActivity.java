@@ -136,6 +136,7 @@ public final class DesktopViewerActivity extends Activity {
             handshake(stream);
         } catch (Exception error) {
             runOnUiThread(() -> status.setText("Desktop handshake failed: " + error.getMessage()));
+            stream.close();
             return;
         }
         new Thread(() -> drainReplies(stream), "desktop-viewer-replies").start();
@@ -197,6 +198,9 @@ public final class DesktopViewerActivity extends Activity {
                 String controller = com.jeevesh415.blutoothconnector.internet.HiveNetBridge.endpointId();
                 String signature = com.jeevesh415.blutoothconnector.hive.HiveMembership.signProof(
                         this, nonce, endpointId, controller);
+                if (signature == null || signature.isEmpty() || signature.startsWith("ERR:")) {
+                    throw new SecurityException("hive proof unavailable");
+                }
                 writeFrame(new JSONObject()
                         .put("v", 1).put("type", "HIVE_PROOF").put("seq", 4).put("ts", System.currentTimeMillis())
                         .put("payload", new JSONObject()
