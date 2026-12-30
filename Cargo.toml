@@ -5,6 +5,8 @@ members = [
     "hive-agent",
     "hive-mcp",
     "hive-sim",
+    "hive-rendezvous",
+    "hive-net",
 ]
 
 [profile.release]

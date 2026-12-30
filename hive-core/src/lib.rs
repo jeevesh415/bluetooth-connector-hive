@@ -8,6 +8,7 @@ pub mod access;
 pub mod crypto;
 pub mod discovery;
 pub mod identity;
+pub mod internet;
 pub mod jni_bridge;
 pub mod math;
 pub mod photon;

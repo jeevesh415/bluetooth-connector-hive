@@ -1,0 +1,917 @@
+//! Zero-setup internet transport for Hive.
+//!
+//! iroh dials peers by public key, hole-punches a direct QUIC path when it can,
+//! and falls back to n0 public relays. Control sessions stay open so the
+//! existing framed protocol can run over one persistent stream per peer.
+
+mod assembly;
+mod pairing;
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use iroh::endpoint::presets;
+use iroh::endpoint::Connection;
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
+
+pub use pairing::{pairing_topic, publish_pairing, resolve_pairing, PairingOffer};
+
+pub const CONTROL_ALPN: &[u8] = b"hive/1";
+pub const FILE_ALPN: &[u8] = b"hive-file/1";
+pub const SCREEN_ALPN: &[u8] = b"hive-screen/1";
+pub const PAIR_ALPN: &[u8] = b"hive-pair/1";
+
+const FILE_CHUNK: usize = 256 * 1024;
+const MAX_CONTROL_CHUNK: usize = 256 * 1024;
+
+pub struct HiveNet {
+    runtime: Runtime,
+    endpoint: Endpoint,
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    allowed: Mutex<HashSet<String>>,
+    pairing_open: AtomicBool,
+    pending_pair: Mutex<Option<String>>,
+    pair_denied: Mutex<HashSet<String>>,
+    incoming_sessions: Mutex<mpsc::UnboundedReceiver<IncomingSession>>,
+    incoming_tx: mpsc::UnboundedSender<IncomingSession>,
+    sessions: Mutex<HashMap<u64, Arc<Session>>>,
+    next_session: AtomicU64,
+    connections: Mutex<HashMap<(String, Vec<u8>), Connection>>,
+    frames: Mutex<Option<Vec<u8>>>,
+    screen_stop: AtomicBool,
+    screen_request: Mutex<Option<String>>,
+    screen_out: Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
+    inbox: Mutex<PathBuf>,
+    files_root: Mutex<PathBuf>,
+    progress: Mutex<FileProgress>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FileProgress {
+    pub name: String,
+    pub done: u64,
+    pub total: u64,
+    pub error: String,
+}
+
+pub struct IncomingSession {
+    pub id: u64,
+    pub peer_id: String,
+}
+
+struct Session {
+    peer_id: String,
+    read_rx: Mutex<std::sync::mpsc::Receiver<Vec<u8>>>,
+    write_tx: mpsc::UnboundedSender<Vec<u8>>,
+    closed: AtomicBool,
+}
+
+impl HiveNet {
+    pub fn start(secret_path: &Path) -> Result<Self, String> {
+        Self::start_with_dirs(secret_path, &default_inbox(), &default_inbox())
+    }
+
+    pub fn start_with_dirs(
+        secret_path: &Path,
+        inbox: &Path,
+        files_root: &Path,
+    ) -> Result<Self, String> {
+        let runtime = Runtime::new().map_err(|e| e.to_string())?;
+        let secret = load_or_create_secret(secret_path)?;
+        let endpoint = runtime
+            .block_on(async {
+                Endpoint::builder(presets::N0)
+                    .secret_key(secret)
+                    .alpns(vec![
+                        CONTROL_ALPN.to_vec(),
+                        FILE_ALPN.to_vec(),
+                        SCREEN_ALPN.to_vec(),
+                        PAIR_ALPN.to_vec(),
+                    ])
+                    .bind()
+                    .await
+            })
+            .map_err(|e| e.to_string())?;
+        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+        let inner = Arc::new(Inner {
+            allowed: Mutex::new(HashSet::new()),
+            pairing_open: AtomicBool::new(false),
+            pending_pair: Mutex::new(None),
+            pair_denied: Mutex::new(HashSet::new()),
+            incoming_sessions: Mutex::new(incoming_rx),
+            incoming_tx,
+            sessions: Mutex::new(HashMap::new()),
+            next_session: AtomicU64::new(1),
+            connections: Mutex::new(HashMap::new()),
+            frames: Mutex::new(None),
+            screen_stop: AtomicBool::new(false),
+            screen_request: Mutex::new(None),
+            screen_out: Mutex::new(None),
+            inbox: Mutex::new(inbox.to_path_buf()),
+            files_root: Mutex::new(files_root.to_path_buf()),
+            progress: Mutex::new(FileProgress::default()),
+        });
+        let _ = fs::create_dir_all(inbox);
+        let net = Self {
+            runtime,
+            endpoint,
+            inner,
+        };
+        net.spawn_accept_loop();
+        net.runtime.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(8), net.endpoint.online()).await;
+        });
+        Ok(net)
+    }
+
+    pub fn endpoint_id(&self) -> String {
+        self.endpoint.id().to_string()
+    }
+
+    pub fn set_inbox(&self, inbox: &Path) {
+        if let Ok(mut slot) = self.inner.inbox.lock() {
+            *slot = inbox.to_path_buf();
+        }
+        let _ = fs::create_dir_all(inbox);
+    }
+
+    pub fn allow_peer(&self, peer_id: &str) {
+        if let Ok(mut allowed) = self.inner.allowed.lock() {
+            allowed.insert(peer_id.to_string());
+        }
+        if let Ok(mut denied) = self.inner.pair_denied.lock() {
+            denied.remove(peer_id);
+        }
+    }
+
+    pub fn revoke_peer(&self, peer_id: &str) {
+        if let Ok(mut allowed) = self.inner.allowed.lock() {
+            allowed.remove(peer_id);
+        }
+        self.close_peer_sessions(peer_id);
+    }
+
+    pub fn is_allowed(&self, peer_id: &str) -> bool {
+        self.inner
+            .allowed
+            .lock()
+            .map(|allowed| allowed.contains(peer_id))
+            .unwrap_or(false)
+    }
+
+    pub fn open_pairing(&self) {
+        self.inner.pairing_open.store(true, Ordering::SeqCst);
+    }
+
+    pub fn close_pairing(&self) {
+        self.inner.pairing_open.store(false, Ordering::SeqCst);
+    }
+
+    pub fn poll_pair_request(&self) -> Option<String> {
+        self.inner.pending_pair.lock().ok()?.clone()
+    }
+
+    pub fn confirm_pair(&self, peer_id: &str, accept: bool) {
+        if accept {
+            self.allow_peer(peer_id);
+        } else if let Ok(mut denied) = self.inner.pair_denied.lock() {
+            denied.insert(peer_id.to_string());
+        }
+        if let Ok(mut pending) = self.inner.pending_pair.lock() {
+            *pending = None;
+        }
+        self.close_pairing();
+    }
+
+    pub fn request_pair(&self, peer_id: &str, local_name: &str) -> Result<(), String> {
+        let endpoint = self.endpoint.clone();
+        let peer = parse_id(peer_id)?;
+        let local_name = local_name.to_string();
+        let local_id = self.endpoint_id();
+        let inner = Arc::clone(&self.inner);
+        self.runtime.block_on(async move {
+            let conn = connect_cached(&endpoint, &inner, peer_id, peer, PAIR_ALPN).await?;
+            let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+            let body = format!(
+                "{{\"id\":\"{local_id}\",\"name\":\"{}\",\"kind\":\"phone\"}}",
+                escape(&local_name)
+            );
+            write_frame(&mut send, body.as_bytes()).await?;
+            send.finish().map_err(|e| e.to_string())?;
+            let reply = read_frame(&mut recv).await?;
+            if reply == b"yes" {
+                Ok(())
+            } else {
+                Err("pairing was not confirmed on the other device".into())
+            }
+        })
+    }
+
+    pub fn connect_control(&self, peer_id: &str) -> Result<u64, String> {
+        if !self.is_allowed(peer_id) {
+            return Err("peer is not paired".into());
+        }
+        if let Some(existing) = self.live_session_for(peer_id) {
+            return Ok(existing);
+        }
+        let endpoint = self.endpoint.clone();
+        let peer = parse_id(peer_id)?;
+        let inner = Arc::clone(&self.inner);
+        let peer_owned = peer_id.to_string();
+        self.runtime.block_on(async move {
+            let conn = connect_cached(&endpoint, &inner, &peer_owned, peer, CONTROL_ALPN).await?;
+            let (send, recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+            Ok(register_session(&inner, peer_owned, send, recv))
+        })
+    }
+
+    pub fn poll_incoming_session(&self) -> Option<IncomingSession> {
+        self.inner.incoming_sessions.lock().ok()?.try_recv().ok()
+    }
+
+    pub fn session_peer(&self, id: u64) -> Option<String> {
+        self.session(id).map(|s| s.peer_id.clone())
+    }
+
+    pub fn session_read(&self, id: u64, max: usize) -> Result<Vec<u8>, String> {
+        let session = self.session(id).ok_or("session closed")?;
+        let max = max.clamp(1, MAX_CONTROL_CHUNK);
+        let rx = session.read_rx.lock().map_err(|_| "session lock")?;
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(mut chunk) => {
+                if chunk.len() > max {
+                    chunk.truncate(max);
+                }
+                Ok(chunk)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(Vec::new()),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("session closed".into()),
+        }
+    }
+
+    pub fn session_write(&self, id: u64, bytes: &[u8]) -> Result<(), String> {
+        let session = self.session(id).ok_or("session closed")?;
+        if session.closed.load(Ordering::SeqCst) {
+            return Err("session closed".into());
+        }
+        session
+            .write_tx
+            .send(bytes.to_vec())
+            .map_err(|_| "session closed".into())
+    }
+
+    pub fn session_close(&self, id: u64) {
+        if let Ok(mut sessions) = self.inner.sessions.lock() {
+            if let Some(session) = sessions.remove(&id) {
+                session.closed.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    pub fn send_file_path(&self, peer_id: &str, path: &Path, name: &str) -> Result<(), String> {
+        self.send_file_range(peer_id, path, name, 0, None)
+    }
+
+    pub fn send_file_range(
+        &self,
+        peer_id: &str,
+        path: &Path,
+        name: &str,
+        offset: u64,
+        length: Option<u64>,
+    ) -> Result<(), String> {
+        if !self.is_allowed(peer_id) {
+            return Err("peer is not paired".into());
+        }
+        let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+        let total = meta.len();
+        let length = length.unwrap_or(total.saturating_sub(offset));
+        if offset > total || offset + length > total {
+            return Err("file range is outside the source file".into());
+        }
+        set_progress(&self.inner, name, 0, length, "");
+        let endpoint = self.endpoint.clone();
+        let peer = parse_id(peer_id)?;
+        let inner = Arc::clone(&self.inner);
+        let peer_owned = peer_id.to_string();
+        let path = path.to_path_buf();
+        let name = assembly::sanitize(&name);
+        let sha256 = assembly::sha256_file(&path)?;
+        self.runtime.block_on(async move {
+            let conn = connect_cached(&endpoint, &inner, &peer_owned, peer, FILE_ALPN).await?;
+            let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+            let header = format!(
+                "{{\"op\":\"put\",\"name\":\"{}\",\"size\":{},\"offset\":{},\"length\":{},\"sha256\":\"{}\"}}",
+                escape(&name),
+                total,
+                offset,
+                length,
+                sha256
+            );
+            write_frame(&mut send, header.as_bytes()).await?;
+            let mut file = File::open(&path).map_err(|e| e.to_string())?;
+            file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+            let mut remaining = length;
+            let mut buf = vec![0u8; FILE_CHUNK];
+            let mut done = 0u64;
+            while remaining > 0 {
+                let want = remaining.min(FILE_CHUNK as u64) as usize;
+                let n = file.read(&mut buf[..want]).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    return Err("source file ended early".into());
+                }
+                send.write_all(&buf[..n]).await.map_err(|e| e.to_string())?;
+                remaining -= n as u64;
+                done += n as u64;
+                set_progress(&inner, &name, done, length, "");
+            }
+            send.finish().map_err(|e| e.to_string())?;
+            let ack = read_frame(&mut recv).await?;
+            if ack != b"ok" {
+                let err = String::from_utf8_lossy(&ack).into_owned();
+                set_progress(&inner, &name, done, length, &err);
+                return Err(err);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn request_file(&self, peer_id: &str, name: &str, dest: &Path) -> Result<(), String> {
+        if !self.is_allowed(peer_id) {
+            return Err("peer is not paired".into());
+        }
+        set_progress(&self.inner, name, 0, 0, "");
+        let endpoint = self.endpoint.clone();
+        let peer = parse_id(peer_id)?;
+        let inner = Arc::clone(&self.inner);
+        let peer_owned = peer_id.to_string();
+        let name = name.to_string();
+        let dest = dest.to_path_buf();
+        self.runtime.block_on(async move {
+            let conn = connect_cached(&endpoint, &inner, &peer_owned, peer, FILE_ALPN).await?;
+            let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+            let header = format!("{{\"op\":\"get\",\"name\":\"{}\"}}", escape(&name));
+            write_frame(&mut send, header.as_bytes()).await?;
+            send.finish().map_err(|e| e.to_string())?;
+            let reply = tokio::time::timeout(Duration::from_secs(15), read_frame(&mut recv))
+                .await
+                .map_err(|_| "download reply timed out".to_string())??;
+            let reply = String::from_utf8_lossy(&reply);
+            if reply.starts_with("ERR:") {
+                set_progress(&inner, &name, 0, 0, &reply);
+                return Err(reply.into_owned());
+            }
+            let size = json_size(&reply).ok_or("download missing size")?;
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut file = File::create(&dest).map_err(|e| e.to_string())?;
+            let mut remaining = size;
+            let mut buf = vec![0u8; FILE_CHUNK];
+            let mut done = 0u64;
+            while remaining > 0 {
+                let want = remaining.min(FILE_CHUNK as u64) as usize;
+                recv.read_exact(&mut buf[..want])
+                    .await
+                    .map_err(|e| e.to_string())?;
+                file.write_all(&buf[..want]).map_err(|e| e.to_string())?;
+                remaining -= want as u64;
+                done += want as u64;
+                set_progress(&inner, &name, done, size, "");
+            }
+            file.flush().map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
+    pub fn file_progress(&self) -> FileProgress {
+        self.inner
+            .progress
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn start_screen_stream(&self, peer_id: &str) -> Result<(), String> {
+        if !self.is_allowed(peer_id) {
+            return Err("peer is not paired".into());
+        }
+        self.inner.screen_stop.store(false, Ordering::SeqCst);
+        let endpoint = self.endpoint.clone();
+        let peer = parse_id(peer_id)?;
+        let inner = Arc::clone(&self.inner);
+        let peer_owned = peer_id.to_string();
+        self.runtime.spawn(async move {
+            let Ok(conn) = connect_cached(&endpoint, &inner, &peer_owned, peer, SCREEN_ALPN).await
+            else {
+                return;
+            };
+            let Ok((mut send, mut recv)) = conn.open_bi().await else {
+                return;
+            };
+            let _ = write_frame(&mut send, b"start").await;
+            while !inner.screen_stop.load(Ordering::SeqCst) {
+                match tokio::time::timeout(Duration::from_secs(2), read_frame(&mut recv)).await {
+                    Ok(Ok(jpeg)) => {
+                        if let Ok(mut slot) = inner.frames.lock() {
+                            *slot = Some(jpeg);
+                        }
+                    }
+                    Ok(Err(_)) => break,
+                    Err(_) => continue,
+                }
+            }
+            let _ = send.finish();
+        });
+        Ok(())
+    }
+
+    pub fn stop_screen_stream(&self) {
+        self.inner.screen_stop.store(true, Ordering::SeqCst);
+    }
+
+    pub fn latest_screen_frame(&self) -> Option<Vec<u8>> {
+        self.inner.frames.lock().ok()?.clone()
+    }
+
+    pub fn poll_screen_request(&self) -> Option<String> {
+        self.inner.screen_request.lock().ok()?.clone()
+    }
+
+    pub fn push_screen_frame(&self, jpeg: &[u8]) -> Result<(), String> {
+        let tx = self
+            .inner
+            .screen_out
+            .lock()
+            .map_err(|_| "screen lock")?
+            .clone()
+            .ok_or("no active screen viewer")?;
+        tx.send(jpeg.to_vec()).map_err(|_| "screen viewer closed".into())
+    }
+
+    pub fn send_screen_frame(&self, peer_id: &str, jpeg: &[u8]) -> Result<(), String> {
+        let _ = peer_id;
+        self.push_screen_frame(jpeg)
+    }
+
+    fn live_session_for(&self, peer_id: &str) -> Option<u64> {
+        let sessions = self.inner.sessions.lock().ok()?;
+        sessions.iter().find_map(|(id, session)| {
+            if session.peer_id == peer_id && !session.closed.load(Ordering::SeqCst) {
+                Some(*id)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn session(&self, id: u64) -> Option<Arc<Session>> {
+        self.inner.sessions.lock().ok()?.get(&id).cloned()
+    }
+
+    fn close_peer_sessions(&self, peer_id: &str) {
+        if let Ok(mut sessions) = self.inner.sessions.lock() {
+            sessions.retain(|_, session| {
+                if session.peer_id == peer_id {
+                    session.closed.store(true, Ordering::SeqCst);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
+    fn spawn_accept_loop(&self) {
+        let endpoint = self.endpoint.clone();
+        let inner = Arc::clone(&self.inner);
+        self.runtime.spawn(async move {
+            while let Some(incoming) = endpoint.accept().await {
+                let inner = Arc::clone(&inner);
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else { return };
+                    let peer_id = conn.remote_id().to_string();
+                    let alpn = conn.alpn().to_vec();
+                    if alpn == PAIR_ALPN {
+                        handle_pair(inner, conn, peer_id).await;
+                        return;
+                    }
+                    let paired = inner
+                        .allowed
+                        .lock()
+                        .map(|set| set.contains(&peer_id))
+                        .unwrap_or(false);
+                    if !paired {
+                        conn.close(1u8.into(), b"unpaired");
+                        return;
+                    }
+                    if alpn == CONTROL_ALPN {
+                        if let Ok((send, recv)) = conn.accept_bi().await {
+                            let id = register_session(&inner, peer_id.clone(), send, recv);
+                            let _ = inner.incoming_tx.send(IncomingSession { id, peer_id });
+                        }
+                    } else if alpn == SCREEN_ALPN {
+                        handle_screen(inner, conn, peer_id).await;
+                    } else if alpn == FILE_ALPN {
+                        handle_file(inner, conn).await;
+                    }
+                });
+            }
+        });
+    }
+}
+
+async fn handle_pair(inner: Arc<Inner>, conn: Connection, peer_id: String) {
+    let open = inner.pairing_open.load(Ordering::SeqCst);
+    if !open {
+        conn.close(1u8.into(), b"pairing-closed");
+        return;
+    }
+    if let Ok((mut send, mut recv)) = conn.accept_bi().await {
+        let _ = read_frame(&mut recv).await;
+        if let Ok(mut pending) = inner.pending_pair.lock() {
+            *pending = Some(peer_id.clone());
+        }
+        let accepted = wait_for_pair_decision(&inner, &peer_id).await;
+        let _ = write_frame(&mut send, if accepted { b"yes" } else { b"no" }).await;
+        let _ = send.finish();
+    }
+    conn.closed().await;
+}
+
+async fn handle_screen(inner: Arc<Inner>, conn: Connection, peer_id: String) {
+    if let Ok((mut send, mut recv)) = conn.accept_bi().await {
+        let start = read_frame(&mut recv).await.unwrap_or_default();
+        if start != b"start" && !start.is_empty() {
+            if let Ok(mut slot) = inner.frames.lock() {
+                *slot = Some(start);
+            }
+            return;
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        if let Ok(mut slot) = inner.screen_out.lock() {
+            *slot = Some(tx);
+        }
+        if let Ok(mut slot) = inner.screen_request.lock() {
+            *slot = Some(peer_id);
+        }
+        while let Some(jpeg) = rx.recv().await {
+            if write_frame(&mut send, &jpeg).await.is_err() {
+                break;
+            }
+        }
+        if let Ok(mut slot) = inner.screen_request.lock() {
+            *slot = None;
+        }
+        if let Ok(mut slot) = inner.screen_out.lock() {
+            *slot = None;
+        }
+        let _ = send.finish();
+    }
+    conn.closed().await;
+}
+
+async fn handle_file(inner: Arc<Inner>, conn: Connection) {
+    loop {
+        let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+            break;
+        };
+        handle_file_stream(Arc::clone(&inner), &mut send, &mut recv).await;
+    }
+}
+
+async fn handle_file_stream(
+    inner: Arc<Inner>,
+    mut send: &mut iroh::endpoint::SendStream,
+    mut recv: &mut iroh::endpoint::RecvStream,
+) {
+    let Ok(header) = read_frame(&mut recv).await else {
+        return;
+    };
+    let header = String::from_utf8_lossy(&header).into_owned();
+    let op = json_str(&header, "op").unwrap_or_else(|| "put".into());
+    let name = assembly::sanitize(&json_name(&header).unwrap_or_else(|| "received.bin".into()));
+    if op == "get" {
+        let root = inner
+            .files_root
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_else(|_| default_inbox());
+        let path = root.join(&name);
+        match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                let size = meta.len();
+                let reply = format!("{{\"name\":\"{}\",\"size\":{size}}}", escape(&name));
+                if write_frame(&mut send, reply.as_bytes()).await.is_err() {
+                    return;
+                }
+                if let Ok(mut file) = File::open(&path) {
+                    let mut buf = vec![0u8; FILE_CHUNK];
+                    loop {
+                        match file.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if send.write_all(&buf[..n]).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                    let _ = send.finish();
+                }
+            }
+            _ => {
+                let _ = write_frame(&mut send, b"ERR:file not found").await;
+                let _ = send.finish();
+            }
+        }
+        return;
+    }
+
+    let size = json_u64(&header, "size").unwrap_or(0);
+    let offset = json_u64(&header, "offset").unwrap_or(0);
+    let length = json_u64(&header, "length").unwrap_or(size);
+    let sha256 = json_str(&header, "sha256").unwrap_or_default();
+    let inbox = inner
+        .inbox
+        .lock()
+        .map(|p| p.clone())
+        .unwrap_or_else(|_| default_inbox());
+    if let Err(err) = fs::create_dir_all(&inbox) {
+        let _ = write_frame(&mut send, format!("ERR:{err}").as_bytes()).await;
+        return;
+    }
+    let part = inbox.join(format!("{name}.part"));
+    let lock_path = inbox.join(format!("{name}.lock"));
+    if let Err(err) = acquire_assembly_lock(&lock_path).await {
+        let _ = write_frame(&mut send, format!("ERR:{err}").as_bytes()).await;
+        return;
+    }
+    let result = write_range(&mut recv, &part, offset, length, size, &inner, &name).await;
+    let commit = if result.is_ok() {
+        assembly::commit_written_range_unlocked(&inbox, &name, size, offset, length, &sha256)
+    } else {
+        Err(result.err().unwrap_or_else(|| "range write failed".into()))
+    };
+    let _ = std::fs::remove_file(&lock_path);
+    match commit {
+        Ok(_) => {
+            let _ = write_frame(&mut send, b"ok").await;
+        }
+        Err(err) => {
+            set_progress(&inner, &name, 0, length, &err);
+            let _ = write_frame(&mut send, format!("ERR:{err}").as_bytes()).await;
+        }
+    }
+    let _ = send.finish();
+}
+
+async fn acquire_assembly_lock(path: &Path) -> Result<(), String> {
+    for _ in 0..200 {
+        match OpenOptions::new().write(true).create_new(true).open(path) {
+            Ok(_) => return Ok(()),
+            Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
+    Err("assembly lock timeout".into())
+}
+
+async fn write_range<R: AsyncReadExt + Unpin>(
+    recv: &mut R,
+    part: &Path,
+    offset: u64,
+    length: u64,
+    size: u64,
+    inner: &Inner,
+    name: &str,
+) -> Result<(), String> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .read(true)
+        .open(part)
+        .map_err(|e| e.to_string())?;
+    if size > 0 {
+        file.set_len(size).map_err(|e| e.to_string())?;
+    }
+    file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+    let mut remaining = length;
+    let mut buf = vec![0u8; FILE_CHUNK];
+    let mut done = 0u64;
+    while remaining > 0 {
+        let want = remaining.min(FILE_CHUNK as u64) as usize;
+        recv.read_exact(&mut buf[..want])
+            .await
+            .map_err(|e| e.to_string())?;
+        file.write_all(&buf[..want]).map_err(|e| e.to_string())?;
+        remaining -= want as u64;
+        done += want as u64;
+        set_progress(inner, name, done, length, "");
+    }
+    file.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn register_session(
+    inner: &Inner,
+    peer_id: String,
+    mut send: iroh::endpoint::SendStream,
+    mut recv: iroh::endpoint::RecvStream,
+) -> u64 {
+    let id = inner.next_session.fetch_add(1, Ordering::SeqCst);
+    let (read_tx, read_rx) = std::sync::mpsc::channel();
+    let (write_tx, mut write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let session = Arc::new(Session {
+        peer_id,
+        read_rx: Mutex::new(read_rx),
+        write_tx,
+        closed: AtomicBool::new(false),
+    });
+    if let Ok(mut sessions) = inner.sessions.lock() {
+        sessions.insert(id, Arc::clone(&session));
+    }
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                read = recv.read_chunk(MAX_CONTROL_CHUNK) => {
+                    match read {
+                        Ok(Some(chunk)) => {
+                            if read_tx.send(chunk.to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                write = write_rx.recv() => {
+                    match write {
+                        Some(bytes) => {
+                            if send.write_all(&bytes).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        session.closed.store(true, Ordering::SeqCst);
+        let _ = send.finish();
+    });
+    id
+}
+
+async fn connect_cached(
+    endpoint: &Endpoint,
+    inner: &Inner,
+    peer_id: &str,
+    peer: EndpointId,
+    alpn: &[u8],
+) -> Result<Connection, String> {
+    if let Ok(map) = inner.connections.lock() {
+        if let Some(conn) = map.get(&(peer_id.to_string(), alpn.to_vec())) {
+            if conn.close_reason().is_none() {
+                return Ok(conn.clone());
+            }
+        }
+    }
+    let conn = endpoint
+        .connect(EndpointAddr::from(peer), alpn)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Ok(mut map) = inner.connections.lock() {
+        map.insert((peer_id.to_string(), alpn.to_vec()), conn.clone());
+    }
+    Ok(conn)
+}
+
+async fn wait_for_pair_decision(inner: &Inner, peer_id: &str) -> bool {
+    for _ in 0..240 {
+        if inner
+            .allowed
+            .lock()
+            .map(|set| set.contains(peer_id))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if inner
+            .pair_denied
+            .lock()
+            .map(|set| set.contains(peer_id))
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    false
+}
+
+fn set_progress(inner: &Inner, name: &str, done: u64, total: u64, error: &str) {
+    if let Ok(mut progress) = inner.progress.lock() {
+        progress.name = name.to_string();
+        progress.done = done;
+        progress.total = total;
+        progress.error = error.to_string();
+    }
+}
+
+pub fn inbox_dir() -> PathBuf {
+    default_inbox()
+}
+
+fn default_inbox() -> PathBuf {
+    dirs_home().join("HiveInbox")
+}
+
+fn load_or_create_secret(path: &Path) -> Result<SecretKey, String> {
+    if let Ok(bytes) = fs::read(path) {
+        if bytes.len() == 32 {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&bytes);
+            return Ok(SecretKey::from_bytes(&arr));
+        }
+    }
+    let key = SecretKey::generate();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(path, key.to_bytes()).map_err(|e| e.to_string())?;
+    Ok(key)
+}
+
+fn parse_id(id: &str) -> Result<EndpointId, String> {
+    id.parse().map_err(|e| format!("bad endpoint id: {e}"))
+}
+
+async fn write_frame<W: AsyncWriteExt + Unpin>(writer: &mut W, payload: &[u8]) -> Result<(), String> {
+    writer
+        .write_all(&(payload.len() as u32).to_be_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    writer.write_all(payload).await.map_err(|e| e.to_string())?;
+    writer.flush().await.map_err(|e| e.to_string())
+}
+
+async fn read_frame<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<u8>, String> {
+    let mut lenb = [0u8; 4];
+    reader.read_exact(&mut lenb).await.map_err(|e| e.to_string())?;
+    let len = u32::from_be_bytes(lenb) as usize;
+    if len == 0 || len > 8 * 1024 * 1024 {
+        return Err("bad frame length".into());
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await.map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+fn json_name(header: &str) -> Option<String> {
+    json_str(header, "name")
+}
+
+fn json_size(header: &str) -> Option<u64> {
+    json_u64(header, "size")
+}
+
+fn json_u64(header: &str, key: &str) -> Option<u64> {
+    let pat = format!("\"{key}\":");
+    let start = header.find(&pat)? + pat.len();
+    let rest = header[start..].trim_start();
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+fn json_str(json: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\":\"");
+    let start = json.find(&pat)? + pat.len();
+    let end = json[start..].find('"')? + start;
+    Some(json[start..end].to_string())
+}
+
+fn escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn dirs_home() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub mod jni_bridge;

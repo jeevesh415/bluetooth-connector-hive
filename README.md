@@ -13,7 +13,7 @@
 
 ## Vision
 
-One controller (**Phone A**, unlocked via the local **🔑 Access Code** gate) coordinates multiple devices — Android phones, laptops, and desktops — connected like a hive with **no external Wi-Fi router required**:
+One controller (**Phone A**, unlocked via the local **🔑 Access Code** gate) coordinates multiple devices — Android phones, laptops, and desktops. **Internet is the primary path** whenever it is available; Bluetooth, Wi-Fi Direct/Aware, and local Wi-Fi remain fallback links:
 
 ```text
           [ Phone A — Hive Controller (Android App) ]
@@ -74,6 +74,13 @@ cargo build --release --workspace
 HIVE_SESSION_KEY="replace-with-random-secret" \
   cargo run --release -p hive-agent -- 0.0.0.0:47821 --beacon --name my-pc
 
+# Default start is enough: hive-agent listens on all interfaces, beacons,
+# and publishes an internet pairing code. No extra flags are required.
+cargo run --release -p hive-agent -- --name my-pc
+
+# Optional self-hosted relay. Public iroh relays are used automatically.
+cargo run --release -p hive-rendezvous -- 0.0.0.0:47824
+
 # Run MCP server for AI agents (stdio JSON-RPC 2.0 + optional loopback OAuth 2.0 PKCE)
 HIVE_MCP_BEARER_TOKEN="replace-with-random-token" \
 HIVE_MCP_ALLOWED_HOSTS="192.168.1.50:47821" \
@@ -107,9 +114,10 @@ HIVE_MCP_ALLOWED_HOSTS="192.168.1.50:47821" \
   - Bluetooth Classic RFCOMM pairing, discoverability, auto-reconnect across sleep/OEM battery killers, and BLE L2CAP CoC throughput.
   - Wi-Fi Direct / Wi-Fi Aware hardware negotiation, Tailscale/WireGuard/TURN live WebRTC screen/camera/mic streaming, Accessibility gesture dispatch, AirMirror UI visual layout across screen densities/Android 16–17, and flashlight/sensor HAL rates.
 - **Deployment notes / remaining external boundaries:**
-  - **TCP control plane encryption:** `TcpControlTransport` (port `47823`) performs mutual ECDSA-P256 identity authentication, TOFU pinning, and replay protection, but does **not** add TLS itself — always run it over **Tailscale / WireGuard** or a trusted LAN.
+  - **Internet-first connectivity:** devices use iroh. They hole-punch a direct QUIC path when possible and fall back to n0 public relays. No server deploy and no Tailscale setup are required. First pairing can happen over the internet with an 8-digit code shown on the device being paired and confirmed there. Unpaired controllers are rejected. `hive-rendezvous` remains an optional self-hosted extra.
+  - **TCP LAN control plane:** port `47823` still performs mutual ECDSA-P256 identity authentication for first pairing on a trusted LAN.
   - **What Lean 4 proves (and doesn't):** `formal/HiveCoreFormalProof.lean` proves mathematical invariants of the abstract protocol/authorization/shield specs — it does not formally verify Android OS frameworks, JVM bytecode, or radio hardware.
-  - **Desktop `hive-agent` scope:** currently implements framed hello/capabilities/heartbeat/dryrun-control + UDP `HIVE1` beacon (64 KiB cap), not full desktop screen capture or bulk chunk serving.
+  - **Desktop `hive-agent` scope:** speaks the Android JSON control plane on `47823`, internet overlay on `47826`, and can perform visible remote input, file listing, and screen snapshots on Windows/Linux/macOS. The computer terminal prints **REMOTE CONTROL ACTIVE**; type `disconnect` or `revoke` to stop or forget pairings.
   - `hive-mcp`'s OAuth 2.0 PKCE HTTP gateway is strictly **loopback-only** (RFC 8252). To expose it over the internet or untrusted LAN, place it behind a TLS-terminating reverse proxy.
   - Older Lean snapshot files (`formal/BlutoothConnectorFormalProof.lean`, `formal/BlutoothConnectorRefinement.lean`) retain historical class names as archival proof artifacts; `formal/HiveCoreFormalProof.lean` tracks the live Hive architecture.
 

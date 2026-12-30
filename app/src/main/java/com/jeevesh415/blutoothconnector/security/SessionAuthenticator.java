@@ -475,6 +475,10 @@ public final class SessionAuthenticator {
         if (address == null) return false;
         String trimmed = address.trim();
         if (trimmed.matches("(?i)[0-9A-F]{2}(:[0-9A-F]{2}){5}")) return true;
+        if (trimmed.startsWith("ip:internet-")) {
+            String rest = trimmed.substring(3);
+            return rest.length() <= 260;
+        }
         if (trimmed.startsWith("id:")) {
             String fingerprint = trimmed.substring(3);
             return fingerprint.matches("(?i)[0-9a-f]{64}");

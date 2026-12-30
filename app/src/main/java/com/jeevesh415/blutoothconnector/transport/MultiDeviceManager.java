@@ -187,6 +187,46 @@ public final class MultiDeviceManager implements AutoCloseable {
         return tcpTransport.listeningPort();
     }
 
+    public void attachIrohSession(
+            String peerKey,
+            String displayName,
+            java.io.InputStream input,
+            java.io.OutputStream output,
+            boolean incoming) {
+        if (peerKey == null || peerKey.isEmpty() || input == null || output == null) return;
+        attachTcp(peerKey, displayName, null, incoming, input, output);
+    }
+
+    public void connectIroh(String endpointId, String displayName) {
+        if (closed || endpointId == null || endpointId.isEmpty()) return;
+        String key = "iroh:" + endpointId;
+        synchronized (admissionLock) {
+            if (closed) return;
+            if (sessions.containsKey(key) || connecting.containsKey(key)) return;
+            if (sessions.size() >= MAX_CLASSIC_PEERS) {
+                throw new IllegalStateException("Application peer limit reached: " + MAX_CLASSIC_PEERS);
+            }
+            connecting.put(key, Boolean.TRUE);
+        }
+        try {
+            controlIoExecutor.execute(() -> {
+                try {
+                    long sessionId = com.jeevesh415.blutoothconnector.internet.HiveNetBridge.connectControl(endpointId);
+                    if (sessionId <= 0L) throw new IOException("iroh control connect failed");
+                    com.jeevesh415.blutoothconnector.internet.IrohSessionStream stream =
+                            new com.jeevesh415.blutoothconnector.internet.IrohSessionStream(sessionId);
+                    attachIrohSession(key, displayName, stream.input(), stream.output(), false);
+                } catch (Exception error) {
+                    connecting.remove(key);
+                    notifyConnectError(null, error);
+                }
+            });
+        } catch (RejectedExecutionException busy) {
+            connecting.remove(key);
+            notifyConnectError(null, new IOException("Control IO executor busy", busy));
+        }
+    }
+
     public void connectTcp(String host, int port) {
         if (closed) return;
         String safeHost = host == null ? "" : host.trim();
@@ -297,6 +337,19 @@ public final class MultiDeviceManager implements AutoCloseable {
         }
     }
 
+    private String internetEndpointFor(DeviceSession session) {
+        if (bulkContext == null || session == null) return null;
+        String hiveId = session.remoteHiveId;
+        for (com.jeevesh415.blutoothconnector.internet.PairingStore.Peer peer
+                : com.jeevesh415.blutoothconnector.internet.PairingStore.list(bulkContext)) {
+            if (hiveId != null && hiveId.equals(peer.hiveId) && peer.endpointId != null
+                    && !peer.endpointId.isEmpty()) {
+                return peer.endpointId;
+            }
+        }
+        return null;
+    }
+
     public void transferFile(String address, File file, TransferListener listener) {
         if (closed) {
             if (listener != null) {
@@ -324,7 +377,21 @@ public final class MultiDeviceManager implements AutoCloseable {
             bulkExecutor.execute(() -> {
                 try {
                     List<BulkEndpointInfo> endpoints = session.bulkEndpoints;
+                    String endpointId = internetEndpointFor(session);
+                    if (endpointId == null && session.address() != null && session.address().startsWith("iroh:")) {
+                        endpointId = session.address().substring(5);
+                    }
                     if (endpoints.isEmpty()) {
+                        if (endpointId != null && !endpointId.isEmpty()
+                                && com.jeevesh415.blutoothconnector.internet.HiveNetBridge.isLoaded()) {
+                            String result = com.jeevesh415.blutoothconnector.internet.HiveNetBridge.sendFilePath(
+                                    endpointId, file, file.getName());
+                            if (result != null && result.startsWith("ERR:")) {
+                                throw new IOException(result);
+                            }
+                            if (listener != null) listener.onComplete(session, file.length());
+                            return;
+                        }
                         throw new IllegalStateException("No bulk endpoint advertised");
                     }
 
@@ -369,8 +436,52 @@ public final class MultiDeviceManager implements AutoCloseable {
                     }
 
                     if (tcpEndpoints.isEmpty()) {
+                        if (endpointId != null && !endpointId.isEmpty()
+                                && com.jeevesh415.blutoothconnector.internet.HiveNetBridge.isLoaded()) {
+                            String result = com.jeevesh415.blutoothconnector.internet.HiveNetBridge.sendFilePath(
+                                    endpointId, file, file.getName());
+                            if (result != null && result.startsWith("ERR:")) throw new IOException(result);
+                            if (listener != null) listener.onComplete(session, file.length());
+                            return;
+                        }
                         if (l2capFailure != null) throw l2capFailure;
                         throw new IllegalStateException("No usable bulk transport endpoint");
+                    }
+                    if (endpointId != null && !endpointId.isEmpty()
+                            && com.jeevesh415.blutoothconnector.internet.HiveNetBridge.isLoaded()) {
+                        final String internetPeer = endpointId;
+                        final BulkEndpointInfo lan = tcpEndpoints.get(0);
+                        java.util.ArrayList<SplitFileTransfer.PathSender> paths = new java.util.ArrayList<>();
+                        paths.add(new SplitFileTransfer.PathSender() {
+                            @Override public String name() { return "internet"; }
+                            @Override public void send(
+                                    File source, String remoteName, long offset, long length, String sha256)
+                                    throws Exception {
+                                String result = com.jeevesh415.blutoothconnector.internet.HiveNetBridge.sendFileRange(
+                                        internetPeer, source, remoteName, offset, length);
+                                if (result != null && result.startsWith("ERR:")) {
+                                    throw new IOException(result);
+                                }
+                            }
+                        });
+                        paths.add(new SplitFileTransfer.PathSender() {
+                            @Override public String name() { return "lan"; }
+                            @Override public void send(
+                                    File source, String remoteName, long offset, long length, String sha256)
+                                    throws Exception {
+                                byte[] token = BulkTransferProtocol.decodeToken(lan.tokenBase64);
+                                try {
+                                    TcpBulkEndpoint.sendRange(
+                                            lan.host, lan.port, token, source, remoteName,
+                                            offset, length, sha256);
+                                } finally {
+                                    Arrays.fill(token, (byte) 0);
+                                }
+                            }
+                        });
+                        long bytes = SplitFileTransfer.send(file, file.getName(), paths);
+                        if (listener != null) listener.onComplete(session, bytes);
+                        return;
                     }
                     try {
                         long bytes = MultipathFileTransfer.send(
@@ -556,7 +667,10 @@ public final class MultiDeviceManager implements AutoCloseable {
                             .put("role", "peer")
                             .put("bluetooth", bluetoothCapabilities.toJson())
                             .put("maxPeers", MAX_CLASSIC_PEERS)
-                            .put("device", safeName(device));
+                            .put("device", safeName(device))
+                            .put("hiveId", bulkContext == null
+                                    ? ""
+                                    : com.jeevesh415.blutoothconnector.hive.DeviceIdentity.getHiveId(bulkContext));
 
                     if (bulkContext != null && session.localEphemeralKeyPair != null) {
                         hello.put("identityKey", SessionAuthenticator.publicKeyBase64(bulkContext));
@@ -588,6 +702,18 @@ public final class MultiDeviceManager implements AutoCloseable {
 
     private void attachTcp(String peerKey, String displayName,
                            java.net.Socket socket, boolean incoming) {
+        try {
+            attachTcp(peerKey, displayName, socket, incoming,
+                    socket.getInputStream(), socket.getOutputStream());
+        } catch (Exception error) {
+            closeQuietly(socket);
+            notifyConnectError(null, error);
+        }
+    }
+
+    private void attachTcp(String peerKey, String displayName,
+                           java.net.Socket socket, boolean incoming,
+                           java.io.InputStream input, java.io.OutputStream output) {
         if (!incoming) {
             connecting.remove(peerKey);
         }
@@ -624,8 +750,8 @@ public final class MultiDeviceManager implements AutoCloseable {
 
             try {
                 connHolder[0] = new FramedConnection(
-                        socket.getInputStream(),
-                        socket.getOutputStream(),
+                        input,
+                        output,
                         new FramedConnection.Listener() {
                             @Override public void onFrame(Frame frame) {
                                 DeviceSession current = sessionHolder[0];
@@ -703,7 +829,10 @@ public final class MultiDeviceManager implements AutoCloseable {
                             .put("role", "peer")
                             .put("transport", "tcp-ip")
                             .put("maxPeers", MAX_CLASSIC_PEERS)
-                            .put("device", localName);
+                            .put("device", localName)
+                            .put("hiveId", bulkContext == null
+                                    ? ""
+                                    : com.jeevesh415.blutoothconnector.hive.DeviceIdentity.getHiveId(bulkContext));
 
                     if (bulkContext != null && session.localEphemeralKeyPair != null) {
                         hello.put("identityKey", SessionAuthenticator.publicKeyBase64(bulkContext));
