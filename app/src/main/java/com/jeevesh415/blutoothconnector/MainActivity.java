@@ -2389,9 +2389,14 @@ public final class MainActivity extends Activity {
     }
 
     private void showMyPairingCode() {
-        byte[] raw = com.jeevesh415.blutoothconnector.internet.InternetCrypto.randomBytes(4);
-        int value = ((raw[0] & 0xff) << 24) | ((raw[1] & 0xff) << 16) | ((raw[2] & 0xff) << 8) | (raw[3] & 0xff);
-        String code = String.format(java.util.Locale.US, "%08d", Math.floorMod(value, 100_000_000));
+        final String alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        byte[] raw = com.jeevesh415.blutoothconnector.internet.InternetCrypto.randomBytes(16);
+        StringBuilder sb = new StringBuilder(19);
+        for (int i = 0; i < 16; i++) {
+            if (i > 0 && i % 4 == 0) sb.append('-');
+            sb.append(alphabet.charAt((raw[i] & 0xff) % alphabet.length()));
+        }
+        String code = sb.toString();
         com.jeevesh415.blutoothconnector.internet.HiveNetBridge.openPairing();
         new android.app.AlertDialog.Builder(this)
                 .setTitle("Pairing code")
@@ -2414,7 +2419,7 @@ public final class MainActivity extends Activity {
 
     private void showPairCodeDialog() {
         android.widget.EditText input = new android.widget.EditText(this);
-        input.setHint("8-digit code");
+        input.setHint("16-char pairing code");
         new android.app.AlertDialog.Builder(this)
                 .setTitle("Enter pairing code")
                 .setView(input)

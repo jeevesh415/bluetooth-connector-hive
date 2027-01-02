@@ -1343,8 +1343,11 @@ public final class ConnectionService extends Service {
             }
             session.clearEphemeralKeys();
             session.authenticated = true;
+            boolean enrolled = com.jeevesh415.blutoothconnector.hive.HiveMembership.isEnrolled(this);
             runAsync(() -> sendCapabilities(session));
-            offerInternetPairing(session);
+            if (!enrolled || session.hiveProved) {
+                offerInternetPairing(session);
+            }
             offerHiveChallenge(session);
         }
     }
@@ -1423,6 +1426,7 @@ public final class ConnectionService extends Service {
             session.hiveProved = true;
             RemoteControlAuthorization.authorize(this, session.address());
             BulkTransferAuthorization.authorize(this, session.address());
+            offerInternetPairing(session);
             refreshCapabilities();
         }
     }
@@ -1609,8 +1613,10 @@ public final class ConnectionService extends Service {
                     .put("device.info")
                     .put("device.state");
 
-            boolean authorized = RemoteControlAuthorization.isAuthorized(this, session.address());
-            boolean bulkAuthorized = BulkTransferAuthorization.isAuthorized(this, session.address());
+            boolean enrolled = com.jeevesh415.blutoothconnector.hive.HiveMembership.isEnrolled(this);
+            boolean provedOk = !enrolled || session.hiveProved;
+            boolean authorized = provedOk && RemoteControlAuthorization.isAuthorized(this, session.address());
+            boolean bulkAuthorized = provedOk && BulkTransferAuthorization.isAuthorized(this, session.address());
             if (bulkAuthorized) {
                 capabilities.put("bulk.file-transfer");
             }

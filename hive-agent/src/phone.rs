@@ -144,7 +144,7 @@ fn handle_phone_client(
         )
     };
     let _ = writer.flush();
-    run_json_session(&mut reader, &mut writer, plane, "")
+    run_json_session(&mut reader, &mut writer, plane, "", overlay)
 }
 
 fn overlay_handshake(
@@ -259,6 +259,7 @@ fn run_json_session(
     writer: &mut dyn Write,
     plane: Arc<PhonePlane>,
     peer_id: &str,
+    paired_transport: bool,
 ) -> Result<(), String> {
     let local_nonce = random_bytes_32().map_err(|_| "rng")?;
     let hello = json_frame(
@@ -511,8 +512,14 @@ fn run_json_session(
             let enrolled = plane.hive.lock().ok().map(|h| h.enrolled()).unwrap_or(false);
             let iroh_proved = !peer_id.is_empty()
                 && iroh_net().map(|net| net.is_hive_proved(peer_id)).unwrap_or(false);
-            if enrolled && !hive_proved && !iroh_proved {
-                return Err("hive controller proof required".into());
+            let iroh_paired = !peer_id.is_empty()
+                && iroh_net().map(|net| net.is_paired(peer_id)).unwrap_or(false);
+            if enrolled {
+                if !hive_proved && !iroh_proved {
+                    return Err("hive controller proof required".into());
+                }
+            } else if !paired_transport && !iroh_paired && !iroh_proved {
+                return Err("pair this device or enroll in a hive before running commands".into());
             }
             seq += 1;
             let result = handle_command(&frame, &plane);
@@ -880,7 +887,13 @@ fn spawn_iroh(plane: Arc<PhonePlane>) {
                 let _ = net.set_hive_public_key(&hive.public_hex);
             }
         }
-        let code = format!("{:08}", rand_code());
+        let code = match hive_net::generate_pairing_code() {
+            Ok(code) => code,
+            Err(err) => {
+                eprintln!("[hive-agent] pairing code generation failed: {err}");
+                return;
+            }
+        };
         net.open_pairing();
         let offer = hive_net::PairingOffer {
             code: code.clone(),
@@ -976,7 +989,7 @@ fn run_iroh_session(
         session_id,
     };
     println!("[hive-agent] internet session from {peer_id}");
-    run_json_session(&mut reader, &mut writer, plane, &peer_id)
+    run_json_session(&mut reader, &mut writer, plane, &peer_id, false)
 }
 
 struct IrohReader {
@@ -1022,12 +1035,6 @@ impl Write for IrohWriter {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
-}
-
-fn rand_code() -> u32 {
-    hive_core::crypto::random_bytes_32()
-        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) % 100_000_000)
-        .unwrap_or(12_345_678)
 }
 
 fn spawn_console(plane: Arc<PhonePlane>) {
@@ -1117,11 +1124,15 @@ fn ntfy_post(topic: &str, body: &str) -> Result<(), String> {
 fn rendezvous_register(addr: &str, hive_id: &str) -> Result<(), String> {
     let mut stream = TcpStream::connect(addr).map_err(|e| e.to_string())?;
     let host = local_ipv4().unwrap_or_default();
-    writeln!(
-        stream,
-        "REGISTER {hive_id} {host}:{OVERLAY_PORT}"
-    )
-    .map_err(|e| e.to_string())?;
+    if let Ok(token) = std::env::var("HIVE_RENDEZVOUS_TOKEN") {
+        let token = token.trim();
+        if !token.is_empty() {
+            writeln!(stream, "AUTH {token} REGISTER {hive_id} {host}:{OVERLAY_PORT}")
+                .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+    }
+    writeln!(stream, "REGISTER {hive_id} {host}:{OVERLAY_PORT}").map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -1514,5 +1525,87 @@ mod tests {
     #[test]
     fn ntfy_post_reports_disabled_explicitly() {
         assert!(ntfy_post("topic", "body").is_err());
+    }
+
+    #[test]
+    fn unenrolled_unpaired_lan_session_rejects_command() {
+        let server_key = SigningKey::random(&mut OsRng);
+        let server_spki = server_key
+            .verifying_key()
+            .to_public_key_der()
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        let plane = Arc::new(PhonePlane {
+            hive_id: "test-server".into(),
+            node_name: "test-host".into(),
+            signing: server_key,
+            public_spki: server_spki.clone(),
+            pairs: Arc::new(Mutex::new(HashMap::new())),
+            remote_active: Arc::new(AtomicBool::new(false)),
+            allow_control: Arc::new(AtomicBool::new(true)),
+            hive: Arc::new(Mutex::new(HiveRecord::default())),
+            proof_limiter: Arc::new(Mutex::new(HashMap::new())),
+        });
+
+        let client_key = SigningKey::random(&mut OsRng);
+        let client_spki = client_key
+            .verifying_key()
+            .to_public_key_der()
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        let client_nonce = [7u8; 32];
+        let (mut c_stream, mut s_stream) = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let c = TcpStream::connect(addr).unwrap();
+            let (s, _) = listener.accept().unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            (c, s)
+        };
+        let s_clone = s_stream.try_clone().unwrap();
+        let handle = thread::spawn(move || {
+            run_json_session(&mut s_stream, &mut s_clone.try_clone().unwrap(), plane, "", false)
+        });
+
+        let server_hello = read_json(&mut c_stream).unwrap();
+        let server_nonce = b64_decode(&json_str(&server_hello, "authNonce").unwrap()).unwrap();
+        let hello = json_frame(
+            "HELLO",
+            1,
+            &format!(
+                "{{\"identityKey\":\"{}\",\"authNonce\":\"{}\",\"hiveId\":\"attacker\"}}",
+                b64(&client_spki),
+                b64(&client_nonce)
+            ),
+        );
+        write_json(&mut c_stream, &hello).unwrap();
+        let _server_auth = read_json(&mut c_stream).unwrap();
+        let tr = transcript(&client_spki, &client_nonce, &server_spki, &server_nonce).unwrap();
+        let sig: Signature = client_key.sign(&tr);
+        let auth = json_frame(
+            "AUTH",
+            2,
+            &format!(
+                "{{\"identityKey\":\"{}\",\"signature\":\"{}\"}}",
+                b64(&client_spki),
+                b64(sig.to_der().as_bytes())
+            ),
+        );
+        write_json(&mut c_stream, &auth).unwrap();
+        let _server_ok = read_json(&mut c_stream).unwrap();
+        let auth_ok = json_frame("AUTH_OK", 3, "{\"fingerprint\":\"00\"}");
+        write_json(&mut c_stream, &auth_ok).unwrap();
+        let _caps = read_json(&mut c_stream).unwrap();
+        let cmd = json_frame(
+            "COMMAND",
+            4,
+            "{\"capability\":\"files.manage\",\"operation\":\"list\",\"requestId\":\"r1\"}",
+        );
+        write_json(&mut c_stream, &cmd).unwrap();
+        let err = handle.join().unwrap().unwrap_err();
+        assert!(err.contains("pair this device"), "unexpected error: {err}");
     }
 }

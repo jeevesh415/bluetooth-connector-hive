@@ -23,7 +23,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
-pub use pairing::{pairing_topic, publish_pairing, resolve_pairing, PairingOffer};
+pub use pairing::{generate_pairing_code, pairing_topic, publish_pairing, resolve_pairing, PairingOffer};
 pub use presence::{poll_presence, publish_presence, HivePresence};
 
 pub const CONTROL_ALPN: &[u8] = b"hive/1";
@@ -42,9 +42,14 @@ pub struct HiveNet {
     inner: Arc<Inner>,
 }
 
+const PROOF_TTL_SECS: u64 = 3600;
+
 struct Inner {
     allowed: Mutex<HashSet<String>>,
-    proof_grants: Mutex<HashSet<String>>,
+    /// Inbound peers that proved the hive code to US (peer_id -> expiry epoch secs).
+    proof_grants: Mutex<HashMap<String, u64>>,
+    /// Outbound peers to which WE proved the hive code (peer_id -> expiry epoch secs).
+    outbound_proofs: Mutex<HashMap<String, u64>>,
     hive_public: Mutex<Option<[u8; 32]>>,
     controller_seed: Mutex<Option<[u8; 32]>>,
     proof_limiter: Mutex<HashMap<String, hive_core::hive_auth::AttemptLimiter>>,
@@ -121,7 +126,8 @@ impl HiveNet {
         let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
         let inner = Arc::new(Inner {
             allowed: Mutex::new(HashSet::new()),
-            proof_grants: Mutex::new(HashSet::new()),
+            proof_grants: Mutex::new(HashMap::new()),
+            outbound_proofs: Mutex::new(HashMap::new()),
             hive_public: Mutex::new(None),
             controller_seed: Mutex::new(None),
             proof_limiter: Mutex::new(HashMap::new()),
@@ -190,7 +196,13 @@ impl HiveNet {
     }
 
     fn ensure_access(&self, peer_id: &str) -> Result<(), String> {
-        if self.is_allowed(peer_id) {
+        let paired = self
+            .inner
+            .allowed
+            .lock()
+            .map(|allowed| allowed.contains(peer_id))
+            .unwrap_or(false);
+        if paired || has_valid_grant(&self.inner.outbound_proofs, peer_id) {
             return Ok(());
         }
         let unlocked = self
@@ -213,20 +225,20 @@ impl HiveNet {
             .lock()
             .map(|allowed| allowed.contains(peer_id))
             .unwrap_or(false);
-        let proved = self
-            .inner
-            .proof_grants
-            .lock()
-            .map(|grants| grants.contains(peer_id))
-            .unwrap_or(false);
-        paired || proved
+        paired
+            || has_valid_grant(&self.inner.proof_grants, peer_id)
+            || has_valid_grant(&self.inner.outbound_proofs, peer_id)
     }
 
     pub fn is_hive_proved(&self, peer_id: &str) -> bool {
+        has_valid_grant(&self.inner.proof_grants, peer_id)
+    }
+
+    pub fn is_paired(&self, peer_id: &str) -> bool {
         self.inner
-            .proof_grants
+            .allowed
             .lock()
-            .map(|grants| grants.contains(peer_id))
+            .map(|allowed| allowed.contains(peer_id))
             .unwrap_or(false)
     }
 
@@ -278,9 +290,8 @@ impl HiveNet {
             send.finish().map_err(|e| e.to_string())?;
             let reply = read_frame(&mut recv).await?;
             if reply == b"yes" {
-                if let Ok(mut grants) = inner.proof_grants.lock() {
-                    grants.insert(remote_id);
-                }
+                // Only record outbound reachability; never grant inbound access based on a remote "yes".
+                grant_with_ttl(&inner.outbound_proofs, remote_id);
                 Ok(())
             } else {
                 Err("hive proof rejected".into())
@@ -289,12 +300,15 @@ impl HiveNet {
     }
 
     pub fn revoke_proof_grants(&self) {
-        let peers: Vec<String> = self
+        let mut peers: HashSet<String> = self
             .inner
             .proof_grants
             .lock()
-            .map(|g| g.iter().cloned().collect())
+            .map(|g| g.keys().cloned().collect())
             .unwrap_or_default();
+        if let Ok(out) = self.inner.outbound_proofs.lock() {
+            peers.extend(out.keys().cloned());
+        }
         for peer_id in peers {
             let endpoint = self.endpoint.clone();
             let inner = Arc::clone(&self.inner);
@@ -315,6 +329,9 @@ impl HiveNet {
         }
         if let Ok(mut grants) = self.inner.proof_grants.lock() {
             grants.clear();
+        }
+        if let Ok(mut out) = self.inner.outbound_proofs.lock() {
+            out.clear();
         }
     }
 
@@ -712,11 +729,7 @@ impl HiveNet {
                         .lock()
                         .map(|slot| slot.is_some())
                         .unwrap_or(true);
-                    let proved = inner
-                        .proof_grants
-                        .lock()
-                        .map(|set| set.contains(&peer_id))
-                        .unwrap_or(false);
+                    let proved = has_valid_grant(&inner.proof_grants, &peer_id);
                     let paired = inner
                         .allowed
                         .lock()
@@ -766,10 +779,7 @@ async fn handle_proof(inner: Arc<Inner>, conn: Connection, peer_id: String) {
         let _ = send.finish();
         return;
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = now_secs();
     let locked_out = inner
         .proof_limiter
         .lock()
@@ -819,9 +829,7 @@ async fn handle_proof(inner: Arc<Inner>, conn: Connection, peer_id: String) {
         &controller_id,
     );
     if ok {
-        if let Ok(mut grants) = inner.proof_grants.lock() {
-            grants.insert(peer_id.clone());
-        }
+        grant_with_ttl(&inner.proof_grants, peer_id.clone());
         if let Ok(mut limiters) = inner.proof_limiter.lock() {
             if let Some(limiter) = limiters.get_mut(&peer_id) {
                 limiter.record_success();
@@ -911,13 +919,7 @@ async fn handle_terminal(inner: Arc<Inner>, conn: Connection, peer_id: String) {
         .lock()
         .map(|slot| slot.is_some())
         .unwrap_or(true);
-    if enrolled
-        && !inner
-            .proof_grants
-            .lock()
-            .map(|grants| grants.contains(&peer_id))
-            .unwrap_or(false)
-    {
+    if enrolled && !has_valid_grant(&inner.proof_grants, &peer_id) {
         conn.close(1u8.into(), b"hive-proof-required");
         return;
     }
@@ -1299,4 +1301,48 @@ fn dirs_home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn grant_with_ttl(map: &Mutex<HashMap<String, u64>>, peer_id: String) {
+    let now = now_secs();
+    if let Ok(mut guard) = map.lock() {
+        guard.retain(|_, exp| *exp > now);
+        guard.insert(peer_id, now.saturating_add(PROOF_TTL_SECS));
+    }
+}
+
+fn has_valid_grant(map: &Mutex<HashMap<String, u64>>, peer_id: &str) -> bool {
+    let now = now_secs();
+    let Ok(mut guard) = map.lock() else {
+        return false;
+    };
+    guard.retain(|_, exp| *exp > now);
+    guard.get(peer_id).copied().unwrap_or(0) > now
+}
+
 pub mod jni_bridge;
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+
+    #[test]
+    fn outbound_and_inbound_proofs_are_separate_and_expire() {
+        let inbound: Mutex<HashMap<String, u64>> = Mutex::new(HashMap::new());
+        let outbound: Mutex<HashMap<String, u64>> = Mutex::new(HashMap::new());
+
+        grant_with_ttl(&outbound, "remote-node".into());
+        assert!(has_valid_grant(&outbound, "remote-node"));
+        assert!(!has_valid_grant(&inbound, "remote-node"));
+
+        let past = now_secs().saturating_sub(1);
+        inbound.lock().unwrap().insert("expired-peer".into(), past);
+        assert!(!has_valid_grant(&inbound, "expired-peer"));
+        assert!(inbound.lock().unwrap().is_empty());
+    }
+}

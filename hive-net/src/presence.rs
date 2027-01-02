@@ -197,10 +197,25 @@ fn records_from_packet(packet: &SignedPacket) -> Vec<HivePresence> {
     out
 }
 
+fn valid_endpoint_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    (16..=128).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+}
+
+fn cache_bucket(seed_hex: &str) -> String {
+    let mut input = b"hive-discovery-cache-v1:".to_vec();
+    input.extend_from_slice(seed_hex.as_bytes());
+    let digest = hive_core::crypto::sha256(&input);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn parse_presence(body: &str) -> Option<HivePresence> {
     if let Some(rest) = body.strip_prefix("v1|") {
         let parts: Vec<&str> = rest.split('|').collect();
-        if parts.len() < 5 || parts[0].len() < 16 {
+        if parts.len() < 5 || !valid_endpoint_id(parts[0]) {
             return None;
         }
         return Some(HivePresence {
@@ -221,7 +236,7 @@ fn parse_presence(body: &str) -> Option<HivePresence> {
         });
     }
     let id = extract(body, "id")?;
-    if id.len() < 16 {
+    if !valid_endpoint_id(&id) {
         return None;
     }
     Some(HivePresence {
@@ -323,17 +338,60 @@ fn discovery_dir() -> std::path::PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("hive-discovery"))
 }
 
+fn create_private_dir(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path).map_err(|e| e.to_string())
+    }
+}
+
 fn write_local_presence(key: &str, body: &str) -> Result<(), String> {
-    let dir = discovery_dir().join(key);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let id = parse_presence(body)
-        .map(|item| item.endpoint_id)
-        .unwrap_or_else(|| "node".into());
-    std::fs::write(dir.join(format!("{id}.json")), body).map_err(|e| e.to_string())
+    let Some(item) = parse_presence(body) else {
+        return Err("invalid presence record".into());
+    };
+    if !valid_endpoint_id(&item.endpoint_id) {
+        return Err("invalid endpoint id".into());
+    }
+    let root = discovery_dir();
+    create_private_dir(&root)?;
+    let dir = root.join(cache_bucket(key));
+    create_private_dir(&dir)?;
+    let path = dir.join(format!("{}.json", item.endpoint_id));
+    if path.parent() != Some(dir.as_path()) {
+        return Err("invalid presence cache path".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| e.to_string())?;
+        file.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&path, body).map_err(|e| e.to_string())
+    }
 }
 
 fn read_local_presence(key: &str) -> Vec<HivePresence> {
-    let dir = discovery_dir().join(key);
+    let dir = discovery_dir().join(cache_bucket(key));
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return out;
@@ -361,5 +419,41 @@ fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_path_traversal_endpoint_ids() {
+        assert!(parse_presence("v1|../../../../../../tmp/evil|x|phone|salt|pub|1|").is_none());
+        assert!(parse_presence("v1|abc/def/ghi/jkl/mno|x|phone|salt|pub|1|").is_none());
+        assert!(parse_presence("{\"id\":\"../../../../etc/passwd\"}").is_none());
+    }
+
+    #[test]
+    fn cache_bucket_does_not_leak_raw_seed() {
+        let secret_seed = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let bucket = cache_bucket(secret_seed);
+        assert_ne!(bucket, secret_seed);
+        assert!(!bucket.contains("0123456789abcdef"));
+        assert_eq!(bucket.len(), 64);
+    }
+
+    #[test]
+    fn write_local_presence_rejects_traversal_and_hashes_dir() {
+        let dir = std::env::temp_dir().join(format!("hive-pres-test-{}", now_secs()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("HIVE_DISCOVERY_DIR", &dir);
+        let secret_seed = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        assert!(write_local_presence(secret_seed, "v1|../../../../tmp/pwned|n|phone|s|p|1|").is_err());
+        let valid = "v1|abcdef0123456789abcdef0123456789|phone|phone|0123456789abcdef|0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef|1|screen";
+        write_local_presence(secret_seed, valid).unwrap();
+        assert!(!dir.join(secret_seed).exists());
+        assert_eq!(read_local_presence(secret_seed).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::remove_var("HIVE_DISCOVERY_DIR");
+    }
 }
 

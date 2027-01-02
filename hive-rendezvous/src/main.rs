@@ -5,12 +5,12 @@
 //! end-to-end encrypted by the paired devices.
 //!
 //! Usage:
-//!   hive-rendezvous [bind_addr]
-//! Default: 0.0.0.0:47824
+//!   HIVE_RENDEZVOUS_TOKEN=<secret> hive-rendezvous [bind_addr]
+//! Default bind: 127.0.0.1:47824 (non-loopback binds require HIVE_RENDEZVOUS_TOKEN)
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,17 +34,49 @@ struct RelayWait {
 struct State {
     presence: HashMap<String, Presence>,
     waiting: HashMap<String, RelayWait>,
+    token: Option<String>,
+}
+
+fn validate_bind_and_token(bind: &str, token: Option<&str>) -> std::io::Result<()> {
+    let addr: SocketAddr = bind
+        .parse()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let has_token = token.map(|t| !t.trim().is_empty()).unwrap_or(false);
+    if !addr.ip().is_loopback() && !has_token {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "non-loopback hive-rendezvous bind requires HIVE_RENDEZVOUS_TOKEN",
+        ));
+    }
+    Ok(())
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn main() -> std::io::Result<()> {
     let bind = std::env::args()
         .nth(1)
-        .unwrap_or_else(|| format!("0.0.0.0:{RENDEZVOUS_PORT}"));
+        .unwrap_or_else(|| format!("127.0.0.1:{RENDEZVOUS_PORT}"));
+    let token = std::env::var("HIVE_RENDEZVOUS_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    validate_bind_and_token(&bind, token.as_deref())?;
     let listener = TcpListener::bind(&bind)?;
     println!("hive-rendezvous listening on {bind}");
     let state = Arc::new(Mutex::new(State {
         presence: HashMap::new(),
         waiting: HashMap::new(),
+        token,
     }));
     for incoming in listener.incoming() {
         match incoming {
@@ -73,7 +105,25 @@ fn handle_client(stream: TcpStream, state: Arc<Mutex<State>>) -> std::io::Result
     if n == 0 || line.len() > MAX_LINE {
         return Ok(());
     }
-    let line = line.trim();
+    let mut line = line.trim();
+    let required_token = state
+        .lock()
+        .ok()
+        .and_then(|guard| guard.token.clone());
+    if let Some(expected) = required_token {
+        let Some(rest) = line.strip_prefix("AUTH ") else {
+            writeln!(&stream, "ERR unauthorized")?;
+            return Ok(());
+        };
+        let mut parts = rest.splitn(2, ' ');
+        let supplied = parts.next().unwrap_or("");
+        let command = parts.next().unwrap_or("").trim();
+        if !ct_eq(supplied.as_bytes(), expected.as_bytes()) {
+            writeln!(&stream, "ERR unauthorized")?;
+            return Ok(());
+        }
+        line = command;
+    }
     if let Some(rest) = line.strip_prefix("REGISTER ") {
         let mut parts = rest.splitn(2, ' ');
         let id = parts.next().unwrap_or("").trim();
@@ -203,12 +253,13 @@ mod tests {
     use std::io::Read;
     use std::net::TcpStream;
 
-    fn start() -> (std::net::SocketAddr, Arc<Mutex<State>>) {
+    fn start(token: Option<&str>) -> (std::net::SocketAddr, Arc<Mutex<State>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let state = Arc::new(Mutex::new(State {
             presence: HashMap::new(),
             waiting: HashMap::new(),
+            token: token.map(str::to_string),
         }));
         let st = Arc::clone(&state);
         thread::spawn(move || {
@@ -232,14 +283,24 @@ mod tests {
     }
 
     #[test]
-    fn register_lookup_and_relay_splices_bytes() {
-        let (addr, _) = start();
-        assert!(roundtrip(addr, "REGISTER phone-a 1.2.3.4:47823").starts_with("OK"));
-        let look = roundtrip(addr, "LOOKUP phone-a");
+    fn non_loopback_bind_requires_token() {
+        assert!(validate_bind_and_token("0.0.0.0:47824", None).is_err());
+        assert!(validate_bind_and_token("0.0.0.0:47824", Some("  ")).is_err());
+        assert!(validate_bind_and_token("0.0.0.0:47824", Some("secret-token")).is_ok());
+        assert!(validate_bind_and_token("127.0.0.1:47824", None).is_ok());
+    }
+
+    #[test]
+    fn register_lookup_and_relay_require_token_and_splice_bytes() {
+        let (addr, _) = start(Some("tok-123"));
+        assert!(roundtrip(addr, "REGISTER phone-a 1.2.3.4:47823").starts_with("ERR unauthorized"));
+        assert!(roundtrip(addr, "AUTH wrong REGISTER phone-a 1.2.3.4:47823").starts_with("ERR unauthorized"));
+        assert!(roundtrip(addr, "AUTH tok-123 REGISTER phone-a 1.2.3.4:47823").starts_with("OK"));
+        let look = roundtrip(addr, "AUTH tok-123 LOOKUP phone-a");
         assert!(look.contains("1.2.3.4:47823"));
 
         let mut a = TcpStream::connect(addr).unwrap();
-        writeln!(a, "RELAY phone-a phone-b").unwrap();
+        writeln!(a, "AUTH tok-123 RELAY phone-a phone-b").unwrap();
         let mut wait = String::new();
         BufReader::new(a.try_clone().unwrap())
             .read_line(&mut wait)
@@ -247,7 +308,7 @@ mod tests {
         assert!(wait.starts_with("WAIT"));
 
         let mut b = TcpStream::connect(addr).unwrap();
-        writeln!(b, "RELAY phone-b phone-a").unwrap();
+        writeln!(b, "AUTH tok-123 RELAY phone-b phone-a").unwrap();
         let mut ok_b = String::new();
         BufReader::new(b.try_clone().unwrap())
             .read_line(&mut ok_b)
@@ -268,7 +329,7 @@ mod tests {
 
     #[test]
     fn oversized_line_is_rejected_without_unbounded_read() {
-        let (addr, _) = start();
+        let (addr, _) = start(Some("tok-123"));
         let mut s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let oversized = vec![b'A'; MAX_LINE + 4096];

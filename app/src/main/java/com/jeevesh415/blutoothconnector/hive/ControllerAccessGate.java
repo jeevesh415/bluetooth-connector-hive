@@ -109,8 +109,10 @@ public final class ControllerAccessGate {
             String hive = HiveMembership.isEnrolled(context)
                     ? HiveMembership.joinWithCode(context, code)
                     : HiveMembership.createHive(context, code);
-            if (hive != null && hive.startsWith("ERR:") && HiveNetBridgeLoaded()) {
-                return new Result(false, hive.substring(4));
+            if (hive == null || !hive.startsWith("ok")) {
+                return new Result(false, hive != null && hive.startsWith("ERR:")
+                        ? hive.substring(4)
+                        : "Hive crypto unavailable. Cannot unlock Controller mode.");
             }
             Result stored = storeNewCodeLocked(p, code);
             if (!stored.success) {
